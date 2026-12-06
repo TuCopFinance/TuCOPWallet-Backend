@@ -1,0 +1,12 @@
+.git
+node_modules
+dist
+coverage
+.env
+.env.*
+!.env.example
+tasks
+.claude
+JOURNAL.md
+*.log
+*.bak*
