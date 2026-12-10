@@ -19,6 +19,7 @@ import pricesRouter from './routes/prices'
 import tokensRouter from './routes/tokens'
 import tucoprampProxyRouter from './routes/tucopramp-proxy'
 import tucoprampWebhooksRouter from './routes/tucopramp-webhooks'
+import tucoprampWebhooksDirectRouter from './routes/tucopramp-webhooks-direct'
 import txStatusRouter from './routes/tx-status'
 import swapRouter from './routes/swap'
 import wriRouter from './routes/wri'
@@ -100,6 +101,8 @@ app.use(
 // the Standard Webhooks signature covers the raw bytes, so a JSON
 // parse-then-reserialise would make every delivery fail to verify.
 app.use(tucoprampWebhooksRouter)
+// Direct and party notices, for the per-client limits. Same raw-body reason.
+app.use(tucoprampWebhooksDirectRouter)
 
 app.use(tucoprampProxyRouter)
 

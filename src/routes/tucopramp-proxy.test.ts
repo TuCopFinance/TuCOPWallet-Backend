@@ -374,7 +374,7 @@ describe("ALL /api/tucopramp platform routes (Bridge-backed ramp)", () => {
     expect(res.status).toBe(200);
     expect(captured).toHaveLength(1);
     const call = captured[0]!;
-    expect(call.url).toBe("https://api.ramp.tucop.xyz/parties/me");
+    expect(call.url).toBe("https://api.ramp.tucop.xyz/direct/parties/me");
     expect(call.init.headers!.get("X-TuCOPRamp-Party-Session")).toBe(
       "tps_session_token",
     );
@@ -405,7 +405,7 @@ describe("ALL /api/tucopramp platform routes (Bridge-backed ramp)", () => {
     ["GET", "/payments/op_1"],
     ["POST", "/withdrawals"],
     ["GET", "/deposits/dep_1"],
-  ])("%s %s reaches upstream at the same path", async (method, path) => {
+  ])("%s %s reaches upstream under /direct", async (method, path) => {
     const verb = method.toLowerCase() as "get" | "post";
     const call = request(app)[verb](`/api/tucopramp${path}`);
     const req = call.set("X-TuCOPRamp-Party-Session", "tps_session_token");
@@ -415,7 +415,7 @@ describe("ALL /api/tucopramp platform routes (Bridge-backed ramp)", () => {
         : await req;
     expect(res.status).toBe(200);
     expect(captured).toHaveLength(1);
-    expect(captured[0]!.url).toBe(`https://api.ramp.tucop.xyz${path}`);
+    expect(captured[0]!.url).toBe(`https://api.ramp.tucop.xyz/direct${path}`);
     expect(captured[0]!.init.method).toBe(method);
   });
 
@@ -449,7 +449,7 @@ describe("ALL /api/tucopramp platform routes (Bridge-backed ramp)", () => {
       .set("X-TuCOPRamp-Party-Session", "tps_session_token");
     expect(res.status).toBe(200);
     expect(captured[0]!.url).toBe(
-      "https://api.ramp.tucop.xyz/sessions/current",
+      "https://api.ramp.tucop.xyz/direct/sessions/current",
     );
     expect(captured[0]!.init.method).toBe("DELETE");
     expect(captured[0]!.init.headers!.get("X-TuCOPRamp-Party-Session")).toBe(
@@ -523,8 +523,7 @@ describe("ALL /api/tucopramp/v1/* (retired version prefix)", () => {
 });
 
 describe("upstream prefix allowlist (unversioned)", () => {
-  it.each([
-    ["/p2p/banks", false],
+  const platform: ReadonlyArray<[string, boolean]> = [
     ["/sessions/wallet/nonce", true],
     ["/parties/me", true],
     ["/destinations", true],
@@ -533,18 +532,141 @@ describe("upstream prefix allowlist (unversioned)", () => {
     ["/withdrawals/wdr_1", true],
     ["/deposits/dep_1", true],
     ["/document-types", false],
-  ] as ReadonlyArray<[string, boolean]>)(
-    "%s forwards to upstream at the same path",
-    async (path, needsSession) => {
-      const call = request(app).get(`/api/tucopramp${path}`);
+  ];
+
+  it("forwards /p2p at the same path", async () => {
+    const res = await request(app).get("/api/tucopramp/p2p/banks");
+    expect(res.status).toBe(200);
+    expect(captured[0]!.url).toBe("https://api.ramp.tucop.xyz/p2p/banks");
+  });
+
+  it.each(
+    ["", "/ramp", "/direct"].flatMap((root) =>
+      platform.map(([p, session]) => [root, p, session] as const),
+    ),
+  )(
+    "%s%s forwards upstream under /direct",
+    async (root, path, needsSession) => {
+      const call = request(app).get(`/api/tucopramp${root}${path}`);
       const res = needsSession
         ? await call.set("X-TuCOPRamp-Party-Session", "tps_session_token")
         : await call;
       expect(res.status).toBe(200);
       expect(captured).toHaveLength(1);
-      expect(captured[0]!.url).toBe(`https://api.ramp.tucop.xyz${path}`);
+      expect(captured[0]!.url).toBe(
+        `https://api.ramp.tucop.xyz/direct${path}`,
+      );
     },
   );
+
+  it.each([
+    "/direct/limits",
+    "/direct/rates",
+    "/direct/unknown",
+    "/direct",
+    "/ramp/p2p-site",
+    "/direct/p2p/banks",
+  ])("%s is not proxied", async (path) => {
+    const res = await request(app).get(`/api/tucopramp${path}`);
+    expect(res.status).toBe(404);
+    expect(captured).toHaveLength(0);
+  });
+
+  it.each(["/direct/parties/me", "/direct/withdrawals", "/direct/deposits"])(
+    "%s needs the caller's party session",
+    async (path) => {
+      const res = await request(app).get(`/api/tucopramp${path}`);
+      expect(res.status).toBe(401);
+      expect(res.body.code).toBe("party_session_required");
+      expect(captured).toHaveLength(0);
+    },
+  );
+
+  it("keeps the query string when it rewrites to /direct", async () => {
+    await request(app)
+      .get("/api/tucopramp/ramp/destinations?limit=5")
+      .set("X-TuCOPRamp-Party-Session", "tps_session_token");
+    expect(captured[0]!.url).toBe(
+      "https://api.ramp.tucop.xyz/direct/destinations?limit=5",
+    );
+  });
+});
+
+describe("/ramp platform routes", () => {
+  it.each(["/ramp/parties/me", "/ramp/withdrawals", "/ramp/deposits/dep_1"])(
+    "%s needs the caller's party session",
+    async (path) => {
+      const res = await request(app).get(`/api/tucopramp${path}`);
+      expect(res.status).toBe(401);
+      expect(res.body.code).toBe("party_session_required");
+      expect(captured).toHaveLength(0);
+    },
+  );
+
+  it.each(["/ramp/limits", "/ramp/rates", "/ramp/unknown"])(
+    "%s is not proxied",
+    async (path) => {
+      const res = await request(app).get(`/api/tucopramp${path}`);
+      expect(res.status).toBe(404);
+      expect(captured).toHaveLength(0);
+    },
+  );
+
+  it("echoes the deprecation headers upstream sends on a bare path", async () => {
+    nextUpstreamResponse = {
+      status: 200,
+      body: Buffer.from("{}"),
+      headers: {
+        "Content-Type": "application/json",
+        Deprecation: "true",
+        Sunset: "Wed, 16 Dec 2026 00:00:00 GMT",
+        Link: '<https://admin.ramp.tucop.xyz/docs/services#route-layout>; rel="deprecation"',
+        "X-Request-Id": "req_up_1",
+      },
+    };
+    const res = await request(app)
+      .get("/api/tucopramp/parties/me")
+      .set("X-TuCOPRamp-Party-Session", "tps_session_token");
+    expect(res.headers["deprecation"]).toBe("true");
+    expect(res.headers["sunset"]).toBe("Wed, 16 Dec 2026 00:00:00 GMT");
+    expect(res.headers["link"]).toContain('rel="deprecation"');
+    expect(res.headers["x-request-id"]).toBe("req_up_1");
+  });
+});
+
+describe("P2P wallet signature headers", () => {
+  it("forwards the nonce and the request id untouched", async () => {
+    await request(app)
+      .get("/api/tucopramp/p2p/orders")
+      .set("X-Wallet-Address", "0x81dcf9160237d0ef0d4db27cfb2ea9743547f882")
+      .set("X-Wallet-Timestamp", "1735689600")
+      .set("X-Wallet-Nonce", "b3f1c2d4e5a60718293a4b5c6d7e8f90")
+      .set("X-Wallet-Signature", "0xsig")
+      .set("X-Request-Id", "req_wallet_1");
+    const h = captured[0]!.init.headers!;
+    expect(h.get("X-Wallet-Nonce")).toBe("b3f1c2d4e5a60718293a4b5c6d7e8f90");
+    expect(h.get("X-Request-Id")).toBe("req_wallet_1");
+  });
+
+  it("forwards X-Wallet-Content-Sha256 on the proof upload", async () => {
+    const hash =
+      "7ee14e915e73fa50f5249cee729f908661e0b91eebd627b73153f2840e39de74";
+    await request(app)
+      .post(
+        "/api/tucopramp/p2p/orders/4f0c8f0e-6a55-4d0b-9a63-0d1f3f1f5a10/proof",
+      )
+      .set("X-Wallet-Address", "0x81dcf9160237d0ef0d4db27cfb2ea9743547f882")
+      .set("X-Wallet-Timestamp", "1735689600")
+      .set("X-Wallet-Nonce", "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d")
+      .set("X-Wallet-Content-Sha256", hash)
+      .set("X-Wallet-Signature", "0xsig")
+      .attach("file", Buffer.from("receipt"), "receipt.jpg");
+    const h = captured[0]!.init.headers!;
+    expect(h.get("X-Wallet-Content-Sha256")).toBe(hash);
+    expect(h.get("X-Wallet-Nonce")).toBe(
+      "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+    );
+  });
 });
 
 describe("X-TuCOPRamp-Client-IP", () => {
@@ -853,7 +975,9 @@ describe("GET /document-types", () => {
     const res = await request(app).get("/api/tucopramp/document-types");
     expect(res.status).toBe(200);
     expect(captured).toHaveLength(1);
-    expect(captured[0]!.url).toBe("https://api.ramp.tucop.xyz/document-types");
+    expect(captured[0]!.url).toBe(
+      "https://api.ramp.tucop.xyz/direct/document-types",
+    );
     expect(captured[0]!.init.headers!.get("X-TuCOPRamp-Key")).toBe(
       "tcr_prod_test_key_cafebabe",
     );
@@ -863,7 +987,7 @@ describe("GET /document-types", () => {
     const res = await request(app).get("/api/tucopramp/document-types?country=CO");
     expect(res.status).toBe(200);
     expect(captured[0]!.url).toBe(
-      "https://api.ramp.tucop.xyz/document-types?country=CO",
+      "https://api.ramp.tucop.xyz/direct/document-types?country=CO",
     );
   });
 

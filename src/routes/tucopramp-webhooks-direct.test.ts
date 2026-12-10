@@ -1,0 +1,280 @@
+import request from 'supertest'
+import { Webhook } from 'standardwebhooks'
+import { _resetParsedEnvForTests } from '../lib/env'
+
+const SECRET = `whsec_${Buffer.alloc(32, 5).toString('base64')}`
+const OTHER_SECRET = `whsec_${Buffer.alloc(32, 9).toString('base64')}`
+
+const mockQuery = jest.fn()
+let dbMode: 'happy' | 'disabled' = 'happy'
+
+jest.mock('../lib/db', () => ({
+  getDb: () => (dbMode === 'disabled' ? null : { query: mockQuery }),
+}))
+
+const mockEngine = {
+  clientForResource: jest.fn(),
+  ensureClient: jest.fn(),
+  recordIncident: jest.fn(),
+  recordOperation: jest.fn(),
+  updateOperationStatus: jest.fn(),
+}
+
+jest.mock('../tucopramp-limits/engine', () => ({
+  clientForResource: (...a: unknown[]) => mockEngine.clientForResource(...a),
+  ensureClient: (...a: unknown[]) => mockEngine.ensureClient(...a),
+  recordIncident: (...a: unknown[]) => mockEngine.recordIncident(...a),
+  recordOperation: (...a: unknown[]) => mockEngine.recordOperation(...a),
+  updateOperationStatus: (...a: unknown[]) => mockEngine.updateOperationStatus(...a),
+  partyClientKey: (id: string) => `party:${id}`,
+}))
+
+function setEnv(vars: Record<string, string | undefined>): void {
+  for (const [k, v] of Object.entries(vars)) {
+    if (v === undefined) delete process.env[k]
+    else process.env[k] = v
+  }
+  _resetParsedEnvForTests()
+}
+
+const URL = '/api/tucopramp/webhooks/direct'
+let seq = 0
+
+function envelope(type: string, data: Record<string, unknown>, id?: string): { id: string; body: string } {
+  seq += 1
+  const eventId = id ?? `evt_direct_${seq}`
+  return {
+    id: eventId,
+    body: JSON.stringify({
+      id: eventId,
+      type,
+      category: 'on_off_ramp',
+      timestamp: '2026-12-10T05:00:00.000Z',
+      api_version: '2026-10-08',
+      data,
+    }),
+  }
+}
+
+function post(evt: { id: string; body: string }, secret = SECRET) {
+  const at = new Date()
+  return request(app)
+    .post(URL)
+    .set('webhook-id', evt.id)
+    .set('webhook-timestamp', String(Math.floor(at.getTime() / 1000)))
+    .set('webhook-signature', new Webhook(secret).sign(evt.id, at, evt.body))
+    .set('content-type', 'application/json')
+    .send(evt.body)
+}
+
+beforeEach(() => {
+  mockQuery.mockReset()
+  mockQuery.mockResolvedValue({ rowCount: 1, rows: [] })
+  for (const fn of Object.values(mockEngine)) {
+    fn.mockReset()
+    fn.mockResolvedValue(null)
+  }
+  dbMode = 'happy'
+  setEnv({
+    TUCOPRAMP_WEBHOOK_SECRET_DIRECT: SECRET,
+    RAMP_CLIENT_LIMITS_ENABLED: 'true',
+    DATABASE_URL: 'postgres://test/test',
+    RAMP_CLIENT_KEY_SECRET: 'k'.repeat(32),
+  })
+})
+
+afterEach(() => {
+  setEnv({
+    TUCOPRAMP_WEBHOOK_SECRET_DIRECT: undefined,
+    RAMP_CLIENT_LIMITS_ENABLED: undefined,
+    DATABASE_URL: undefined,
+    RAMP_CLIENT_KEY_SECRET: undefined,
+  })
+})
+
+import { app } from '../app'
+
+const OPERATION = {
+  operation_id: 'op_1',
+  product: 'pay',
+  status: 'failed',
+  updated_at: '2026-12-10T05:00:00.000Z',
+}
+
+describe('POST /api/tucopramp/webhooks/direct verification', () => {
+  it('rejects a signature made with another secret', async () => {
+    const res = await post(envelope('operation.updated', OPERATION), OTHER_SECRET)
+    expect(res.status).toBe(401)
+    expect(res.body).toEqual({ code: 'signature_invalid' })
+    expect(mockQuery).not.toHaveBeenCalled()
+  })
+
+  it('answers 503 while the secret is unset', async () => {
+    setEnv({ TUCOPRAMP_WEBHOOK_SECRET_DIRECT: undefined })
+    const res = await post(envelope('operation.updated', OPERATION))
+    expect(res.status).toBe(503)
+    expect(res.body).toEqual({ code: 'webhook_not_configured' })
+  })
+
+  it('asks for a retry when there is no database', async () => {
+    dbMode = 'disabled'
+    const res = await post(envelope('operation.updated', OPERATION))
+    expect(res.status).toBe(503)
+  })
+
+  it('asks for a retry when the receipt cannot be written', async () => {
+    mockQuery.mockRejectedValueOnce(new Error('db down'))
+    const res = await post(envelope('operation.updated', OPERATION))
+    expect(res.status).toBe(503)
+    expect(mockEngine.updateOperationStatus).not.toHaveBeenCalled()
+  })
+
+  it('accepts and ignores ping', async () => {
+    const res = await post(envelope('ping', {}))
+    expect(res.status).toBe(200)
+    expect(mockQuery).not.toHaveBeenCalled()
+  })
+})
+
+describe('POST /api/tucopramp/webhooks/direct accounting', () => {
+  it('stores the receipt keyed on the envelope id', async () => {
+    const evt = envelope('operation.updated', OPERATION, 'evt_fixed')
+    await post(evt)
+    expect(mockQuery.mock.calls[0]![1]).toEqual(['evt_fixed', 'operation.updated'])
+  })
+
+  it('moves an operation status on operation.updated', async () => {
+    const res = await post(envelope('operation.updated', OPERATION))
+    expect(res.status).toBe(200)
+    expect(mockEngine.updateOperationStatus).toHaveBeenCalledWith(
+      expect.anything(),
+      'op_1',
+      'failed',
+      new Date('2026-12-10T05:00:00.000Z'),
+    )
+  })
+
+  it('does no accounting for a duplicate delivery', async () => {
+    mockQuery.mockResolvedValueOnce({ rowCount: 0, rows: [] })
+    const res = await post(envelope('operation.updated', OPERATION))
+    expect(res.status).toBe(200)
+    expect(mockEngine.updateOperationStatus).not.toHaveBeenCalled()
+  })
+
+  it('does no accounting while client limits are off', async () => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
+    const res = await post(envelope('operation.updated', OPERATION))
+    expect(res.status).toBe(200)
+    expect(mockQuery).toHaveBeenCalledTimes(1)
+    expect(mockEngine.updateOperationStatus).not.toHaveBeenCalled()
+  })
+
+  it('still answers 200 when accounting fails', async () => {
+    mockEngine.updateOperationStatus.mockRejectedValueOnce(new Error('boom'))
+    const res = await post(envelope('operation.updated', OPERATION))
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ received: true })
+  })
+
+  it.each([
+    ['a decimal string', '125.5'],
+    ['a Money object', { amount: '125.5', asset: 'USDC' }],
+  ])('charges a drained withdrawal to its owner when amount is %s', async (_l, amount) => {
+    mockEngine.clientForResource.mockResolvedValueOnce('party:pty_1')
+    const res = await post(
+      envelope('withdraw.drained', {
+        withdrawal_id: 'wdr_1',
+        payout_id: 'po_1',
+        status: 'completed',
+        amount,
+        created_at: '2026-12-10T04:00:00.000Z',
+        updated_at: '2026-12-10T04:05:00.000Z',
+      }),
+    )
+    expect(res.status).toBe(200)
+    expect(mockEngine.clientForResource).toHaveBeenCalledWith(expect.anything(), 'wdr_1')
+    expect(mockEngine.recordOperation).toHaveBeenCalledWith(expect.anything(), {
+      operationId: 'po_1',
+      clientKey: 'party:pty_1',
+      service: 'withdraw',
+      amount: 125_500_000n,
+      status: 'completed',
+      at: new Date('2026-12-10T04:00:00.000Z'),
+    })
+    expect(mockEngine.updateOperationStatus).toHaveBeenCalledWith(
+      expect.anything(),
+      'po_1',
+      'completed',
+      new Date('2026-12-10T04:05:00.000Z'),
+    )
+  })
+
+  it('skips a drained withdrawal whose address nobody owns here', async () => {
+    const res = await post(
+      envelope('withdraw.drained', { withdrawal_id: 'wdr_x', payout_id: 'po_x', status: 'completed', amount: '1' }),
+    )
+    expect(res.status).toBe(200)
+    expect(mockEngine.recordOperation).not.toHaveBeenCalled()
+  })
+
+  it('records a USDC deposit under its event id', async () => {
+    mockEngine.clientForResource.mockResolvedValueOnce('party:pty_2')
+    await post(
+      envelope('deposit.received', {
+        deposit_id: 'dep_1',
+        event_id: 'dev_1',
+        amount: { amount: '300', asset: 'usdc' },
+        created_at: '2026-12-10T03:00:00.000Z',
+      }),
+    )
+    expect(mockEngine.recordOperation).toHaveBeenCalledWith(expect.anything(), {
+      operationId: 'dev_1',
+      clientKey: 'party:pty_2',
+      service: 'deposit',
+      amount: 300_000_000n,
+      status: 'received',
+      at: new Date('2026-12-10T03:00:00.000Z'),
+    })
+  })
+
+  it('does not count a deposit reported in COP', async () => {
+    mockEngine.clientForResource.mockResolvedValueOnce('party:pty_2')
+    const res = await post(
+      envelope('deposit.received', {
+        deposit_id: 'dep_1',
+        event_id: 'dev_2',
+        amount: { amount: '1200000', asset: 'COP' },
+      }),
+    )
+    expect(res.status).toBe(200)
+    expect(mockEngine.recordOperation).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['restricted', { restricted: true, status: { kyc: 'approved' } }],
+    ['suspended (object)', { restricted: false, status: { kyc: 'suspended' } }],
+    ['rejected (string)', { restricted: false, status: 'rejected' }],
+  ])('records an incident for a %s party', async (_l, extra) => {
+    await post(
+      envelope('party.updated', { party_id: 'pty_9', updated_at: '2026-12-10T02:00:00.000Z', ...extra }),
+    )
+    expect(mockEngine.recordIncident).toHaveBeenCalledWith(
+      expect.anything(),
+      'party:pty_9',
+      new Date('2026-12-10T02:00:00.000Z'),
+    )
+  })
+
+  it('marks an approved party as verified', async () => {
+    await post(
+      envelope('party.updated', {
+        party_id: 'pty_3',
+        restricted: false,
+        status: { kyc: 'approved' },
+        updated_at: '2026-12-10T02:00:00.000Z',
+      }),
+    )
+    expect(mockEngine.ensureClient).toHaveBeenCalledWith(expect.anything(), 'party:pty_3', { verified: true })
+    expect(mockEngine.recordIncident).not.toHaveBeenCalled()
+  })
+})

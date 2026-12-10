@@ -59,6 +59,7 @@ import { env } from '../lib/env'
 import { createLogger } from '../lib/logger'
 import { tucoprampWebhookEventsTotal } from '../lib/metrics'
 import { Sentry } from '../lib/sentry'
+import { recordIncident, updateOperationStatus } from '../tucopramp-limits/engine'
 
 const log = createLogger('routes:tucopramp-webhooks')
 
@@ -246,6 +247,29 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
     }),
   )
   tucoprampWebhookEventsTotal.inc({ type, outcome: inserted ? 'stored' : 'duplicate' })
+
+  if (inserted && env.RAMP_CLIENT_LIMITS_ENABLED) {
+    // The event is already stored, so a failure here must not ask upstream to
+    // retry: the retry would be a duplicate and skip this step anyway.
+    try {
+      const at = new Date(update.updatedAt)
+      const row = await updateOperationStatus(db, update.orderId, update.status, at)
+      // A rejected on-ramp means the payment never arrived: an incident.
+      if (row && update.kind === 'onramp' && update.status === 'REJECTED') {
+        await recordIncident(db, row.clientKey, at)
+      }
+    } catch (err) {
+      Sentry.captureException(err, {
+        tags: { event: 'tucopramp_client_limits_accounting_failed' },
+        extra: { order_id: update.orderId, status: update.status },
+      })
+      log.warn(
+        `client limits accounting failed for ${update.orderId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      )
+    }
+  }
 
   return res.status(200).json({ received: true })
 })

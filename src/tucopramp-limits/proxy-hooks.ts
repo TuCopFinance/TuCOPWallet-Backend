@@ -1,0 +1,270 @@
+import type { Pool } from 'pg'
+import { env } from '../lib/env'
+import { createLogger } from '../lib/logger'
+import { ClientLevelsConfigError, toUnits, type Service } from './config'
+import {
+  check,
+  confirm,
+  ensureClient,
+  linkResource,
+  linkWallet,
+  p2pClientKey,
+  partyClientKey,
+  release,
+  reserve,
+  type Violation,
+} from './engine'
+import { resolveParty } from './party'
+
+const log = createLogger('tucopramp-limits:proxy')
+
+export interface HookResponse {
+  status: number
+  body: Record<string, unknown>
+}
+
+export interface ForwardResult {
+  status: number
+  body: Buffer
+}
+
+// What the proxy does around one upstream call. `reject` answers without
+// calling upstream; `after` sees the upstream answer and may replace it.
+export interface LimitHook {
+  reject?: HookResponse
+  after?: (upstream: ForwardResult) => Promise<HookResponse | null>
+}
+
+export interface HookRequest {
+  method: string
+  // /p2p/... as matched, or the platform path without /direct or /ramp.
+  p2pPath: string | null
+  platformPath: string | null
+  body: Buffer | undefined
+  header: (name: string) => string | undefined
+  upstream: string
+  consumerKey: string
+  db: Pool
+  now: Date
+}
+
+// Pay quotes we answered, so the payment that uses one can be charged without
+// trusting the wallet for the amount. A pay quote lives 2 minutes upstream.
+const QUOTE_TTL_MS = 5 * 60 * 1000
+const quotes = new Map<string, { clientKey: string; units: bigint; expiresAt: number }>()
+
+export function _resetQuotesForTests(): void {
+  quotes.clear()
+}
+
+function rememberQuote(id: string, clientKey: string, units: bigint, nowMs: number): void {
+  for (const [k, v] of quotes) if (v.expiresAt <= nowMs) quotes.delete(k)
+  quotes.set(id, { clientKey, units, expiresAt: nowMs + QUOTE_TTL_MS })
+}
+
+export function limitExceeded(v: Violation): HookResponse {
+  return {
+    status: 409,
+    body: {
+      code: 'client_limit_exceeded',
+      check: v.check,
+      service: v.service,
+      currency: v.currency,
+      level: v.level,
+      limit: v.limit,
+      remaining: v.remaining,
+      resets_at: v.resets_at,
+    },
+  }
+}
+
+const UNAVAILABLE: HookResponse = { status: 503, body: { code: 'client_limits_unavailable' } }
+
+function parseJson(body: Buffer | undefined): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(body?.toString('utf8') ?? '')
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+}
+
+function moneyUnits(value: unknown, service: Service): bigint | null {
+  const amount =
+    typeof value === 'string'
+      ? value
+      : typeof value === 'object' && value !== null && typeof (value as { amount?: unknown }).amount === 'string'
+        ? (value as { amount: string }).amount
+        : null
+  if (amount === null || !/^\d+(\.\d+)?$/.test(amount)) return null
+  const [whole, frac = ''] = amount.split('.')
+  // Round up past 6 decimals: never charge less than what was quoted.
+  const trimmed = frac.length > 6 ? `${whole}.${frac.slice(0, 6)}` : amount
+  const units = toUnits(trimmed, service)
+  return frac.length > 6 && /[1-9]/.test(frac.slice(6)) ? units + 1n : units
+}
+
+const P2P_ROUTES: Record<string, { service: Service; create: boolean }> = {
+  '/p2p/onramp/quote': { service: 'p2p_onramp', create: false },
+  '/p2p/onramp/orders': { service: 'p2p_onramp', create: true },
+  '/p2p/offramp/quote': { service: 'p2p_offramp', create: false },
+  '/p2p/offramp/orders': { service: 'p2p_offramp', create: true },
+}
+
+function p2pClient(body: Record<string, unknown> | null): { key: string; amount: bigint } | null {
+  if (!body) return null
+  const amount = body.gross_amount_cop
+  const cedula = body.cedula
+  const documentType = typeof body.document_type === 'string' ? body.document_type : 'CC'
+  if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount <= 0) return null
+  if (typeof cedula !== 'string' || cedula.trim().length === 0) return null
+  return { key: p2pClientKey(env.RAMP_CLIENT_KEY_SECRET ?? '', documentType, cedula), amount: BigInt(amount) }
+}
+
+async function p2pHook(req: HookRequest, route: { service: Service; create: boolean }): Promise<LimitHook> {
+  const client = p2pClient(parseJson(req.body))
+  // A body upstream will reject anyway: let it, its error is the useful one.
+  if (!client) return {}
+  if (!route.create) {
+    const violation = await check(req.db, client.key, route.service, client.amount, req.now)
+    return violation ? { reject: limitExceeded(violation) } : {}
+  }
+  const held = await reserve(req.db, client.key, route.service, client.amount, req.now)
+  if (!held.ok) return { reject: limitExceeded(held.violation) }
+  const signer = req.header('X-Wallet-Address')?.trim()
+  return {
+    after: async (up) => {
+      const res = up.status >= 200 && up.status < 300 ? parseJson(up.body) : null
+      const orderId = typeof res?.order_id === 'string' ? res.order_id : null
+      if (!orderId) {
+        await release(req.db, held.reservationId)
+        return null
+      }
+      const gross = typeof res?.gross_amount_cop === 'number' ? BigInt(res.gross_amount_cop) : client.amount
+      const status = typeof res?.status === 'string' ? res.status : 'CREATED'
+      await confirm(req.db, held.reservationId, orderId, gross, status)
+      if (signer && /^0x[0-9a-fA-F]{40}$/.test(signer)) await linkWallet(req.db, signer, client.key)
+      return null
+    },
+  }
+}
+
+async function partyKey(req: HookRequest): Promise<string | null | HookResponse> {
+  const token = req.header('X-TuCOPRamp-Party-Session')?.trim()
+  if (!token) return null
+  const party = await resolveParty(token, req.upstream, req.consumerKey)
+  // No party yet, or a dead session: upstream answers that better than we do.
+  if (party.kind !== 'party') return null
+  const key = partyClientKey(party.partyId)
+  // A party exists only after identity verification started with the
+  // provider, which refuses every operation until it is approved.
+  await ensureClient(req.db, key, { verified: true })
+  return key
+}
+
+async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
+  const isQuote = path === '/quotes'
+  const isPayment = path === '/payments'
+  const isWithdrawal = path === '/withdrawals'
+  const isDeposit = path === '/deposits'
+  if (!isQuote && !isPayment && !isWithdrawal && !isDeposit) return {}
+  const body = parseJson(req.body)
+  if (isQuote && body?.product !== 'pay' && body?.product !== 'withdraw') return {}
+
+  const key = await partyKey(req)
+  if (key === null) return {}
+  if (typeof key !== 'string') return { reject: key }
+
+  if (isQuote && body?.product === 'withdraw') {
+    // A withdraw quote is only a price; the limits apply to the address.
+    return {}
+  }
+
+  if (isQuote) {
+    return {
+      after: async (up) => {
+        if (up.status !== 201 && up.status !== 200) return null
+        const quote = parseJson(up.body)
+        const id = typeof quote?.id === 'string' ? quote.id : null
+        const units = moneyUnits(quote?.total_amount ?? quote?.source_amount, 'pay')
+        if (!id || units === null) return null
+        const violation = await check(req.db, key, 'pay', units, req.now)
+        if (violation) return limitExceeded(violation)
+        rememberQuote(id, key, units, req.now.getTime())
+        return null
+      },
+    }
+  }
+
+  if (isPayment) {
+    const quoteId = typeof body?.quote_id === 'string' ? body.quote_id : null
+    const quote = quoteId ? quotes.get(quoteId) : undefined
+    if (!quoteId || !quote || quote.expiresAt <= req.now.getTime() || quote.clientKey !== key) {
+      // Not one of our quotes for this client (or we restarted): a new quote
+      // is two minutes away and the only way to know the amount.
+      return { reject: { status: 409, body: { code: 'quote_expired' } } }
+    }
+    const held = await reserve(req.db, key, 'pay', quote.units, req.now)
+    if (!held.ok) return { reject: limitExceeded(held.violation) }
+    return {
+      after: async (up) => {
+        const payment = up.status === 201 || up.status === 200 ? parseJson(up.body) : null
+        const id = typeof payment?.id === 'string' ? payment.id : null
+        if (!id) {
+          await release(req.db, held.reservationId)
+          return null
+        }
+        quotes.delete(quoteId)
+        const deposit = payment?.deposit as { amount?: unknown } | undefined
+        const units = moneyUnits(deposit?.amount, 'pay') ?? quote.units
+        const status = typeof payment?.status === 'string' ? payment.status : 'creating'
+        await confirm(req.db, held.reservationId, id, units, status)
+        return null
+      },
+    }
+  }
+
+  // Withdrawal and deposit addresses carry no amount: the money that moves
+  // through them is charged from the webhooks. What we can stop is a new or
+  // re-enabled address once the client has nothing left this day or month.
+  const service: Service = isWithdrawal ? 'withdraw' : 'deposit'
+  const violation = await check(req.db, key, service, null, req.now)
+  if (violation) return { reject: limitExceeded(violation) }
+  return {
+    after: async (up) => {
+      if (up.status !== 200 && up.status !== 201) return null
+      const res = parseJson(up.body)
+      if (typeof res?.id === 'string') await linkResource(req.db, res.id, key, service)
+      return null
+    },
+  }
+}
+
+// Fails closed: when the limits cannot be checked, the call does not go out.
+export async function limitHookFor(req: HookRequest): Promise<LimitHook> {
+  if (req.method !== 'POST') return {}
+  try {
+    if (req.p2pPath && P2P_ROUTES[req.p2pPath]) return await p2pHook(req, P2P_ROUTES[req.p2pPath]!)
+    if (req.platformPath) return await directHook(req, req.platformPath)
+    return {}
+  } catch (err) {
+    log.warn(
+      `client limits unavailable: ${err instanceof ClientLevelsConfigError ? err.message : err instanceof Error ? err.message : String(err)}`,
+    )
+    return { reject: UNAVAILABLE }
+  }
+}
+
+// After-hooks run once upstream already acted, so a failure here must not
+// turn a done operation into an error for the user. It is logged instead.
+export async function runAfter(hook: LimitHook, upstream: ForwardResult): Promise<HookResponse | null> {
+  if (!hook.after) return null
+  try {
+    return await hook.after(upstream)
+  } catch (err) {
+    log.warn(`client limits accounting failed: ${err instanceof Error ? err.message : String(err)}`)
+    return null
+  }
+}

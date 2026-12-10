@@ -16,7 +16,8 @@
 // problem (old client) rather than looking like a missing route.
 //
 // Path scope is the P2P ramp plus the platform API the Bridge-backed ramp
-// uses (wallet spec §2 + §7): TuCOPRamp admin surfaces are NOT proxied.
+// uses, under /direct and its two older forms (wallet spec §2 + §7):
+// TuCOPRamp admin surfaces are NOT proxied.
 // A wallet mistake pointed at an unlisted path 404s backend-side without
 // spending consumer-key budget on a round trip that upstream would reject
 // anyway.
@@ -30,7 +31,8 @@
 //   reserialise cycle breaks the EIP-191 signature and the upstream
 //   rejects with a generic error the user cannot debug.
 // - Wallet-signed headers (X-Wallet-Address / X-Wallet-Timestamp /
-//   X-Wallet-Signature / Idempotency-Key) pass through unchanged.
+//   X-Wallet-Nonce / X-Wallet-Signature / X-Wallet-Content-Sha256 /
+//   Idempotency-Key) pass through unchanged.
 // - Content-Type + Content-Length pass through unchanged (matters for
 //   multipart Content-Type with boundary=<...>).
 // - Cookie / Authorization / X-Forwarded-* headers get stripped so a
@@ -70,10 +72,17 @@ import {
 } from "express";
 import express from "express";
 import { publicClientIp } from "../lib/clientIp";
+import { getDb } from "../lib/db";
 import { env } from "../lib/env";
 import { fetchWithTimeout } from "../lib/http";
 import { createLogger } from "../lib/logger";
 import { Sentry } from "../lib/sentry";
+import {
+  limitHookFor,
+  runAfter,
+  type LimitHook,
+} from "../tucopramp-limits/proxy-hooks";
+import clientLimitsRouter from "../tucopramp-limits/routes";
 
 const log = createLogger("routes:tucopramp-proxy");
 
@@ -85,8 +94,7 @@ const PROXY_PATH_PREFIX = "/api/tucopramp";
 // quotes, payments, withdrawals, deposits and the identity-document
 // catalogue. Admin and operator surfaces are never proxied; anything else
 // under /api/tucopramp falls through to the app's 404 handler.
-const PROXY_UPSTREAM_PREFIXES: ReadonlyArray<string> = [
-  "/p2p",
+const PLATFORM_PREFIXES: ReadonlyArray<string> = [
   "/sessions",
   "/parties",
   "/destinations",
@@ -107,7 +115,7 @@ const PROXY_UPSTREAM_PREFIXES: ReadonlyArray<string> = [
 // Bridge customer it linked call these with the API key alone; this proxy
 // injects the consumer key for anyone on the internet, so it never forwards
 // them without the caller's own party session.
-const PARTY_SESSION_REQUIRED_PREFIXES: ReadonlyArray<string> = [
+const PLATFORM_PARTY_PREFIXES: ReadonlyArray<string> = [
   "/parties",
   "/destinations",
   "/quotes",
@@ -115,6 +123,41 @@ const PARTY_SESSION_REQUIRED_PREFIXES: ReadonlyArray<string> = [
   "/withdrawals",
   "/deposits",
 ];
+// TuCOPRamp serves the platform API under /direct. Store builds still send
+// the bare paths and newer ones /ramp, so all three are accepted and every
+// platform call goes upstream as /direct: TuCOPRamp will switch the old forms
+// off once integrators have moved, and the wallets in the stores must not
+// break that day. Platform calls are not wallet-signed (the party session is
+// a token), so rewriting their path is safe; /p2p is signed over its path and
+// is forwarded byte for byte. /direct/limits and /direct/rates stay out on
+// purpose: limits are the integrator's totals, and rates is capped per
+// consumer, so neither belongs on a route anyone can call with our key.
+const DIRECT_PATH_PREFIX = "/direct";
+const LEGACY_PLATFORM_PREFIXES: ReadonlyArray<string> = ["/ramp", ""];
+const PROXY_UPSTREAM_PREFIXES: ReadonlyArray<string> = [
+  "/p2p",
+  ...[DIRECT_PATH_PREFIX, ...LEGACY_PLATFORM_PREFIXES].flatMap((root) =>
+    PLATFORM_PREFIXES.map((p) => `${root}${p}`),
+  ),
+];
+
+// The platform path without its /direct or /ramp root, or null when the
+// path is not a platform route.
+export function platformPath(path: string): string | null {
+  for (const root of [DIRECT_PATH_PREFIX, "/ramp"]) {
+    if (path === root || path.startsWith(`${root}/`)) {
+      const rest = path.slice(root.length);
+      return PLATFORM_PREFIXES.some(
+        (p) => rest === p || rest.startsWith(`${p}/`),
+      )
+        ? rest
+        : null;
+    }
+  }
+  return PLATFORM_PREFIXES.some((p) => path === p || path.startsWith(`${p}/`))
+    ? path
+    : null;
+}
 
 // Routes never proxied even though they sit under an allowed prefix.
 //
@@ -165,8 +208,13 @@ const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const WALLET_PASSTHROUGH_HEADERS: ReadonlyArray<string> = [
   "X-Wallet-Address",
   "X-Wallet-Timestamp",
+  "X-Wallet-Nonce",
   "X-Wallet-Signature",
+  // Proof upload: the signature covers this hash instead of the body.
+  "X-Wallet-Content-Sha256",
   "Idempotency-Key",
+  // The wallet's own id for the call, so TuCOPRamp support can find it.
+  "X-Request-Id",
   // Platform routes act for a party through a session the wallet opened with
   // a signature; the token is the wallet's, not the backend's.
   "X-TuCOPRamp-Party-Session",
@@ -203,6 +251,10 @@ const UPSTREAM_RESPONSE_HEADERS_TO_FORWARD: ReadonlyArray<string> = [
   "Vary",
   "Retry-After",
   "Sunset",
+  "Deprecation",
+  "Link",
+  "X-Request-Id",
+  "Idempotent-Replayed",
 ];
 
 interface ProxyConfig {
@@ -254,6 +306,9 @@ router.use(
   PROXY_PATH_PREFIX,
   express.raw({ type: "*/*", limit: MAX_BODY_BYTES }),
 );
+
+// GET /api/tucopramp/client-limits and the support endpoint for levels.
+router.use(clientLimitsRouter);
 
 // ALL /api/tucopramp/v1/<...>
 //
@@ -324,9 +379,13 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     return res.status(404).json({ code: "not_found" });
   }
 
-  const needsPartySession = PARTY_SESSION_REQUIRED_PREFIXES.some(
-    (prefix) => matchPath === prefix || matchPath.startsWith(`${prefix}/`),
-  );
+  const platformMatch = platformPath(matchPath);
+  const needsPartySession =
+    platformMatch !== null &&
+    PLATFORM_PARTY_PREFIXES.some(
+      (prefix) =>
+        platformMatch === prefix || platformMatch.startsWith(`${prefix}/`),
+    );
   if (needsPartySession && !req.header("X-TuCOPRamp-Party-Session")?.trim()) {
     return res.status(401).json({
       code: "party_session_required",
@@ -334,7 +393,14 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     });
   }
   const trimmedUpstream = cfg.upstream.replace(/\/+$/, "");
-  const upstreamUrl = `${trimmedUpstream}${pathAfterPrefix}`;
+  // Platform paths go upstream under /direct whatever form the wallet sent;
+  // the query string is kept as sent.
+  const rawPlatform = platformPath(upstreamPath);
+  const forwardedPath =
+    rawPlatform === null
+      ? pathAfterPrefix
+      : `${DIRECT_PATH_PREFIX}${rawPlatform}${pathAfterPrefix.slice(upstreamPath.length)}`;
+  const upstreamUrl = `${trimmedUpstream}${forwardedPath}`;
 
   // Body: `express.raw()` yields Buffer for methods with a payload,
   // or an empty object for GET/HEAD (the middleware sees no
@@ -423,6 +489,31 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     forwardHeaders.set("X-TuCOPRamp-Client-IP", clientIp);
   }
 
+  // Per-client levels (src/tucopramp-limits). Off unless the flag is on; when
+  // on and the limits cannot be checked, the call does not go out.
+  let limitHook: LimitHook = {};
+  if (env.RAMP_CLIENT_LIMITS_ENABLED) {
+    const db = getDb();
+    if (!db) {
+      return res.status(503).json({ code: "client_limits_unavailable" });
+    }
+    limitHook = await limitHookFor({
+      method,
+      p2pPath:
+        matchPath === "/p2p" || matchPath.startsWith("/p2p/") ? matchPath : null,
+      platformPath: platformMatch,
+      body: rawBody,
+      header: (name) => req.header(name),
+      upstream: cfg.upstream,
+      consumerKey: cfg.key,
+      db,
+      now: new Date(),
+    });
+    if (limitHook.reject) {
+      return res.status(limitHook.reject.status).json(limitHook.reject.body);
+    }
+  }
+
   let upstreamRes: Response;
   try {
     upstreamRes = await fetchWithTimeout(
@@ -437,6 +528,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log.warn(`upstream request failed: ${msg}`);
+    await runAfter(limitHook, { status: 502, body: Buffer.alloc(0) });
     return res.status(502).json({ code: "upstream_unavailable" });
   }
 
@@ -445,6 +537,17 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   // trip cleanly; UTF-8 JSON is a subset of that path and works
   // identically.
   const responseBuffer = Buffer.from(await upstreamRes.arrayBuffer());
+
+  const limitOverride = await runAfter(limitHook, {
+    status: upstreamRes.status,
+    body: responseBuffer,
+  });
+  if (limitOverride) {
+    log.warn(
+      `proxy ${req.method} ${pathAfterPrefix} -> ${upstreamRes.status} replaced by ${limitOverride.status} (client limit)`,
+    );
+    return res.status(limitOverride.status).json(limitOverride.body);
+  }
 
   res.status(upstreamRes.status);
   for (const hdr of UPSTREAM_RESPONSE_HEADERS_TO_FORWARD) {
