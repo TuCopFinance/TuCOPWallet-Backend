@@ -193,22 +193,18 @@ function normalizeForMatch(path: string): string {
 // True when the raw path could reach upstream as a different path than the
 // one the gates below were checked on. fetch() parses the upstream URL with
 // the WHATWG parser, which resolves `.` and `..` segments (also as %2e) and
-// reads a backslash as a slash, and an encoded slash may be decoded by the
-// upstream router. Any of those would let a path such as
+// reads a backslash as a slash, and the upstream router decodes percent
+// escapes before it matches. Any of those would let a path such as
 // /direct/sessions/%2e%2e/parties/<id> pass the gates as a session route and
 // arrive upstream as /direct/parties/<id>, with our consumer key and without
-// the caller's party session.
+// the caller's party session. No wallet route needs anything outside the RFC
+// 3986 unreserved set plus `:` and `/`, so everything else is refused,
+// percent escapes included.
+const SAFE_PATH = /^[A-Za-z0-9._~:/-]*$/;
+
 export function hasUnsafePathSegment(path: string): boolean {
-  if (/%2f|%5c|\\/i.test(path)) return true;
-  return path.split("/").some((segment) => {
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(segment);
-    } catch {
-      return true;
-    }
-    return decoded === "." || decoded === "..";
-  });
+  if (!SAFE_PATH.test(path)) return true;
+  return path.split("/").some((segment) => segment === "." || segment === "..");
 }
 
 const PROXY_ROUTE_PATTERNS = PROXY_UPSTREAM_PREFIXES.flatMap((prefix) => [

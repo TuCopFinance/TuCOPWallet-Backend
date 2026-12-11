@@ -1073,6 +1073,11 @@ describe("dot segments and encoded separators (path traversal)", () => {
     "/direct/sessions/a%5c..%5cparties",
     "/direct/sessions/a\\..\\parties",
     "/direct/sessions/%zz",
+    "/p2p/onramp/%6frders",
+    "/direct/sessions/p%61rties",
+    "/direct/quotes/%2e%2ex",
+    "/direct/quotes/a b",
+    "/direct/quotes/a;b",
   ])("flags %s", (path) => {
     expect(hasUnsafePathSegment(path)).toBe(true);
   });
@@ -1082,7 +1087,8 @@ describe("dot segments and encoded separators (path traversal)", () => {
     "/p2p/onramp/orders",
     "/direct/quotes/a.b",
     "/direct/quotes/x..y",
-    "/direct/quotes/%2e%2ex",
+    "/direct/withdrawals/wdr_1",
+    "/direct/parties/pty_1~a:b",
     "/document-types",
   ])("leaves %s alone", (path) => {
     expect(hasUnsafePathSegment(path)).toBe(false);
@@ -1101,11 +1107,30 @@ describe("dot segments and encoded separators (path traversal)", () => {
     ["POST", "/p2p/x/%2e%2e/onramp/orders"],
     ["POST", "/direct/sessions/%2e%2e/payments"],
     ["POST", "/direct/sessions/%2e%2e/limits"],
+    ["POST", "/p2p/onramp/%6frders"],
+    ["GET", "/p2p/onramp/%6frders"],
+    ["GET", `/direct/sessions/p%61rties/${ID}`],
   ])("%s %s is refused before upstream", async (method, path) => {
     const res = await raw(method, `/api/tucopramp${path}`);
     expect(res.status).toBe(400);
     expect(res.body.code).toBe("invalid_path");
     expect(captured).toHaveLength(0);
+  });
+
+  it("forwards a wallet route with a query string byte-identically", async () => {
+    const res = await raw("GET", "/api/tucopramp/p2p/orders?type=onramp&limit=10");
+    expect(res.status).toBe(200);
+    expect(captured[0]!.url).toBe(
+      "https://api.ramp.tucop.xyz/p2p/orders?type=onramp&limit=10",
+    );
+  });
+
+  it("does not hold the query string to the path rule", async () => {
+    const res = await raw("GET", "/api/tucopramp/document-types?country=C%4F&x=a%20b");
+    expect(res.status).toBe(200);
+    expect(captured[0]!.url).toBe(
+      "https://api.ramp.tucop.xyz/direct/document-types?country=C%4F&x=a%20b",
+    );
   });
 
   it("still forwards a normal session route", async () => {
