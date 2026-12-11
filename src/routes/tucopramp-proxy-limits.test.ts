@@ -176,7 +176,14 @@ describe('P2P orders', () => {
     expect(key).not.toContain('1020304050')
     expect(service).toBe('p2p_onramp')
     expect(amount).toBe(300000n)
-    expect(engine.confirm).toHaveBeenCalledWith(expect.anything(), 'pending:1', 'o1', 300000n, 'AWAITING_PROOF')
+    expect(engine.confirm).toHaveBeenCalledWith(
+      expect.anything(),
+      'pending:1',
+      'o1',
+      300000n,
+      'AWAITING_PROOF',
+      null,
+    )
     expect(engine.linkWallet).toHaveBeenCalledWith(expect.anything(), WALLET, key)
   })
 
@@ -197,13 +204,37 @@ describe('P2P orders', () => {
     expect(engine.confirm).not.toHaveBeenCalled()
   })
 
-  it('releases the hold when upstream is unreachable', async () => {
+  it('keeps the hold when upstream is unreachable, since the order may exist', async () => {
     global.fetch = (async () => {
       throw new Error('ECONNRESET')
     }) as typeof global.fetch
     const res = await postOrder()
     expect(res.status).toBe(502)
-    expect(engine.release).toHaveBeenCalled()
+    expect(engine.release).not.toHaveBeenCalled()
+    expect(engine.confirm).not.toHaveBeenCalled()
+  })
+
+  it('keeps the hold when upstream answers 5xx', async () => {
+    upstream = { status: 503, body: { code: 'unavailable' } }
+    const res = await postOrder()
+    expect(res.status).toBe(503)
+    expect(engine.release).not.toHaveBeenCalled()
+    expect(engine.confirm).not.toHaveBeenCalled()
+  })
+
+  it('confirms with the status time upstream reported', async () => {
+    upstream = {
+      status: 200,
+      body: {
+        order_id: 'o2',
+        gross_amount_cop: 300000,
+        status: 'AWAITING_PROOF',
+        created_at: '2026-12-10T05:00:00.000Z',
+        updated_at: '2026-12-10T05:00:03.000Z',
+      },
+    }
+    expect((await postOrder()).status).toBe(200)
+    expect(engine.confirm.mock.calls[0][5]).toEqual(new Date('2026-12-10T05:00:03.000Z'))
   })
 
   it('checks quotes without holding anything', async () => {
@@ -272,7 +303,14 @@ describe('Direct pay', () => {
     const res = await pay()
     expect(res.status).toBe(201)
     expect(engine.reserve.mock.calls[0].slice(1, 4)).toEqual(['party:pty_1', 'pay', 25_100_000n])
-    expect(engine.confirm).toHaveBeenCalledWith(expect.anything(), 'pending:1', 'op_1', 25_100_000n, 'awaiting_funds')
+    expect(engine.confirm).toHaveBeenCalledWith(
+      expect.anything(),
+      'pending:1',
+      'op_1',
+      25_100_000n,
+      'awaiting_funds',
+      null,
+    )
     // One session lookup for both calls.
     expect(calls.filter((c) => c.url.endsWith('/sessions/current'))).toHaveLength(1)
   })

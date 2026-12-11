@@ -19,11 +19,14 @@ jest.mock('../lib/db', () => ({
 }))
 
 const mockUpdateOperationStatus = jest.fn()
-const mockRecordIncident = jest.fn()
+const mockWithTransaction = jest.fn(
+  async (_db: unknown, fn: (q: { query: jest.Mock }) => Promise<unknown>) => fn({ query: mockQuery }),
+)
 
 jest.mock('../tucopramp-limits/engine', () => ({
   updateOperationStatus: (...a: unknown[]) => mockUpdateOperationStatus(...a),
-  recordIncident: (...a: unknown[]) => mockRecordIncident(...a),
+  withTransaction: (...a: [unknown, (q: { query: jest.Mock }) => Promise<unknown>]) =>
+    mockWithTransaction(...a),
 }))
 
 function setEnv(vars: Record<string, string | undefined>): void {
@@ -457,7 +460,6 @@ describe('POST /api/tucopramp/webhooks/p2p configuration', () => {
 describe('POST /api/tucopramp/webhooks/p2p client limits accounting', () => {
   beforeEach(() => {
     mockUpdateOperationStatus.mockReset()
-    mockRecordIncident.mockReset()
     mockUpdateOperationStatus.mockResolvedValue({ clientKey: 'doc:abc', service: 'p2p_onramp' })
     setEnv({
       RAMP_CLIENT_LIMITS_ENABLED: 'true',
@@ -480,23 +482,22 @@ describe('POST /api/tucopramp/webhooks/p2p client limits accounting', () => {
       'COMPLETED',
       new Date('2026-11-07T05:00:00.000Z'),
     )
-    expect(mockRecordIncident).not.toHaveBeenCalled()
   })
 
-  it('records an incident for a rejected on-ramp', async () => {
-    const body = orderEnvelope({ status: 'REJECTED' })
+  it('stores the receipt and moves the status in one transaction', async () => {
+    const body = orderEnvelope({ status: 'COMPLETED' })
     await post(body, signedHeaders(body))
-    expect(mockRecordIncident).toHaveBeenCalledWith(
-      expect.anything(),
-      'doc:abc',
-      new Date('2026-11-07T05:00:00.000Z'),
-    )
+    expect(mockWithTransaction).toHaveBeenCalledTimes(1)
+    expect(mockQuery).toHaveBeenCalledTimes(1)
+    expect(mockUpdateOperationStatus.mock.calls[0]![0]).toEqual({ query: mockQuery })
   })
 
-  it('does not record an incident for a rejected off-ramp', async () => {
-    const body = orderEnvelope({ status: 'REJECTED', kind: 'offramp' })
+  it('does not open a transaction while client limits are off', async () => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
+    const body = orderEnvelope({ status: 'COMPLETED' })
     await post(body, signedHeaders(body))
-    expect(mockRecordIncident).not.toHaveBeenCalled()
+    expect(mockWithTransaction).not.toHaveBeenCalled()
+    expect(mockQuery).toHaveBeenCalledTimes(1)
   })
 
   it('does nothing for a duplicate delivery', async () => {
@@ -504,7 +505,6 @@ describe('POST /api/tucopramp/webhooks/p2p client limits accounting', () => {
     const body = orderEnvelope({ status: 'REJECTED' })
     await post(body, signedHeaders(body))
     expect(mockUpdateOperationStatus).not.toHaveBeenCalled()
-    expect(mockRecordIncident).not.toHaveBeenCalled()
   })
 
   it('does nothing while client limits are off', async () => {
@@ -514,11 +514,10 @@ describe('POST /api/tucopramp/webhooks/p2p client limits accounting', () => {
     expect(mockUpdateOperationStatus).not.toHaveBeenCalled()
   })
 
-  it('still answers 200 when accounting fails', async () => {
+  it('asks for a retry when accounting fails, so the event is not lost', async () => {
     mockUpdateOperationStatus.mockRejectedValueOnce(new Error('boom'))
     const body = orderEnvelope({ status: 'COMPLETED' })
     const res = await post(body, signedHeaders(body))
-    expect(res.status).toBe(200)
-    expect(res.body).toEqual({ received: true })
+    expect(res.status).toBe(503)
   })
 })

@@ -517,6 +517,24 @@ export async function check(
   return agg.violation
 }
 
+export async function withTransaction<T>(
+  pool: Pick<Pool, 'connect'>,
+  fn: (tx: PoolClient) => Promise<T>,
+): Promise<T> {
+  const conn = await pool.connect()
+  try {
+    await conn.query('BEGIN')
+    const out = await fn(conn)
+    await conn.query('COMMIT')
+    return out
+  } catch (err) {
+    await conn.query('ROLLBACK').catch(() => undefined)
+    throw err
+  } finally {
+    conn.release()
+  }
+}
+
 // Check and hold the amount in one step, under a per-client lock, so two
 // orders sent at the same time cannot both fit into the last of the limit.
 // The hold is a PENDING row that confirm() turns into the real operation or
@@ -555,19 +573,24 @@ export async function reserve(
   }
 }
 
+// statusAt is upstream's time for `status`, when the answer carries one. It
+// is never our clock: a webhook stamped a moment before we got here must
+// still be able to move the status.
 export async function confirm(
   db: Queryable,
   reservationId: string,
   operationId: string,
   amount: bigint,
   status: string,
+  statusAt: Date | null = null,
 ): Promise<void> {
   await db.query(
     `UPDATE ramp_client_operations
-        SET operation_id = $2, amount_units = $3, status = $4, status_at = now()
+        SET operation_id = $2, amount_units = $3, status = $4, status_at = $5
       WHERE operation_id = $1`,
-    [reservationId, operationId, amount.toString(), status],
+    [reservationId, operationId, amount.toString(), status, statusAt],
   )
+  await applyPendingStatus(db, operationId)
 }
 
 export async function release(db: Queryable, reservationId: string): Promise<void> {
@@ -576,24 +599,89 @@ export async function release(db: Queryable, reservationId: string): Promise<voi
 
 export async function recordOperation(
   db: Queryable,
-  args: { operationId: string; clientKey: string; service: Service; amount: bigint; status: string; at?: Date },
+  args: {
+    operationId: string
+    clientKey: string
+    service: Service
+    amount: bigint
+    status: string
+    at?: Date
+    // Upstream's time for `status`; null when the notice has none.
+    statusAt?: Date
+  },
 ): Promise<void> {
   await ensureClient(db, args.clientKey)
   await db.query(
     `INSERT INTO ramp_client_operations (operation_id, client_key, service, amount_units, status, status_at, created_at)
-     VALUES ($1, $2, $3, $4, $5, now(), coalesce($6, now()))
+     VALUES ($1, $2, $3, $4, $5, $7, coalesce($6, now()))
      ON CONFLICT (operation_id) DO NOTHING`,
-    [args.operationId, args.clientKey, args.service, args.amount.toString(), args.status, args.at ?? null],
+    [
+      args.operationId,
+      args.clientKey,
+      args.service,
+      args.amount.toString(),
+      args.status,
+      args.at ?? null,
+      args.statusAt ?? null,
+    ],
+  )
+  await applyPendingStatus(db, args.operationId)
+}
+
+export interface StatusChange {
+  clientKey: string
+  service: Service
+  status: string
+  at: Date
+}
+
+// A status for an operation we have not recorded yet (the webhook beat the
+// proxy's confirm) waits here, newest kept, until the operation shows up.
+async function parkStatus(db: Queryable, operationId: string, status: string, at: Date): Promise<void> {
+  await db.query(
+    `INSERT INTO ramp_client_pending_statuses (operation_id, status, status_at)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (operation_id) DO UPDATE
+       SET status = EXCLUDED.status, status_at = EXCLUDED.status_at
+       WHERE ramp_client_pending_statuses.status_at <= EXCLUDED.status_at`,
+    [operationId, status, at],
   )
 }
 
+export async function applyPendingStatus(db: Queryable, operationId: string): Promise<StatusChange | null> {
+  const { rows } = await db.query<{ client_key: string; service: Service; status: string; status_at: Date }>(
+    `WITH p AS (
+       DELETE FROM ramp_client_pending_statuses WHERE operation_id = $1
+       RETURNING status, status_at
+     )
+     UPDATE ramp_client_operations o SET status = p.status, status_at = p.status_at
+       FROM p
+      WHERE o.operation_id = $1 AND (o.status_at IS NULL OR o.status_at <= p.status_at)
+      RETURNING o.client_key, o.service, o.status, o.status_at`,
+    [operationId],
+  )
+  const row = rows[0]
+  if (!row) return null
+  const change = { clientKey: row.client_key, service: row.service, status: row.status, at: row.status_at }
+  await recordStatusIncident(db, change)
+  return change
+}
+
+// A rejected on-ramp means the payment never arrived: an incident.
+async function recordStatusIncident(db: Queryable, change: StatusChange): Promise<void> {
+  if (change.service === 'p2p_onramp' && change.status === 'REJECTED') {
+    await recordIncident(db, change.clientKey, change.at)
+  }
+}
+
 // Webhooks can arrive out of order; an older status never overwrites a newer.
+// One that arrives before the operation is recorded is parked, not dropped.
 export async function updateOperationStatus(
   db: Queryable,
   operationId: string,
   status: string,
   at: Date,
-): Promise<{ clientKey: string; service: Service } | null> {
+): Promise<StatusChange | null> {
   const { rows } = await db.query<{ client_key: string; service: Service }>(
     `UPDATE ramp_client_operations SET status = $2, status_at = $3
       WHERE operation_id = $1 AND (status_at IS NULL OR status_at <= $3)
@@ -601,7 +689,16 @@ export async function updateOperationStatus(
     [operationId, status, at],
   )
   const row = rows[0]
-  return row ? { clientKey: row.client_key, service: row.service } : null
+  if (row) {
+    const change = { clientKey: row.client_key, service: row.service, status, at }
+    await recordStatusIncident(db, change)
+    return change
+  }
+  const known = await db.query('SELECT 1 FROM ramp_client_operations WHERE operation_id = $1', [operationId])
+  if ((known.rowCount ?? 0) > 0) return null
+  await parkStatus(db, operationId, status, at)
+  // The operation may have been recorded between the two statements above.
+  return applyPendingStatus(db, operationId)
 }
 
 export async function recordIncident(db: Queryable, clientKey: string, at: Date): Promise<void> {

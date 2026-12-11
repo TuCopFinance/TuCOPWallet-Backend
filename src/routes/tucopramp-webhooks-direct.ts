@@ -27,6 +27,7 @@ import {
   recordIncident,
   recordOperation,
   updateOperationStatus,
+  withTransaction,
 } from '../tucopramp-limits/engine'
 
 const log = createLogger('routes:tucopramp-webhooks-direct')
@@ -86,6 +87,7 @@ async function onWithdrawDrained(db: Db, data: Data): Promise<void> {
     amount: toUnits(amount.amount, 'withdraw'),
     status,
     at: date(str(data, 'created_at')) ?? undefined,
+    statusAt: date(str(data, 'updated_at')) ?? date(str(data, 'created_at')) ?? undefined,
   })
   // Already recorded by an earlier notice for the same payout: move its status.
   const updatedAt = date(str(data, 'updated_at')) ?? date(str(data, 'created_at'))
@@ -118,6 +120,7 @@ async function onDepositReceived(db: Db, data: Data): Promise<void> {
     amount: toUnits(amount.amount, 'deposit'),
     status: 'received',
     at: date(str(data, 'created_at')) ?? undefined,
+    statusAt: date(str(data, 'created_at')) ?? undefined,
   })
 }
 
@@ -220,15 +223,24 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
     return res.status(503).json({ code: 'webhook_storage_unavailable' })
   }
 
+  // With client limits on, the receipt and the accounting commit together: a
+  // receipt stored without its accounting would turn upstream's retry into a
+  // duplicate and lose the event for good.
+  const accounting = env.RAMP_CLIENT_LIMITS_ENABLED
   let inserted: boolean
   try {
-    const result = await db.query(
-      `INSERT INTO tucopramp_direct_webhook_events (event_id, type)
-       VALUES ($1, $2)
-       ON CONFLICT (event_id) DO NOTHING`,
-      [eventId, type],
-    )
-    inserted = (result.rowCount ?? 0) > 0
+    const store = async (q: Db): Promise<boolean> => {
+      const result = await q.query(
+        `INSERT INTO tucopramp_direct_webhook_events (event_id, type)
+         VALUES ($1, $2)
+         ON CONFLICT (event_id) DO NOTHING`,
+        [eventId, type],
+      )
+      const stored = (result.rowCount ?? 0) > 0
+      if (stored && accounting) await handler(q, data as Data)
+      return stored
+    }
+    inserted = accounting ? await withTransaction(db, store) : await store(db)
   } catch (err) {
     Sentry.captureException(err, {
       tags: { event: 'tucopramp_direct_webhook_persist_failed' },
@@ -249,24 +261,6 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
     }),
   )
   tucoprampWebhookEventsTotal.inc({ type, outcome: inserted ? 'stored' : 'duplicate' })
-
-  if (inserted && env.RAMP_CLIENT_LIMITS_ENABLED) {
-    // The event is recorded, so an accounting failure is ours to alert on,
-    // not upstream's to retry: a retry would be deduplicated and skip it.
-    try {
-      await handler(db, data as Data)
-    } catch (err) {
-      Sentry.captureException(err, {
-        tags: { event: 'tucopramp_client_limits_accounting_failed' },
-        extra: { event_id: eventId, type },
-      })
-      log.warn(
-        `client limits accounting failed for ${eventId}: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      )
-    }
-  }
 
   return res.status(200).json({ received: true })
 })

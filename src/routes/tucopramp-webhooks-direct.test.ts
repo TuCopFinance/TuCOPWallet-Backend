@@ -26,6 +26,8 @@ jest.mock('../tucopramp-limits/engine', () => ({
   recordIncident: (...a: unknown[]) => mockEngine.recordIncident(...a),
   recordOperation: (...a: unknown[]) => mockEngine.recordOperation(...a),
   updateOperationStatus: (...a: unknown[]) => mockEngine.updateOperationStatus(...a),
+  withTransaction: (_db: unknown, fn: (q: { query: jest.Mock }) => Promise<unknown>) =>
+    fn({ query: mockQuery }),
   partyClientKey: (id: string) => `party:${id}`,
 }))
 
@@ -169,11 +171,10 @@ describe('POST /api/tucopramp/webhooks/direct accounting', () => {
     expect(mockEngine.updateOperationStatus).not.toHaveBeenCalled()
   })
 
-  it('still answers 200 when accounting fails', async () => {
+  it('asks for a retry when accounting fails, so the event is not lost', async () => {
     mockEngine.updateOperationStatus.mockRejectedValueOnce(new Error('boom'))
     const res = await post(envelope('operation.updated', OPERATION))
-    expect(res.status).toBe(200)
-    expect(res.body).toEqual({ received: true })
+    expect(res.status).toBe(503)
   })
 
   it.each([
@@ -200,6 +201,7 @@ describe('POST /api/tucopramp/webhooks/direct accounting', () => {
       amount: 125_500_000n,
       status: 'completed',
       at: new Date('2026-12-10T04:00:00.000Z'),
+      statusAt: new Date('2026-12-10T04:05:00.000Z'),
     })
     expect(mockEngine.updateOperationStatus).toHaveBeenCalledWith(
       expect.anything(),
@@ -234,6 +236,7 @@ describe('POST /api/tucopramp/webhooks/direct accounting', () => {
       amount: 300_000_000n,
       status: 'received',
       at: new Date('2026-12-10T03:00:00.000Z'),
+      statusAt: new Date('2026-12-10T03:00:00.000Z'),
     })
   })
 

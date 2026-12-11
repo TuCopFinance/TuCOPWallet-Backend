@@ -59,7 +59,7 @@ import { env } from '../lib/env'
 import { createLogger } from '../lib/logger'
 import { tucoprampWebhookEventsTotal } from '../lib/metrics'
 import { Sentry } from '../lib/sentry'
-import { recordIncident, updateOperationStatus } from '../tucopramp-limits/engine'
+import { updateOperationStatus, withTransaction } from '../tucopramp-limits/engine'
 
 const log = createLogger('routes:tucopramp-webhooks')
 
@@ -208,18 +208,29 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
     return res.status(503).json({ code: 'webhook_storage_unavailable' })
   }
 
+  // With client limits on, the receipt and the accounting commit together: a
+  // receipt stored without its accounting would turn upstream's retry into a
+  // duplicate and lose the status for good.
+  const accounting = env.RAMP_CLIENT_LIMITS_ENABLED
   let inserted: boolean
   try {
-    const result = await db.query(
-      `INSERT INTO tucopramp_webhook_events
-         (external_ref, order_id, kind, status, updated_at)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (external_ref) DO NOTHING`,
-      [externalRef, update.orderId, update.kind, update.status, update.updatedAt],
-    )
-    inserted = (result.rowCount ?? 0) > 0
+    const store = async (q: Pick<typeof db, 'query'>): Promise<boolean> => {
+      const result = await q.query(
+        `INSERT INTO tucopramp_webhook_events
+           (external_ref, order_id, kind, status, updated_at)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (external_ref) DO NOTHING`,
+        [externalRef, update.orderId, update.kind, update.status, update.updatedAt],
+      )
+      const stored = (result.rowCount ?? 0) > 0
+      if (stored && accounting) {
+        await updateOperationStatus(q, update.orderId, update.status, new Date(update.updatedAt))
+      }
+      return stored
+    }
+    inserted = accounting ? await withTransaction(db, store) : await store(db)
   } catch (err) {
-    // A failed write means the event is NOT recorded, so the retry is wanted.
+    // Nothing was recorded, so the retry is wanted.
     Sentry.captureException(err, {
       tags: { event: 'tucopramp_webhook_persist_failed' },
       extra: { order_id: update.orderId, status: update.status },
@@ -247,29 +258,6 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
     }),
   )
   tucoprampWebhookEventsTotal.inc({ type, outcome: inserted ? 'stored' : 'duplicate' })
-
-  if (inserted && env.RAMP_CLIENT_LIMITS_ENABLED) {
-    // The event is already stored, so a failure here must not ask upstream to
-    // retry: the retry would be a duplicate and skip this step anyway.
-    try {
-      const at = new Date(update.updatedAt)
-      const row = await updateOperationStatus(db, update.orderId, update.status, at)
-      // A rejected on-ramp means the payment never arrived: an incident.
-      if (row && update.kind === 'onramp' && update.status === 'REJECTED') {
-        await recordIncident(db, row.clientKey, at)
-      }
-    } catch (err) {
-      Sentry.captureException(err, {
-        tags: { event: 'tucopramp_client_limits_accounting_failed' },
-        extra: { order_id: update.orderId, status: update.status },
-      })
-      log.warn(
-        `client limits accounting failed for ${update.orderId}: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      )
-    }
-  }
 
   return res.status(200).json({ received: true })
 })

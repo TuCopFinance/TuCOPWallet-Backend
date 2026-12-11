@@ -112,6 +112,21 @@ function moneyUnits(value: unknown, service: Service): bigint | null {
   return frac.length > 6 && /[1-9]/.test(frac.slice(6)) ? units + 1n : units
 }
 
+// Upstream's own time for the status it answered, never ours.
+function upstreamTime(body: Record<string, unknown> | null): Date | null {
+  const raw = body?.updated_at ?? body?.created_at
+  if (typeof raw !== 'string') return null
+  const ms = Date.parse(raw)
+  return Number.isNaN(ms) ? null : new Date(ms)
+}
+
+// Only a clear refusal frees the hold. After a timeout or a 5xx upstream may
+// have created the operation anyway, so the hold stays until it goes stale
+// instead of freeing a limit that is really in use.
+function refused(status: number): boolean {
+  return status >= 400 && status < 500
+}
+
 const P2P_ROUTES: Record<string, { service: Service; create: boolean }> = {
   '/p2p/onramp/quote': { service: 'p2p_onramp', create: false },
   '/p2p/onramp/orders': { service: 'p2p_onramp', create: true },
@@ -157,12 +172,12 @@ async function p2pHook(req: HookRequest, route: { service: Service; create: bool
       const res = up.status >= 200 && up.status < 300 ? parseJson(up.body) : null
       const orderId = typeof res?.order_id === 'string' ? res.order_id : null
       if (!orderId) {
-        await release(req.db, held.reservationId)
+        if (refused(up.status)) await release(req.db, held.reservationId)
         return null
       }
       const gross = typeof res?.gross_amount_cop === 'number' ? BigInt(res.gross_amount_cop) : client.amount
       const status = typeof res?.status === 'string' ? res.status : 'CREATED'
-      await confirm(req.db, held.reservationId, orderId, gross, status)
+      await confirm(req.db, held.reservationId, orderId, gross, status, upstreamTime(res))
       if (signer) await linkWallet(req.db, signer, client.key)
       return null
     },
@@ -231,14 +246,14 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
         const payment = up.status === 201 || up.status === 200 ? parseJson(up.body) : null
         const id = typeof payment?.id === 'string' ? payment.id : null
         if (!id) {
-          await release(req.db, held.reservationId)
+          if (refused(up.status)) await release(req.db, held.reservationId)
           return null
         }
         quotes.delete(quoteId)
         const deposit = payment?.deposit as { amount?: unknown } | undefined
         const units = moneyUnits(deposit?.amount, 'pay') ?? quote.units
         const status = typeof payment?.status === 'string' ? payment.status : 'creating'
-        await confirm(req.db, held.reservationId, id, units, status)
+        await confirm(req.db, held.reservationId, id, units, status, upstreamTime(payment))
         return null
       },
     }
