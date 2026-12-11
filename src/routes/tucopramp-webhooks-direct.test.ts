@@ -181,6 +181,17 @@ describe('POST /api/tucopramp/webhooks/direct accounting', () => {
     expect(mockEngine.updateOperationStatus).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps the receipt when accounting fails while client limits are off', async () => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
+    mockEngine.updateOperationStatus.mockRejectedValueOnce(Object.assign(new Error('bad'), { code: '23514' }))
+    const res = await post(envelope('operation.updated', OPERATION))
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ received: true })
+    const sql = mockQuery.mock.calls.map(([q]) => String(q))
+    expect(sql).toContain('ROLLBACK TO SAVEPOINT limits_accounting')
+    expect(sql.some((q) => q.includes('tucopramp_webhook_dead_letters'))).toBe(false)
+  })
+
   it('asks for a retry when accounting hits a transient database error', async () => {
     mockEngine.updateOperationStatus.mockRejectedValueOnce(Object.assign(new Error('terminating connection'), { code: '57P01' }))
     const res = await post(envelope('operation.updated', OPERATION))

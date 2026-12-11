@@ -24,6 +24,7 @@ export async function resolveParty(
   upstream: string,
   consumerKey: string,
   now: number = Date.now(),
+  timeoutMs: number = TIMEOUT_MS,
 ): Promise<PartyLookup> {
   const cacheKey = createHash('sha256').update(token).digest('hex')
   const hit = cache.get(cacheKey)
@@ -35,7 +36,7 @@ export async function resolveParty(
       method: 'GET',
       headers: { 'X-TuCOPRamp-Key': consumerKey, 'X-TuCOPRamp-Party-Session': token },
     },
-    TIMEOUT_MS,
+    timeoutMs,
   )
   if (res.status === 401) return { kind: 'invalid_session' }
   if (!res.ok) throw new Error(`sessions/current answered ${res.status}`)

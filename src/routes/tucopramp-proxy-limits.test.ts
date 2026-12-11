@@ -4,7 +4,8 @@ import { privateKeyToAccount } from 'viem/accounts'
 import { _resetParsedEnvForTests } from '../lib/env'
 import { ClientLevelsConfigError } from '../tucopramp-limits/config'
 import { _resetPartyCacheForTests } from '../tucopramp-limits/party'
-import { _resetQuotesForTests } from '../tucopramp-limits/proxy-hooks'
+import { _resetQuotesForTests, _settleRecordingsForTests } from '../tucopramp-limits/proxy-hooks'
+import { _resetReportsForTests } from '../tucopramp-limits/report'
 
 const REAL_FETCH = global.fetch
 
@@ -118,6 +119,7 @@ beforeEach(() => {
   engine.reserve.mockResolvedValue({ ok: true, reservationId: 'pending:1' })
   _resetPartyCacheForTests()
   _resetQuotesForTests()
+  _resetReportsForTests()
   installFetch()
   setEnv(ENV)
 })
@@ -176,6 +178,7 @@ describe('limits off', () => {
     upstream = { status: 201, body: { id: 'dep_9', status: 'active' } }
     const res = await newDeposit()
     expect(res.status).toBe(201)
+    await _settleRecordingsForTests()
     expect(engine.check).not.toHaveBeenCalled()
     expect(engine.linkResource).toHaveBeenCalledWith(expect.anything(), 'dep_9', 'party:pty_1', 'deposit')
   })
@@ -187,6 +190,25 @@ describe('limits off', () => {
     const res = await newDeposit()
     expect(res.status).toBe(201)
     expect(res.body.id).toBe('dep_9')
+    await _settleRecordingsForTests()
+    expect(engine.linkResource).not.toHaveBeenCalled()
+  })
+
+  it('forwards before looking up the party, so the call waits on nothing new', async () => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
+    upstream = { status: 201, body: { id: 'dep_9', status: 'active' } }
+    await newDeposit()
+    await _settleRecordingsForTests()
+    expect(calls.map((c) => c.url.endsWith('/direct/sessions/current'))).toEqual([false, true])
+  })
+
+  it('records nothing when upstream refuses the address', async () => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
+    upstream = { status: 422, body: { code: 'invalid' } }
+    const res = await newDeposit()
+    expect(res.status).toBe(422)
+    await _settleRecordingsForTests()
+    expect(calls).toHaveLength(1)
     expect(engine.linkResource).not.toHaveBeenCalled()
   })
 
@@ -197,6 +219,7 @@ describe('limits off', () => {
     const res = await newDeposit()
     expect(res.status).toBe(201)
     expect(res.body.id).toBe('dep_9')
+    await _settleRecordingsForTests()
     expect(mockCaptureException).toHaveBeenCalled()
   })
 })

@@ -29,6 +29,12 @@ jest.mock('../tucopramp-limits/engine', () => ({
     mockWithTransaction(...a),
 }))
 
+// With client limits off the accounting runs under a savepoint, whose
+// statements carry no parameters.
+function receiptCalls(): typeof mockQuery.mock.calls {
+  return mockQuery.mock.calls.filter((c) => c[1] !== undefined)
+}
+
 function setEnv(vars: Record<string, string | undefined>): void {
   for (const [k, v] of Object.entries(vars)) {
     if (v === undefined) {
@@ -111,7 +117,7 @@ describe('POST /api/tucopramp/webhooks/p2p signature', () => {
     const res = await post(body, signedHeaders(body))
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ received: true })
-    expect(mockQuery).toHaveBeenCalledTimes(1)
+    expect(receiptCalls()).toHaveLength(1)
   })
 
   it('rejects a signature computed over the body alone', async () => {
@@ -202,7 +208,7 @@ describe('POST /api/tucopramp/webhooks/p2p signature', () => {
     const body = orderEnvelope()
     const res = await post(body, signedHeaders(body, { secrets: [OTHER_SECRET, SECRET] }))
     expect(res.status).toBe(200)
-    expect(mockQuery).toHaveBeenCalledTimes(1)
+    expect(receiptCalls()).toHaveLength(1)
   })
 
   it('accepts when the matching signature comes first', async () => {
@@ -267,7 +273,7 @@ describe('POST /api/tucopramp/webhooks/p2p persistence', () => {
     const second = orderEnvelope({ updated_at: '2026-11-07T06:30:00.000Z' })
     await post(second, signedHeaders(second))
 
-    const refs = mockQuery.mock.calls.map((c) => c[1][0])
+    const refs = receiptCalls().map((c) => c[1][0])
     expect(refs).toHaveLength(2)
     expect(refs[0]).not.toBe(refs[1])
     expect(refs[0]).toContain(':AWAITING_PROOF:2026-11-07T05:00:00.000Z')
@@ -282,7 +288,7 @@ describe('POST /api/tucopramp/webhooks/p2p persistence', () => {
     const res = await post(body, signedHeaders(body))
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ received: true })
-    const refs = mockQuery.mock.calls.map((c) => c[1][0])
+    const refs = receiptCalls().map((c) => c[1][0])
     expect(refs[0]).toBe(refs[1])
   })
 
@@ -299,7 +305,7 @@ describe('POST /api/tucopramp/webhooks/p2p persistence', () => {
     await post(a, signedHeaders(a))
     const b = orderEnvelope({ status: 'COMPLETED' })
     await post(b, signedHeaders(b))
-    const refs = mockQuery.mock.calls.map((c) => c[1][0])
+    const refs = receiptCalls().map((c) => c[1][0])
     expect(refs[0]).not.toBe(refs[1])
   })
 
@@ -447,7 +453,7 @@ describe('POST /api/tucopramp/webhooks/p2p configuration', () => {
     const body = orderEnvelope()
     const res = await post(body, signedHeaders(body))
     expect(res.status).toBe(200)
-    expect(mockQuery).toHaveBeenCalledTimes(1)
+    expect(receiptCalls()).toHaveLength(1)
     setEnv({ TUCOPRAMP_PROXY_ENABLED: undefined })
   })
 
@@ -535,5 +541,17 @@ describe('POST /api/tucopramp/webhooks/p2p client limits accounting', () => {
     await post(body, signedHeaders(body))
     const dead = mockQuery.mock.calls.find(([sql]) => String(sql).includes('tucopramp_webhook_dead_letters'))
     expect(dead).toBeUndefined()
+  })
+
+  it('keeps the receipt when accounting fails while client limits are off', async () => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
+    mockUpdateOperationStatus.mockRejectedValueOnce(Object.assign(new Error('bad'), { code: '23514' }))
+    const body = orderEnvelope({ status: 'COMPLETED' })
+    const res = await post(body, signedHeaders(body))
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ received: true })
+    const sql = mockQuery.mock.calls.map(([q]) => String(q))
+    expect(sql).toContain('ROLLBACK TO SAVEPOINT limits_accounting')
+    expect(sql.some((q) => q.includes('tucopramp_webhook_dead_letters'))).toBe(false)
   })
 })

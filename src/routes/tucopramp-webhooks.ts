@@ -62,6 +62,7 @@ import { tucoprampWebhookEventsTotal } from '../lib/metrics'
 import { Sentry } from '../lib/sentry'
 import { describeError, recordDeadLetter } from '../tucopramp-limits/dead-letters'
 import { updateOperationStatus, withTransaction } from '../tucopramp-limits/engine'
+import { accountBestEffort } from '../tucopramp-limits/report'
 
 const log = createLogger('routes:tucopramp-webhooks')
 
@@ -210,10 +211,11 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
     return res.status(503).json({ code: 'webhook_storage_unavailable' })
   }
 
-  // The receipt and the accounting commit together, flag on or off: a receipt
-  // stored without its accounting would turn upstream's retry into a
-  // duplicate and lose the status for good. With the flag off the accounting is
-  // still kept, so turning limits on finds the usage already counted.
+  // The receipt and the accounting commit together: a receipt stored without
+  // its accounting would turn upstream's retry into a duplicate and lose the
+  // status for good. With the flag off the accounting is still kept, so turning
+  // limits on finds the usage already counted, but its failure never costs
+  // the receipt.
   let inserted: boolean
   try {
     const store = async (q: Pick<typeof db, 'query'>): Promise<boolean> => {
@@ -226,7 +228,10 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
       )
       const stored = (result.rowCount ?? 0) > 0
       if (stored) {
-        await updateOperationStatus(q, update.orderId, update.status, new Date(update.updatedAt))
+        const account = () =>
+          updateOperationStatus(q, update.orderId, update.status, new Date(update.updatedAt))
+        if (env.RAMP_CLIENT_LIMITS_ENABLED) await account()
+        else await accountBestEffort(q, account, { source: 'p2p', type })
       }
       return stored
     }

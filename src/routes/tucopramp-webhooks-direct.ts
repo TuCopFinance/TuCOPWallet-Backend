@@ -22,6 +22,7 @@ import { tucoprampWebhookEventsTotal } from '../lib/metrics'
 import { Sentry } from '../lib/sentry'
 import { toUnits } from '../tucopramp-limits/config'
 import { describeError, recordDeadLetter } from '../tucopramp-limits/dead-letters'
+import { accountBestEffort } from '../tucopramp-limits/report'
 import { convertPendingFiat, fiatPerUsdc, fiatToUnits, isFiat } from '../tucopramp-limits/rates'
 import {
   clientForResource,
@@ -249,10 +250,11 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
     return res.status(503).json({ code: 'webhook_storage_unavailable' })
   }
 
-  // The receipt and the accounting commit together, flag on or off: a receipt
-  // stored without its accounting would turn upstream's retry into a
-  // duplicate and lose the event for good. With the flag off the accounting is
-  // still kept, so turning limits on finds the usage already counted.
+  // The receipt and the accounting commit together: a receipt stored without
+  // its accounting would turn upstream's retry into a duplicate and lose the
+  // event for good. With the flag off the accounting is still kept, so turning
+  // limits on finds the usage already counted, but its failure never costs
+  // the receipt.
   let inserted: boolean
   try {
     const store = async (q: Db): Promise<boolean> => {
@@ -263,7 +265,10 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
         [eventId, type],
       )
       const stored = (result.rowCount ?? 0) > 0
-      if (stored) await handler(q, data as Data)
+      if (stored) {
+        if (env.RAMP_CLIENT_LIMITS_ENABLED) await handler(q, data as Data)
+        else await accountBestEffort(q, () => handler(q, data as Data), { source: 'direct', type })
+      }
       return stored
     }
     inserted = await withTransaction(db, store)
