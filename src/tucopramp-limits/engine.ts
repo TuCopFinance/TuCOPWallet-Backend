@@ -141,27 +141,45 @@ export interface Usage {
   open: number
 }
 
+// Whose usage: the document, or the share its unproven P2P wallets have
+// together. The document counts what was completed from any wallet, plus the
+// holds and open orders of its proven wallets (and rows with no wallet, such as
+// the Direct services), so a stranger typing the document cannot use up its
+// owner's limits. The unproven wallets share one small pool between them, so
+// they cannot go over the document's limits by more than one such order.
+export type UsageScope = 'document' | 'unproven'
+
 export async function loadUsage(
   db: Queryable,
   clientKey: string,
   service: Service,
   now: Date,
+  scope: UsageScope = 'document',
 ): Promise<Usage> {
   const { day, month } = periodStarts(now)
   const staleBefore = new Date(now.getTime() - STALE_RESERVATION_MS)
   const unconfirmedBefore = new Date(now.getTime() - UNCONFIRMED_TTL_MS)
+  const proven = `EXISTS (
+               SELECT 1 FROM ramp_client_wallets w
+                WHERE w.wallet_address = o.wallet_address AND w.client_key = o.client_key
+                  AND w.proven_at IS NOT NULL)`
+  const whose =
+    scope === 'unproven'
+      ? `AND o.wallet_address IS NOT NULL AND NOT (o.status = ANY($6::text[])) AND NOT ${proven}`
+      : `AND (o.status = ANY($6::text[]) OR o.wallet_address IS NULL OR ${proven})`
   const { rows } = await db.query<{ day: string | null; month: string | null; open: string }>(
     `SELECT coalesce(sum(amount_units) FILTER (WHERE created_at >= $3), 0) AS day,
             coalesce(sum(amount_units) FILTER (WHERE created_at >= $4), 0) AS month,
             count(*) FILTER (
               WHERE NOT (status = ANY($6::text[])) AND status <> '${UNCONFIRMED_STATUS}'
             ) AS open
-       FROM ramp_client_operations
+       FROM ramp_client_operations o
       WHERE client_key = $1 AND service = $2
         AND created_at >= least($3, $4)
         AND NOT (status = ANY($5::text[]))
         AND NOT (status = '${PENDING_STATUS}' AND created_at < $7)
-        AND NOT (status = '${UNCONFIRMED_STATUS}' AND created_at < $8)`,
+        AND NOT (status = '${UNCONFIRMED_STATUS}' AND created_at < $8)
+        ${whose}`,
     [clientKey, service, day, month, RELEASED_STATUSES, COMPLETED_STATUSES, staleBefore, unconfirmedBefore],
   )
   const row = rows[0]
@@ -324,6 +342,8 @@ export interface Violation {
   limit: string | null
   remaining: string | null
   resets_at: string | null
+  // Set when the refusal is a deposit or withdrawal pause.
+  paused_until?: string
 }
 
 export function findViolation(args: {
@@ -467,16 +487,59 @@ export async function loadContext(db: Queryable, clientKey: string, now: Date): 
   return { client, level: evaluateLevel(client, stats, now) }
 }
 
-// True when the wallet already belongs to another document, or the document
-// already used another wallet.
+// True when the wallet is proven for another document, or another wallet is
+// proven for this one. Unproven links never lock anyone out: anyone can type
+// a document, only a completed operation speaks for it.
 export async function walletConflict(db: Queryable, clientKey: string, wallet: string): Promise<boolean> {
   const { rows } = await db.query<{ owner: string | null; others: string }>(
-    `SELECT (SELECT client_key FROM ramp_client_wallets WHERE wallet_address = $2) AS owner,
-            (SELECT count(*) FROM ramp_client_wallets WHERE client_key = $1 AND wallet_address <> $2) AS others`,
+    `SELECT (SELECT client_key FROM ramp_client_wallets
+              WHERE wallet_address = $2 AND proven_at IS NOT NULL) AS owner,
+            (SELECT count(*) FROM ramp_client_wallets
+              WHERE client_key = $1 AND wallet_address <> $2 AND proven_at IS NOT NULL) AS others`,
     [clientKey, wallet.toLowerCase()],
   )
   const row = rows[0]
   return (row?.owner != null && row.owner !== clientKey) || Number(row?.others ?? 0) > 0
+}
+
+export async function walletProven(db: Queryable, clientKey: string, wallet: string): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `SELECT 1 FROM ramp_client_wallets
+      WHERE wallet_address = $2 AND client_key = $1 AND proven_at IS NOT NULL`,
+    [clientKey, wallet.toLowerCase()],
+  )
+  return (rowCount ?? 0) > 0
+}
+
+// What the unproven wallets of a document may use together: level-1 amounts
+// and one open order, whatever the document's level. The document's own
+// limits still apply on top.
+export function unprovenLimits(
+  docLimits: ServiceLimits | null,
+  service: Service,
+  cfg: ClientLevelsConfig = getClientLevelsConfig(),
+): ServiceLimits | null {
+  if (!docLimits) return null
+  const base = cfg.levels[1].services[service] ?? docLimits
+  return { ...base, max_open_operations: 1 }
+}
+
+// Operations placed before support unlinked the wallet do not count.
+const AFTER_UNLINK = `NOT EXISTS (
+  SELECT 1 FROM ramp_client_wallet_unlinks u
+   WHERE u.wallet_address = o.wallet_address AND u.client_key = o.client_key
+     AND o.created_at <= u.unlinked_at)`
+
+// The first completed operation from a wallet proves its link to the document.
+async function proveWallet(db: Queryable, operationId: string, at: Date | null): Promise<void> {
+  await db.query(
+    `UPDATE ramp_client_wallets w SET proven_at = coalesce($2, now())
+       FROM ramp_client_operations o
+      WHERE o.operation_id = $1 AND o.wallet_address IS NOT NULL
+        AND w.wallet_address = o.wallet_address AND w.client_key = o.client_key
+        AND w.proven_at IS NULL AND ${AFTER_UNLINK}`,
+    [operationId, at],
+  )
 }
 
 export interface CheckOptions {
@@ -514,15 +577,21 @@ export async function check(
       resets_at: null,
     }
   }
-  const violation = findViolation({
-    service,
-    amount,
-    limits: limitsFor(ctx.client, level, service, cfg),
-    usage,
-    level,
-    blocked,
-    now,
-  })
+  const limits = limitsFor(ctx.client, level, service, cfg)
+  if (opts.wallet && !blocked && limits && !(await walletProven(db, clientKey, opts.wallet))) {
+    const own = await loadUsage(db, clientKey, service, now, 'unproven')
+    const ownViolation = findViolation({
+      service,
+      amount,
+      limits: unprovenLimits(limits, service, cfg),
+      usage: own,
+      level,
+      blocked,
+      now,
+    })
+    if (ownViolation) return ownViolation
+  }
+  const violation = findViolation({ service, amount, limits, usage, level, blocked, now })
   if (violation || !cfg.aggregate?.integrator[service]) return violation
   const totals = await loadServiceTotals(db, service, now)
   const agg = findAggregateViolation({ service, amount, level, totals, now, cfg })
@@ -534,7 +603,7 @@ export async function check(
 // pg-pool only listens while the client sits idle: unheard, that event would
 // crash the process. The pending query rejects on its own, so the listener
 // only remembers the error, and release() then discards the broken client.
-async function checkout(
+export async function checkout(
   pool: Pick<Pool, 'connect'>,
 ): Promise<{ conn: PoolClient; done: (failed?: unknown) => void }> {
   const conn = await pool.connect()
@@ -607,9 +676,10 @@ export async function reserve(
     }
     const reservationId = `pending:${randomUUID()}`
     await conn.query(
-      `INSERT INTO ramp_client_operations (operation_id, client_key, service, amount_units, status, created_at)
-       VALUES ($1, $2, $3, $4, '${PENDING_STATUS}', $5)`,
-      [reservationId, clientKey, service, amount.toString(), now],
+      `INSERT INTO ramp_client_operations
+         (operation_id, client_key, service, amount_units, status, created_at, wallet_address)
+       VALUES ($1, $2, $3, $4, '${PENDING_STATUS}', $5, $6)`,
+      [reservationId, clientKey, service, amount.toString(), now, opts.wallet?.toLowerCase() ?? null],
     )
     await conn.query('COMMIT')
     return { ok: true, reservationId }
@@ -638,6 +708,7 @@ export async function confirm(
       WHERE operation_id = $1`,
     [reservationId, operationId, amount.toString(), status, statusAt],
   )
+  if (COMPLETED_STATUSES.includes(status)) await proveWallet(db, operationId, statusAt)
   await applyPendingStatus(db, operationId)
 }
 
@@ -740,6 +811,7 @@ export async function applyPendingStatus(db: Queryable, operationId: string): Pr
   if (!row) return null
   const change = { clientKey: row.client_key, service: row.service, status: row.status, at: row.status_at }
   await recordStatusIncident(db, change)
+  if (COMPLETED_STATUSES.includes(change.status)) await proveWallet(db, operationId, change.at)
   return change
 }
 
@@ -768,6 +840,7 @@ export async function updateOperationStatus(
   if (row) {
     const change = { clientKey: row.client_key, service: row.service, status, at }
     await recordStatusIncident(db, change)
+    if (COMPLETED_STATUSES.includes(status)) await proveWallet(db, operationId, at)
     return change
   }
   const known = await db.query('SELECT 1 FROM ramp_client_operations WHERE operation_id = $1', [operationId])
@@ -788,12 +861,42 @@ export async function recordIncident(db: Queryable, clientKey: string, at: Date)
   )
 }
 
+// The order may complete before the link is written: the proof is looked up
+// here too. A wallet moved to another document starts unproven there.
 export async function linkWallet(db: Queryable, wallet: string, clientKey: string): Promise<void> {
   await db.query(
-    `INSERT INTO ramp_client_wallets (wallet_address, client_key) VALUES ($1, $2)
-     ON CONFLICT (wallet_address) DO UPDATE SET client_key = EXCLUDED.client_key, updated_at = now()`,
-    [wallet.toLowerCase(), clientKey],
+    `INSERT INTO ramp_client_wallets (wallet_address, client_key, proven_at)
+     VALUES ($1, $2, (
+       SELECT min(coalesce(o.status_at, o.created_at)) FROM ramp_client_operations o
+        WHERE o.client_key = $2 AND o.wallet_address = $1 AND o.status = ANY($3::text[])
+          AND ${AFTER_UNLINK}
+     ))
+     ON CONFLICT (wallet_address) DO UPDATE
+       SET client_key = EXCLUDED.client_key, updated_at = now(),
+           proven_at = CASE WHEN ramp_client_wallets.client_key = EXCLUDED.client_key
+                            THEN coalesce(ramp_client_wallets.proven_at, EXCLUDED.proven_at)
+                            ELSE EXCLUDED.proven_at END`,
+    [wallet.toLowerCase(), clientKey, COMPLETED_STATUSES],
   )
+}
+
+export async function unlinkWallet(
+  db: Queryable,
+  wallet: string,
+  clientKey: string,
+  at: Date = new Date(),
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `WITH gone AS (
+       DELETE FROM ramp_client_wallets WHERE wallet_address = $1 AND client_key = $2
+       RETURNING wallet_address, client_key
+     )
+     INSERT INTO ramp_client_wallet_unlinks (wallet_address, client_key, unlinked_at)
+     SELECT wallet_address, client_key, $3 FROM gone
+     ON CONFLICT (wallet_address, client_key) DO UPDATE SET unlinked_at = EXCLUDED.unlinked_at`,
+    [wallet.toLowerCase(), clientKey, at],
+  )
+  return (rowCount ?? 0) > 0
 }
 
 export async function clientForWallet(db: Queryable, wallet: string): Promise<string | null> {
@@ -825,8 +928,60 @@ export async function clientForResource(db: Queryable, resourceId: string): Prom
   return rows[0]?.client_key ?? null
 }
 
+export type LimitKind = 'hard' | 'soft'
+
+// Money sent to a deposit account or withdrawal address that is already open
+// still goes through upstream, so those limits are soft: they stop new and
+// re-enabled accounts and addresses, and what comes in anyway is counted.
+export function limitKindOf(service: Service): LimitKind {
+  return service === 'withdraw' || service === 'deposit' ? 'soft' : 'hard'
+}
+
+export type PausableService = 'deposit' | 'withdraw'
+
+export function isPausable(service: Service): service is PausableService {
+  return service === 'deposit' || service === 'withdraw'
+}
+
+export interface ActivePause {
+  period: 'day' | 'month'
+  pausedUntil: Date
+}
+
+export async function loadActivePause(
+  db: Queryable,
+  clientKey: string,
+  service: PausableService,
+  now: Date,
+): Promise<ActivePause | null> {
+  const { rows } = await db.query<{ period: 'day' | 'month'; paused_until: Date }>(
+    `SELECT period, paused_until FROM ramp_client_pauses
+      WHERE client_key = $1 AND service = $2 AND lifted_at IS NULL AND paused_until > $3`,
+    [clientKey, service, now],
+  )
+  const row = rows[0]
+  return row ? { period: row.period, pausedUntil: row.paused_until } : null
+}
+
+export function pauseViolation(service: PausableService, level: Level, pause: ActivePause): Violation {
+  const until = pause.pausedUntil.toISOString()
+  return {
+    check: pause.period,
+    service,
+    currency: currencyOf(service),
+    level,
+    limit: null,
+    remaining: '0',
+    resets_at: until,
+    paused_until: until,
+  }
+}
+
 export interface ServiceSummary {
   currency: 'COP' | 'USDC'
+  limit_kind: LimitKind
+  // Deposit and withdraw only: when the pause ends, null when not paused.
+  paused_until?: string | null
   available: boolean
   min_per_operation: string | null
   max_per_operation: string | null
@@ -842,6 +997,9 @@ export interface ClientSummary {
   inactive: boolean
   blocked: boolean
   next_level: NextLevel | null
+  // P2P with a signing wallet only: false while the wallet has no completed
+  // operation for the document; the services then show its own share.
+  wallet_proven?: boolean
   services: Partial<Record<Service, ServiceSummary>>
 }
 
@@ -852,7 +1010,7 @@ export async function summarize(
   clientKey: string | null,
   services: ReadonlyArray<Service>,
   now: Date,
-  opts: { verified?: boolean } = {},
+  opts: { verified?: boolean; wallet?: string } = {},
 ): Promise<ClientSummary> {
   const ctx: ClientContext = clientKey
     ? await loadContext(db, clientKey, now)
@@ -866,21 +1024,37 @@ export async function summarize(
     )
   }
   const blocked = ctx.client?.blocked === true
+  const proven = opts.wallet !== undefined ? clientKey !== null && (await walletProven(db, clientKey, opts.wallet)) : null
+  const none: Usage = { day: 0n, month: 0n, open: 0 }
   const out: Partial<Record<Service, ServiceSummary>> = {}
   for (const service of services) {
-    const limits = blocked ? null : limitsFor(ctx.client, level.level, service)
-    const usage = clientKey ? await loadUsage(db, clientKey, service, now) : { day: 0n, month: 0n, open: 0 }
-    const window = (limit: string, used: bigint) => {
+    const docLimits = blocked ? null : limitsFor(ctx.client, level.level, service)
+    const docUsage = clientKey ? await loadUsage(db, clientKey, service, now) : none
+    const share = proven === false && docLimits !== null
+    const limits = share ? unprovenLimits(docLimits, service) : docLimits
+    const usage = share ? (clientKey ? await loadUsage(db, clientKey, service, now, 'unproven') : none) : docUsage
+    const left = (limit: string, used: bigint) => {
       const l = toUnits(limit, service)
-      return { limit, used: fromUnits(used, service), remaining: fromUnits(l > used ? l - used : 0n, service) }
+      return l > used ? l - used : 0n
     }
+    // The unproven share never shows more than the document has left.
+    const window = (limit: string, used: bigint, docLeft: bigint | null) => {
+      const own = left(limit, used)
+      const remaining = docLeft !== null && docLeft < own ? docLeft : own
+      return { limit, used: fromUnits(used, service), remaining: fromUnits(remaining, service) }
+    }
+    const docDayLeft = share && docLimits ? left(docLimits.day, docUsage.day) : null
+    const docMonthLeft = share && docLimits ? left(docLimits.month, docUsage.month) : null
+    const pause = clientKey && isPausable(service) ? await loadActivePause(db, clientKey, service, now) : null
     out[service] = {
       currency: currencyOf(service),
+      limit_kind: limitKindOf(service),
+      ...(isPausable(service) ? { paused_until: pause ? pause.pausedUntil.toISOString() : null } : {}),
       available: limits !== null,
       min_per_operation: limits?.min_per_operation ?? null,
       max_per_operation: limits?.max_per_operation ?? null,
-      day: limits ? window(limits.day, usage.day) : null,
-      month: limits ? window(limits.month, usage.month) : null,
+      day: limits ? window(limits.day, usage.day, docDayLeft) : null,
+      month: limits ? window(limits.month, usage.month, docMonthLeft) : null,
       open_operations:
         limits && limits.max_open_operations !== null && P2P_SERVICES.includes(service)
           ? { limit: limits.max_open_operations, current: usage.open }
@@ -894,6 +1068,7 @@ export async function summarize(
     inactive: level.inactive,
     blocked,
     next_level: blocked ? null : level.next,
+    ...(proven !== null ? { wallet_proven: proven } : {}),
     services: out,
   }
 }

@@ -193,7 +193,9 @@ export const DEFAULT_CONFIG: ClientLevelsConfig = {
     },
   },
   inactive_days: 180,
-  one_wallet_per_document_up_to_level: 2,
+  // Off: a new wallet of the same document runs on level-1 amounts until its
+  // first completed operation, then inherits the level.
+  one_wallet_per_document_up_to_level: 0,
   aggregate: {
     // TuCOPRamp growth tier.
     integrator: {

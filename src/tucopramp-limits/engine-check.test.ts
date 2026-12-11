@@ -27,6 +27,7 @@ interface State {
   usage: { day: string; month: string; open: string }
   totals: { day: string; month: string; top_day: string; top_month: string }
   wallets: { owner: string | null; others: string }
+  proven: boolean
 }
 
 let state: State
@@ -48,6 +49,10 @@ function clientRow(over: Partial<ClientRow> = {}): ClientRow {
 // without a database.
 const query = jest.fn(async (sql: string, params: unknown[] = []) => {
   queries.push({ sql, params })
+  if (sql.includes('AND service = $2')) return { rows: [state.usage] }
+  if (sql.includes('SELECT 1 FROM ramp_client_wallets')) {
+    return { rows: state.proven ? [{}] : [], rowCount: state.proven ? 1 : 0 }
+  }
   if (sql.includes('FROM ramp_client_wallets')) return { rows: [state.wallets] }
   if (sql.includes('FROM ramp_clients WHERE client_key')) return { rows: state.client ? [state.client] : [] }
   if (sql.includes('AS completed')) {
@@ -74,6 +79,7 @@ beforeEach(() => {
     usage: { day: '0', month: '0', open: '0' },
     totals: { day: '0', month: '0', top_day: '0', top_month: '0' },
     wallets: { owner: null, others: '0' },
+    proven: true,
   }
 })
 
@@ -100,6 +106,11 @@ describe('walletConflict', () => {
 })
 
 describe('check: one wallet per document', () => {
+  beforeEach(() => {
+    process.env.RAMP_CLIENT_LEVELS_JSON = JSON.stringify({ ...DEFAULT_CONFIG, one_wallet_per_document_up_to_level: 2 })
+    _resetParsedEnvForTests()
+  })
+
   const conflict = { owner: 'doc:other', others: '0' }
 
   it('refuses a level 1 client signing with a wallet of another document', async () => {
@@ -130,35 +141,66 @@ describe('check: one wallet per document', () => {
     state.firstDaysAgo = 30
     state.wallets = conflict
     expect(await check(db, KEY, 'p2p_onramp', 300000n, NOW, { wallet: WALLET })).toBeNull()
-    expect(ran('FROM ramp_client_wallets')).toHaveLength(0)
+    expect(ran('AS owner')).toHaveLength(0)
   })
 
   it('a manual level skips the rule', async () => {
     state.client = clientRow({ manual_level: 5 })
     state.wallets = conflict
     expect(await check(db, KEY, 'p2p_onramp', 300000n, NOW, { wallet: WALLET })).toBeNull()
-    expect(ran('FROM ramp_client_wallets')).toHaveLength(0)
+    expect(ran('AS owner')).toHaveLength(0)
   })
 
   it('without a signing wallet there is nothing to compare', async () => {
     state.wallets = conflict
     expect(await check(db, KEY, 'p2p_onramp', 300000n, NOW)).toBeNull()
-    expect(ran('FROM ramp_client_wallets')).toHaveLength(0)
+    expect(ran('AS owner')).toHaveLength(0)
   })
 
   it('a blocked client is answered blocked, not identity_mismatch', async () => {
     state.client = clientRow({ blocked: true })
     state.wallets = conflict
     expect(await check(db, KEY, 'p2p_onramp', 300000n, NOW, { wallet: WALLET })).toMatchObject({ check: 'blocked' })
-    expect(ran('FROM ramp_client_wallets')).toHaveLength(0)
+    expect(ran('AS owner')).toHaveLength(0)
   })
 
-  it('the rule can be turned off from the config', async () => {
-    process.env.RAMP_CLIENT_LEVELS_JSON = JSON.stringify({ ...DEFAULT_CONFIG, one_wallet_per_document_up_to_level: 0 })
+  it('the default config leaves the rule off', async () => {
+    delete process.env.RAMP_CLIENT_LEVELS_JSON
     _resetParsedEnvForTests()
     state.wallets = conflict
     expect(await check(db, KEY, 'p2p_onramp', 300000n, NOW, { wallet: WALLET })).toBeNull()
-    expect(ran('FROM ramp_client_wallets')).toHaveLength(0)
+    expect(ran('AS owner')).toHaveLength(0)
+  })
+})
+
+describe('check: a wallet not proven for the document', () => {
+  it('is held to one open order among the unproven wallets', async () => {
+    state.client = clientRow({ manual_level: 4 })
+    state.proven = false
+    state.usage = { day: '0', month: '0', open: '1' }
+    expect(await check(db, KEY, 'p2p_onramp', 300000n, NOW, { wallet: WALLET })).toMatchObject({
+      check: 'open_operations',
+      limit: '1',
+      level: 4,
+    })
+    expect(queries.some((q) => q.sql.includes('o.wallet_address IS NOT NULL AND NOT'))).toBe(true)
+  })
+
+  it('is held to level-1 amounts whatever the document level', async () => {
+    state.client = clientRow({ manual_level: 4 })
+    state.proven = false
+    const max = toUnits(DEFAULT_CONFIG.levels[1].services.p2p_onramp!.max_per_operation!, 'p2p_onramp')
+    expect(await check(db, KEY, 'p2p_onramp', max + 1n, NOW, { wallet: WALLET })).toMatchObject({
+      check: 'above_maximum',
+      level: 4,
+    })
+  })
+
+  it('a proven wallet uses the document level', async () => {
+    state.client = clientRow({ manual_level: 4 })
+    state.usage = { day: '0', month: '0', open: '1' }
+    expect(await check(db, KEY, 'p2p_onramp', 300000n, NOW, { wallet: WALLET })).toBeNull()
+    expect(queries.some((q) => q.sql.includes('o.wallet_address IS NOT NULL AND NOT'))).toBe(false)
   })
 })
 
