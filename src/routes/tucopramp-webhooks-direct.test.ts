@@ -20,6 +20,11 @@ const mockEngine = {
   updateOperationStatus: jest.fn(),
 }
 
+const mockSchedulePause = jest.fn()
+jest.mock('../tucopramp-limits/pauses', () => ({
+  schedulePause: (...a: unknown[]) => mockSchedulePause(...a),
+}))
+
 const mockRate = jest.fn()
 const mockConvertPending = jest.fn()
 jest.mock('../tucopramp-limits/rates', () => {
@@ -87,6 +92,7 @@ beforeEach(() => {
     fn.mockReset()
     fn.mockResolvedValue(null)
   }
+  mockSchedulePause.mockReset()
   dbMode = 'happy'
   setEnv({
     TUCOPRAMP_WEBHOOK_SECRET_DIRECT: SECRET,
@@ -249,6 +255,52 @@ describe('POST /api/tucopramp/webhooks/direct accounting', () => {
       'completed',
       new Date('2026-12-10T04:05:00.000Z'),
     )
+  })
+
+  function usdcDeposit(id = 'dev_p') {
+    return envelope('deposit.received', {
+      deposit_id: 'dep_p',
+      event_id: id,
+      amount: { amount: '300', asset: 'USDC' },
+      created_at: '2026-12-10T03:00:00.000Z',
+    })
+  }
+
+  it('checks for a pause after a charged deposit, once the receipt is stored', async () => {
+    mockEngine.clientForResource.mockResolvedValueOnce('party:pty_p')
+    const res = await post(usdcDeposit())
+    expect(res.status).toBe(200)
+    expect(mockSchedulePause).toHaveBeenCalledTimes(1)
+    expect(mockSchedulePause.mock.calls[0].slice(1)).toEqual(['party:pty_p', 'deposit'])
+  })
+
+  it('checks for a pause after a charged withdrawal', async () => {
+    mockEngine.clientForResource.mockResolvedValueOnce('party:pty_w')
+    await post(
+      envelope('withdraw.drained', {
+        withdrawal_id: 'wdr_p',
+        payout_id: 'po_p',
+        status: 'completed',
+        amount: '10',
+        updated_at: '2026-12-10T04:05:00.000Z',
+      }),
+    )
+    expect(mockSchedulePause.mock.calls[0].slice(1)).toEqual(['party:pty_w', 'withdraw'])
+  })
+
+  it('never pauses with client limits off', async () => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
+    mockEngine.clientForResource.mockResolvedValueOnce('party:pty_p')
+    await post(usdcDeposit('dev_off'))
+    expect(mockEngine.recordOperation).toHaveBeenCalledTimes(1)
+    expect(mockSchedulePause).not.toHaveBeenCalled()
+  })
+
+  it('does not pause on a duplicate delivery or an address nobody owns', async () => {
+    mockQuery.mockResolvedValueOnce({ rowCount: 0, rows: [] })
+    await post(usdcDeposit('dev_dup'))
+    await post(usdcDeposit('dev_nobody'))
+    expect(mockSchedulePause).not.toHaveBeenCalled()
   })
 
   it('skips a drained withdrawal whose address nobody owns here', async () => {

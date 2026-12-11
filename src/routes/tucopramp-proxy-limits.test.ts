@@ -9,7 +9,13 @@ import { _resetReportsForTests } from '../tucopramp-limits/report'
 
 const REAL_FETCH = global.fetch
 
-jest.mock('../lib/db', () => ({ getDb: () => ({ query: jest.fn(), connect: jest.fn() }) }))
+const mockDbQuery = jest.fn()
+jest.mock('../lib/db', () => ({
+  getDb: () => ({
+    query: mockDbQuery,
+    connect: async () => ({ query: mockDbQuery, on: jest.fn(), off: jest.fn(), release: jest.fn() }),
+  }),
+}))
 
 const engine = {
   check: jest.fn(),
@@ -21,6 +27,11 @@ const engine = {
   linkWallet: jest.fn(),
   linkResource: jest.fn(),
   summarize: jest.fn(),
+  loadActivePause: jest.fn(),
+  loadContext: jest.fn(),
+  clientForResource: jest.fn(),
+  clientForWallet: jest.fn(),
+  unlinkWallet: jest.fn(),
 }
 jest.mock('../tucopramp-limits/engine', () => {
   const actual = jest.requireActual('../tucopramp-limits/engine')
@@ -35,8 +46,30 @@ jest.mock('../tucopramp-limits/engine', () => {
     linkWallet: (...a: unknown[]) => engine.linkWallet(...a),
     linkResource: (...a: unknown[]) => engine.linkResource(...a),
     summarize: (...a: unknown[]) => engine.summarize(...a),
+    loadActivePause: (...a: unknown[]) => engine.loadActivePause(...a),
+    loadContext: (...a: unknown[]) => engine.loadContext(...a),
+    clientForResource: (...a: unknown[]) => engine.clientForResource(...a),
+    clientForWallet: (...a: unknown[]) => engine.clientForWallet(...a),
+    unlinkWallet: (...a: unknown[]) => engine.unlinkWallet(...a),
   }
 })
+
+// Ownership goes through the shared recorder; here it only links.
+const mockCharged = jest.fn()
+const mockSchedulePause = jest.fn()
+const mockRefreshPauses = jest.fn()
+jest.mock('../tucopramp-limits/direct-accounting', () => ({
+  ...jest.requireActual('../tucopramp-limits/direct-accounting'),
+  recordOwnership: async (db: unknown, id: string, key: string, kind: string) => {
+    await engine.linkResource(db, id, key, kind)
+    return mockCharged(id)
+  },
+}))
+jest.mock('../tucopramp-limits/pauses', () => ({
+  ...jest.requireActual('../tucopramp-limits/pauses'),
+  schedulePause: (...a: unknown[]) => mockSchedulePause(...a),
+  refreshPauses: (...a: unknown[]) => mockRefreshPauses(...a),
+}))
 
 const mockCaptureException = jest.fn()
 jest.mock('../lib/sentry', () => {
@@ -117,6 +150,14 @@ beforeEach(() => {
   for (const fn of Object.values(engine)) fn.mockReset()
   engine.check.mockResolvedValue(null)
   engine.reserve.mockResolvedValue({ ok: true, reservationId: 'pending:1' })
+  engine.loadActivePause.mockResolvedValue(null)
+  mockCharged.mockReset()
+  mockCharged.mockReturnValue([])
+  mockSchedulePause.mockReset()
+  mockDbQuery.mockReset()
+  mockDbQuery.mockResolvedValue({ rows: [], rowCount: 0 })
+  engine.clientForResource.mockResolvedValue(null)
+  engine.loadContext.mockResolvedValue({ client: null, level: { level: 2 } })
   _resetPartyCacheForTests()
   _resetQuotesForTests()
   _resetReportsForTests()
@@ -221,6 +262,86 @@ describe('limits off', () => {
     expect(res.body.id).toBe('dep_9')
     await _settleRecordingsForTests()
     expect(mockCaptureException).toHaveBeenCalled()
+  })
+})
+
+describe('ownership from the app listing its accounts', () => {
+  function list(path: string) {
+    return request(app).get(path).set('X-TuCOPRamp-Party-Session', 'tps_1')
+  }
+
+  it.each([
+    ['false', '/api/tucopramp/deposits', 'deposit'],
+    ['true', '/api/tucopramp/deposits', 'deposit'],
+    ['true', '/api/tucopramp/ramp/withdrawals', 'withdraw'],
+  ])('flag %s: records every listed id on %s as the party\'s, after answering', async (flag, path, kind) => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: flag })
+    upstream = { status: 200, body: { data: [{ id: 'r_1' }, { id: 'r_2' }, { nope: 1 }, 'x'] } }
+    const res = await list(path)
+    expect(res.status).toBe(200)
+    expect(res.body.data).toHaveLength(4)
+    await _settleRecordingsForTests()
+    expect(calls.map((c) => c.url.endsWith('/direct/sessions/current'))).toEqual([false, true])
+    expect(engine.linkResource.mock.calls.map((c) => c.slice(1))).toEqual([
+      ['r_1', 'party:pty_1', kind],
+      ['r_2', 'party:pty_1', kind],
+    ])
+  })
+
+  it('skips ids the party already owns with one lookup', async () => {
+    mockDbQuery.mockImplementation(async (sql: string) =>
+      String(sql).includes('FROM ramp_client_resources') ? { rows: [{ resource_id: 'r_1' }] } : { rows: [] },
+    )
+    upstream = { status: 200, body: { data: [{ id: 'r_1' }, { id: 'r_2' }] } }
+    await list('/api/tucopramp/deposits')
+    await _settleRecordingsForTests()
+    const lookups = mockDbQuery.mock.calls.filter((c) => String(c[0]).includes('FROM ramp_client_resources'))
+    expect(lookups).toHaveLength(1)
+    expect(lookups[0]![1]).toEqual([['r_1', 'r_2'], 'party:pty_1'])
+    expect(engine.linkResource.mock.calls.map((c) => c[1])).toEqual(['r_2'])
+  })
+
+  it('pauses clients whose parked notices were charged, only with the flag on', async () => {
+    mockCharged.mockReturnValue([{ clientKey: 'party:pty_1', service: 'deposit' }])
+    upstream = { status: 200, body: { data: [{ id: 'r_1' }, { id: 'r_2' }] } }
+    await list('/api/tucopramp/deposits')
+    await _settleRecordingsForTests()
+    expect(mockSchedulePause).toHaveBeenCalledTimes(2)
+    expect(mockSchedulePause.mock.calls[0].slice(1)).toEqual(['party:pty_1', 'deposit'])
+
+    mockSchedulePause.mockReset()
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
+    await list('/api/tucopramp/deposits')
+    await _settleRecordingsForTests()
+    expect(mockSchedulePause).not.toHaveBeenCalled()
+  })
+
+  it('records nothing on an error answer or one without a list', async () => {
+    upstream = { status: 401, body: { code: 'party_session_invalid' } }
+    await list('/api/tucopramp/deposits')
+    upstream = { status: 200, body: { id: 'dep_1' } }
+    await list('/api/tucopramp/deposits')
+    await _settleRecordingsForTests()
+    expect(engine.linkResource).not.toHaveBeenCalled()
+    expect(calls.every((c) => !c.url.endsWith('/direct/sessions/current'))).toBe(true)
+  })
+
+  it('answers the listing untouched when recording fails', async () => {
+    engine.linkResource.mockRejectedValue(new Error('db down'))
+    upstream = { status: 200, body: { data: [{ id: 'r_1' }] } }
+    const res = await list('/api/tucopramp/deposits')
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ data: [{ id: 'r_1' }] })
+    await _settleRecordingsForTests()
+    expect(mockCaptureException).toHaveBeenCalled()
+  })
+
+  it('does not record from a single account or other listings', async () => {
+    upstream = { status: 200, body: { data: [{ id: 'x_1' }] } }
+    await list('/api/tucopramp/deposits/dep_1')
+    await list('/api/tucopramp/destinations')
+    await _settleRecordingsForTests()
+    expect(engine.linkResource).not.toHaveBeenCalled()
   })
 })
 
@@ -428,6 +549,69 @@ describe('Direct addresses', () => {
     expect(engine.linkResource).toHaveBeenCalledWith(expect.anything(), 'dep_1', 'party:pty_1', 'deposit')
     expect(calls.at(-1)?.url).toBe('https://api.ramp.tucop.xyz/direct/deposits')
   })
+
+  const PAUSE = { period: 'month', pausedUntil: new Date('2027-01-01T05:00:00.000Z') }
+
+  it.each([
+    ['/api/tucopramp/deposits', 'deposit'],
+    ['/api/tucopramp/ramp/withdrawals', 'withdraw'],
+  ])('refuses %s while the client is paused, with paused_until', async (path, service) => {
+    engine.loadActivePause.mockResolvedValue(PAUSE)
+    const res = await request(app)
+      .post(path)
+      .set('X-TuCOPRamp-Party-Session', 'tps_1')
+      .set('Content-Type', 'application/json')
+      .send('{}')
+    expect(res.status).toBe(409)
+    expect(res.body).toMatchObject({
+      code: 'client_limit_exceeded',
+      check: 'month',
+      service,
+      currency: 'USDC',
+      level: 2,
+      remaining: '0',
+      resets_at: '2027-01-01T05:00:00.000Z',
+      paused_until: '2027-01-01T05:00:00.000Z',
+    })
+    expect(engine.loadActivePause.mock.calls[0].slice(1, 3)).toEqual(['party:pty_1', service])
+    expect(engine.check).not.toHaveBeenCalled()
+    expect(calls.some((c) => !c.url.endsWith('/direct/sessions/current'))).toBe(false)
+  })
+
+  it('refuses to turn a deposit account back on while its owner is paused', async () => {
+    engine.clientForResource.mockResolvedValue('party:pty_9')
+    engine.loadActivePause.mockResolvedValue(PAUSE)
+    const res = await request(app)
+      .post('/api/tucopramp/deposits/dep_9/reactivate')
+      .set('X-TuCOPRamp-Party-Session', 'tps_1')
+      .send()
+    expect(res.status).toBe(409)
+    expect(res.body).toMatchObject({ code: 'client_limit_exceeded', service: 'deposit', paused_until: '2027-01-01T05:00:00.000Z' })
+    expect(engine.clientForResource.mock.calls[0][1]).toBe('dep_9')
+    expect(calls).toHaveLength(0)
+  })
+
+  it('lets a reactivation through when not paused', async () => {
+    engine.clientForResource.mockResolvedValue('party:pty_9')
+    upstream = { status: 200, body: { id: 'dep_9', status: 'active' } }
+    const res = await request(app)
+      .post('/api/tucopramp/deposits/dep_9/reactivate')
+      .set('X-TuCOPRamp-Party-Session', 'tps_1')
+      .send()
+    expect(res.status).toBe(200)
+    expect(calls.at(-1)?.url).toBe('https://api.ramp.tucop.xyz/direct/deposits/dep_9/reactivate')
+    expect(engine.loadActivePause.mock.calls[0].slice(1, 3)).toEqual(['party:pty_9', 'deposit'])
+  })
+
+  it('leaves the reactivation of an account it does not know to upstream', async () => {
+    upstream = { status: 200, body: { id: 'dep_x', status: 'active' } }
+    const res = await request(app)
+      .post('/api/tucopramp/deposits/dep_x/reactivate')
+      .set('X-TuCOPRamp-Party-Session', 'tps_1')
+      .send()
+    expect(res.status).toBe(200)
+    expect(engine.loadActivePause).not.toHaveBeenCalled()
+  })
 })
 
 describe('GET /api/tucopramp/client-limits', () => {
@@ -567,6 +751,12 @@ describe('POST /api/admin/ramp-clients', () => {
   beforeEach(() => {
     setEnv({ TX_ADMIN_TOKEN: TOKEN })
     engine.summarize.mockResolvedValue({ level: 2, level_name: 'basico', services: {} })
+    mockRefreshPauses.mockReset()
+    mockRefreshPauses.mockResolvedValue(undefined)
+    mockDbQuery.mockReset()
+    mockDbQuery.mockResolvedValue({ rows: [], rowCount: 0 })
+    engine.clientForWallet.mockReset()
+    engine.unlinkWallet.mockReset()
   })
 
   afterEach(() => setEnv({ TX_ADMIN_TOKEN: undefined }))
@@ -584,6 +774,79 @@ describe('POST /api/admin/ramp-clients', () => {
     expect(res.status).toBe(200)
     expect(res.body.client_key).toBe('party:party_x')
     expect(engine.ensureClient).toHaveBeenCalledWith(expect.anything(), 'party:party_x', { verified: true })
+  })
+
+  describe('unlinking a wallet', () => {
+    const OTHER = '0x1111111111111111111111111111111111111111'
+
+    it('needs the person making the change', async () => {
+      const res = await admin({ document_number: '1020304050', unlink_wallet: OTHER })
+      expect(res.status).toBe(400)
+      expect(engine.unlinkWallet).not.toHaveBeenCalled()
+    })
+
+    it('refuses a wallet that is not linked to that client', async () => {
+      engine.clientForWallet.mockResolvedValue('doc:someone-else')
+      const res = await admin({ document_number: '1020304050', unlink_wallet: OTHER, actor: 'support-1' })
+      expect(res.status).toBe(404)
+      expect(engine.unlinkWallet).not.toHaveBeenCalled()
+    })
+
+    it('unlinks and keeps who did it and what changed', async () => {
+      const key = (await admin({ document_number: '1020304050', manual_level: 2 })).body.client_key as string
+      mockDbQuery.mockClear()
+      engine.clientForWallet.mockResolvedValue(key)
+      engine.unlinkWallet.mockResolvedValue(true)
+      const res = await admin({ document_number: '1020304050', unlink_wallet: OTHER.toUpperCase().replace('0X', '0x'), actor: 'support-1' })
+      expect(res.status).toBe(200)
+      expect(engine.unlinkWallet).toHaveBeenCalledWith(expect.anything(), OTHER, key)
+      const log = mockDbQuery.mock.calls.find((c) => String(c[0]).includes('ramp_client_admin_log'))
+      expect(log?.[1]?.[0]).toMatch(/^[0-9a-f]{16}$/)
+      expect(log?.[1]?.[1]).toBe('support-1')
+      expect(JSON.parse(log?.[1]?.[2] as string)).toEqual({ unlink_wallet: OTHER })
+      expect(JSON.stringify(log)).not.toContain('1020304050')
+    })
+  })
+
+  it('writes the change, the unlink and the log in one transaction', async () => {
+    const key = (await admin({ document_number: '1020304050', manual_level: 2 })).body.client_key as string
+    mockDbQuery.mockClear()
+    engine.clientForWallet.mockResolvedValue(key)
+    engine.unlinkWallet.mockResolvedValue(true)
+    await admin({ document_number: '1020304050', manual_level: 3, unlink_wallet: '0x1111111111111111111111111111111111111111', actor: 'support-1' })
+    const sql = mockDbQuery.mock.calls.map((c) => String(c[0]))
+    const begin = sql.indexOf('BEGIN')
+    const commit = sql.indexOf('COMMIT')
+    expect(begin).toBeGreaterThanOrEqual(0)
+    expect(sql.findIndex((q) => q.startsWith('UPDATE ramp_clients'))).toBeGreaterThan(begin)
+    expect(sql.findIndex((q) => q.includes('ramp_client_admin_log'))).toBeLessThan(commit)
+    expect(engine.unlinkWallet).toHaveBeenCalled()
+  })
+
+  it('rolls everything back when the log cannot be written', async () => {
+    mockDbQuery.mockImplementation(async (sql: string) => {
+      if (String(sql).includes('ramp_client_admin_log')) throw new Error('disk full')
+      return { rows: [], rowCount: 0 }
+    })
+    const res = await admin({ party_id: 'party_w', manual_level: 3 })
+    expect(res.status).toBe(503)
+    const sql = mockDbQuery.mock.calls.map((c) => String(c[0]))
+    expect(sql).toContain('ROLLBACK')
+    expect(sql).not.toContain('COMMIT')
+    expect(mockRefreshPauses).not.toHaveBeenCalled()
+  })
+
+  it('logs the new values of every change', async () => {
+    await admin({ party_id: 'party_z', manual_level: 3, blocked: false })
+    const log = mockDbQuery.mock.calls.find((c) => String(c[0]).includes('ramp_client_admin_log'))
+    expect(JSON.parse(log?.[1]?.[2] as string)).toEqual({ manual_level: 3, blocked: false })
+    expect(log?.[1]?.[1]).toBeNull()
+  })
+
+  it('recomputes the pauses right after the change', async () => {
+    const res = await admin({ party_id: 'party_y', manual_level: 4 })
+    expect(res.status).toBe(200)
+    expect(mockRefreshPauses).toHaveBeenCalledWith(expect.anything(), 'party:party_y')
   })
 
   it('creates a document client unverified', async () => {

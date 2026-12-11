@@ -6,9 +6,12 @@ import { Sentry } from '../lib/sentry'
 import { ClientLevelsConfigError, toUnits, type Service } from './config'
 import {
   check,
+  clientForResource,
   confirm,
+  loadActivePause,
+  loadContext,
+  pauseViolation,
   ensureClient,
-  linkResource,
   keepUnconfirmed,
   linkWallet,
   p2pClientKey,
@@ -17,7 +20,9 @@ import {
   reserve,
   type Violation,
 } from './engine'
+import { recordOwnership, type Charged } from './direct-accounting'
 import { resolveParty } from './party'
+import { schedulePause } from './pauses'
 import { reportLimitsFailure } from './report'
 import { verifyWalletRequest } from './wallet-signature'
 
@@ -82,6 +87,7 @@ export function limitExceeded(v: Violation): HookResponse {
       limit: v.limit,
       remaining: v.remaining,
       resets_at: v.resets_at,
+      ...(v.paused_until ? { paused_until: v.paused_until } : {}),
     },
   }
 }
@@ -200,7 +206,25 @@ async function partyKey(req: HookRequest): Promise<string | null | HookResponse>
   return key
 }
 
+const REACTIVATE = /^\/deposits\/([^/]+)\/reactivate$/
+
+// Turning a deposit account back on while its client is paused would undo the
+// pause. The account's owner is known from when it was made, so the session is
+// not looked up.
+async function reactivateHook(req: HookRequest, resourceId: string): Promise<LimitHook> {
+  const key = await clientForResource(req.db, resourceId)
+  if (!key) return {}
+  const pause = await loadActivePause(req.db, key, 'deposit', req.now)
+  if (pause) {
+    const ctx = await loadContext(req.db, key, req.now)
+    return { reject: limitExceeded(pauseViolation('deposit', ctx.level.level, pause)) }
+  }
+  return {}
+}
+
 async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
+  const reactivate = REACTIVATE.exec(path)
+  if (reactivate) return reactivateHook(req, decodeURIComponent(reactivate[1]!))
   const isQuote = path === '/quotes'
   const isPayment = path === '/payments'
   const isWithdrawal = path === '/withdrawals'
@@ -266,14 +290,19 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
   // Withdrawal and deposit addresses carry no amount: the money that moves
   // through them is charged from the webhooks. What we can stop is a new or
   // re-enabled address once the client has nothing left this day or month.
-  const service: Service = isWithdrawal ? 'withdraw' : 'deposit'
+  const service = isWithdrawal ? ('withdraw' as const) : ('deposit' as const)
+  const pause = await loadActivePause(req.db, key, service, req.now)
+  if (pause) {
+    const ctx = await loadContext(req.db, key, req.now)
+    return { reject: limitExceeded(pauseViolation(service, ctx.level.level, pause)) }
+  }
   const violation = await check(req.db, key, service, null, req.now)
   if (violation) return { reject: limitExceeded(violation) }
   return {
     after: async (up) => {
       if (up.status !== 200 && up.status !== 201) return null
       const res = parseJson(up.body)
-      if (typeof res?.id === 'string') await linkResource(req.db, res.id, key, service)
+      if (typeof res?.id === 'string') pauseCharged(req.db, await recordOwnership(req.db, res.id, key, service))
       return null
     },
   }
@@ -282,17 +311,82 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
 const RECORDING_TIMEOUT_MS = 2000
 const pendingRecordings = new Set<Promise<void>>()
 
+// Notices that waited for an owner and were charged now may use up a window.
+function pauseCharged(db: HookRequest['db'], charged: Charged[]): void {
+  const seen = new Set<string>()
+  for (const c of charged) {
+    const k = `${c.clientKey}|${c.service}`
+    if (seen.has(k)) continue
+    seen.add(k)
+    schedulePause(db, c.clientKey, c.service)
+  }
+}
+
 async function recordOwner(
   req: HookRequest,
   token: string,
-  id: string,
+  ids: ReadonlyArray<string>,
   service: 'deposit' | 'withdraw',
+  enforce: boolean,
 ): Promise<void> {
   const party = await resolveParty(token, req.upstream, req.consumerKey, Date.now(), RECORDING_TIMEOUT_MS)
   if (party.kind !== 'party') return
   const key = partyClientKey(party.partyId)
   await ensureClient(req.db, key, { verified: true })
-  await linkResource(req.db, id, key, service)
+  // Lists repeat the same ids on every visit: only new ones open a transaction.
+  const { rows } = await req.db.query<{ resource_id: string }>(
+    'SELECT resource_id FROM ramp_client_resources WHERE resource_id = ANY($1::text[]) AND client_key = $2',
+    [ids, key],
+  )
+  const known = new Set(rows.map((r) => r.resource_id))
+  for (const id of ids) {
+    if (known.has(id)) continue
+    const charged = await recordOwnership(req.db, id, key, service)
+    if (enforce) pauseCharged(req.db, charged)
+  }
+}
+
+function recordInBackground(
+  req: HookRequest,
+  token: string,
+  ids: ReadonlyArray<string>,
+  service: 'deposit' | 'withdraw',
+  enforce: boolean,
+): void {
+  if (ids.length === 0) return
+  const task: Promise<void> = recordOwner(req, token, ids, service, enforce)
+    .catch((err) => reportLimitsFailure('tucopramp_client_limits_recording_failed', err, { service }))
+    .finally(() => {
+      pendingRecordings.delete(task)
+    })
+  pendingRecordings.add(task)
+}
+
+const MAX_LISTED_IDS = 100
+
+// The app lists the person's deposit accounts and withdrawal addresses with
+// their own session. Each id in that answer is recorded as theirs, so
+// accounts made before this backend recorded ownership get an owner too. Only
+// the answer already in hand is read; no call is added.
+function listHook(req: HookRequest, enforce: boolean): LimitHook {
+  const path = req.platformPath
+  if (req.method !== 'GET' || (path !== '/deposits' && path !== '/withdrawals')) return {}
+  const service = path === '/withdrawals' ? 'withdraw' : 'deposit'
+  const token = req.header('X-TuCOPRamp-Party-Session')?.trim()
+  if (!token) return {}
+  return {
+    after: async (up) => {
+      if (up.status !== 200) return null
+      const list = parseJson(up.body)?.data
+      if (!Array.isArray(list)) return null
+      const ids = list
+        .map((item: unknown) => (typeof item === 'object' && item !== null ? (item as { id?: unknown }).id : null))
+        .filter((id): id is string => typeof id === 'string' && id.length > 0)
+        .slice(0, MAX_LISTED_IDS)
+      recordInBackground(req, token, ids, service, enforce)
+      return null
+    },
+  }
 }
 
 // With the flag off nothing is refused, but who owns each new withdrawal or
@@ -300,6 +394,7 @@ async function recordOwner(
 // address made meanwhile. It runs in the background once upstream answered:
 // the call waits on nothing new, and a failure is only reported.
 export async function recordHookFor(req: HookRequest): Promise<LimitHook> {
+  if (req.method === 'GET') return listHook(req, false)
   if (req.method !== 'POST') return {}
   const path = req.platformPath
   if (path !== '/withdrawals' && path !== '/deposits') return {}
@@ -311,12 +406,7 @@ export async function recordHookFor(req: HookRequest): Promise<LimitHook> {
       if (up.status !== 200 && up.status !== 201) return null
       const res = parseJson(up.body)
       if (typeof res?.id !== 'string') return null
-      const task: Promise<void> = recordOwner(req, token, res.id, service)
-        .catch((err) => reportLimitsFailure('tucopramp_client_limits_recording_failed', err, { service }))
-        .finally(() => {
-          pendingRecordings.delete(task)
-        })
-      pendingRecordings.add(task)
+      recordInBackground(req, token, [res.id], service, false)
       return null
     },
   }
@@ -328,6 +418,7 @@ export async function _settleRecordingsForTests(): Promise<void> {
 
 // Fails closed: when the limits cannot be checked, the call does not go out.
 export async function limitHookFor(req: HookRequest): Promise<LimitHook> {
+  if (req.method === 'GET') return listHook(req, true)
   if (req.method !== 'POST') return {}
   try {
     if (req.p2pPath && P2P_ROUTES[req.p2pPath]) return await p2pHook(req, P2P_ROUTES[req.p2pPath]!)
