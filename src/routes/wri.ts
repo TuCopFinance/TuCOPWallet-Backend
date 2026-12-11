@@ -3,6 +3,7 @@ import rateLimit from 'express-rate-limit'
 import type { Hex } from 'viem'
 import { recoverAuthorizationAddress } from 'viem/utils'
 import { parseEnvBigInt } from '../lib/env'
+import { markCaptured } from '../lib/errorReporting'
 import { HEX_ADDRESS_RE, HEX_BYTES32_RE } from '../lib/hex'
 import { createLogger } from '../lib/logger'
 import {
@@ -337,6 +338,7 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
         },
       })
     }
+    markCaptured(res)
     return res.status(503).json({ error: 'relay temporarily unavailable' })
   }
 

@@ -633,7 +633,8 @@ describe("/ramp platform routes", () => {
     expect(res.headers["deprecation"]).toBe("true");
     expect(res.headers["sunset"]).toBe("Wed, 16 Dec 2026 00:00:00 GMT");
     expect(res.headers["link"]).toContain('rel="deprecation"');
-    expect(res.headers["x-request-id"]).toBe("req_up_1");
+    expect(res.headers["x-upstream-request-id"]).toBe("req_up_1");
+    expect(res.headers["x-request-id"]).not.toBe("req_up_1");
   });
 });
 
@@ -1103,6 +1104,7 @@ describe("dot segments and encoded separators (path traversal)", () => {
     ["GET", `/direct/sessions/a%5c..%5cparties/${ID}`],
     ["GET", `/direct/sessions/../parties/${ID}`],
     ["GET", `/direct/sessions/./../parties/${ID}`],
+    ["GET", `/direct/sessions/a\\..\\parties/${ID}`],
     ["GET", "/p2p/x/%2e%2e/onramp/orders"],
     ["POST", "/p2p/x/%2e%2e/onramp/orders"],
     ["POST", "/direct/sessions/%2e%2e/payments"],

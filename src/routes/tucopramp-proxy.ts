@@ -74,6 +74,8 @@ import express from "express";
 import { publicClientIp } from "../lib/clientIp";
 import { getDb } from "../lib/db";
 import { env } from "../lib/env";
+import { markCaptured, setErrorTags } from "../lib/errorReporting";
+import { sendError } from "../lib/httpError";
 import { fetchWithTimeout } from "../lib/http";
 import { createLogger } from "../lib/logger";
 import { Sentry } from "../lib/sentry";
@@ -81,6 +83,7 @@ import {
   limitHookFor,
   recordHookFor,
   runAfter,
+  type HookResponse,
   type LimitHook,
 } from "../tucopramp-limits/proxy-hooks";
 import clientLimitsRouter from "../tucopramp-limits/routes";
@@ -191,6 +194,7 @@ function normalizeForMatch(path: string): string {
   const collapsed = path.replace(/\/{2,}/g, "/");
   return collapsed.length > 1 ? collapsed.replace(/\/+$/, "") : collapsed;
 }
+
 // True when the raw path could reach upstream as a different path than the
 // one the gates below were checked on. fetch() parses the upstream URL with
 // the WHATWG parser, which resolves `.` and `..` segments (also as %2e) and
@@ -271,9 +275,26 @@ const UPSTREAM_RESPONSE_HEADERS_TO_FORWARD: ReadonlyArray<string> = [
   "Sunset",
   "Deprecation",
   "Link",
-  "X-Request-Id",
   "Idempotent-Replayed",
 ];
+// Upstream's X-Request-Id is not echoed under that name: ours, set by the
+// request-id middleware, is the one the wallet and our logs share. Upstream's
+// goes out as x-upstream-request-id so a ticket can cite both.
+const UPSTREAM_REQUEST_ID_HEADER = "x-upstream-request-id";
+
+// Answers from the client limits keep every field of their contract body;
+// the shared error envelope only adds error, category, retryable and
+// request_id around them.
+function sendHookResponse(res: ExpressResponse, hook: HookResponse) {
+  const code = typeof hook.body.code === "string" ? hook.body.code : "client_limits";
+  setErrorTags(res, { action: "client_limits" });
+  return sendError(res, hook.status, code, {
+    extra: hook.body,
+    ...(code === "client_limit_exceeded"
+      ? { category: "limit" as const, retryable: false }
+      : {}),
+  });
+}
 
 interface ProxyConfig {
   enabled: boolean;
@@ -372,6 +393,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
         hasKey: cfg.key !== null,
       },
     });
+    markCaptured(res);
     return res.status(503).json({ code: "proxy_misconfigured" });
   }
 
@@ -383,12 +405,12 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     ? originalUrl.slice(PROXY_PATH_PREFIX.length)
     : originalUrl;
   const upstreamPath = pathAfterPrefix.split("?")[0] ?? "";
-  // Every gate below compares the normalized form; only the raw
-  // `pathAfterPrefix` is ever forwarded.
   if (hasUnsafePathSegment(upstreamPath)) {
     log.warn(`unsafe path rejected: ${req.method}`);
     return res.status(400).json({ code: "invalid_path" });
   }
+  // Every gate below compares the normalized form; only the raw
+  // `pathAfterPrefix` is ever forwarded.
   const matchPath = normalizeForMatch(upstreamPath);
   const method = req.method.toUpperCase();
 
@@ -427,17 +449,15 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   // send upstream under another pathname or to another origin, so what was
   // checked is exactly what goes out. The string itself is still what is
   // forwarded: the wallet signed these bytes.
-  const expectedPath = `${new URL(trimmedUpstream).pathname.replace(/\/+$/, "")}${forwardedPath.split("?")[0] ?? ""}`;
+  const upstreamBase = new URL(trimmedUpstream);
+  const expectedPath = `${upstreamBase.pathname.replace(/\/+$/, "")}${forwardedPath.split("?")[0] ?? ""}`;
   let sent: URL;
   try {
     sent = new URL(upstreamUrl);
   } catch {
     return res.status(400).json({ code: "invalid_path" });
   }
-  if (
-    sent.origin !== new URL(trimmedUpstream).origin ||
-    sent.pathname !== expectedPath
-  ) {
+  if (sent.origin !== upstreamBase.origin || sent.pathname !== expectedPath) {
     log.warn(`upstream path mismatch rejected: ${req.method}`);
     return res.status(400).json({ code: "invalid_path" });
   }
@@ -552,7 +572,10 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   } else {
     const db = getDb();
     if (!db) {
-      return res.status(503).json({ code: "client_limits_unavailable" });
+      setErrorTags(res, { action: "client_limits" });
+      return sendError(res, 503, "client_limits_unavailable", {
+        message: "client limits unavailable",
+      });
     }
     limitHook = await limitHookFor({
       method,
@@ -568,7 +591,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
       now: new Date(),
     });
     if (limitHook.reject) {
-      return res.status(limitHook.reject.status).json(limitHook.reject.body);
+      return sendHookResponse(res, limitHook.reject);
     }
   }
 
@@ -587,7 +610,10 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     const msg = err instanceof Error ? err.message : String(err);
     log.warn(`upstream request failed: ${msg}`);
     await runAfter(limitHook, { status: 502, body: Buffer.alloc(0) });
-    return res.status(502).json({ code: "upstream_unavailable" });
+    setErrorTags(res, { action: "proxy_fetch" });
+    return sendError(res, 502, "upstream_unavailable", {
+      message: "upstream unavailable",
+    });
   }
 
   // Echo status + allowed headers + body verbatim. Read the response
@@ -604,7 +630,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     log.warn(
       `proxy ${req.method} ${pathAfterPrefix} -> ${upstreamRes.status} replaced by ${limitOverride.status} (client limit)`,
     );
-    return res.status(limitOverride.status).json(limitOverride.body);
+    return sendHookResponse(res, limitOverride);
   }
 
   res.status(upstreamRes.status);
@@ -613,6 +639,10 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     if (value !== null) {
       res.setHeader(hdr, value);
     }
+  }
+  const upstreamRequestId = upstreamRes.headers.get("X-Request-Id");
+  if (upstreamRequestId !== null) {
+    res.setHeader(UPSTREAM_REQUEST_ID_HEADER, upstreamRequestId);
   }
 
   // Per-request audit trail (wallet spec §6). One log.warn line per
@@ -643,6 +673,12 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     `proxy ${req.method} ${pathAfterPrefix} -> ${upstreamRes.status}` +
       (requestId ? ` request_id=${requestId}` : ""),
   );
+  if (upstreamRes.status >= 500) {
+    setErrorTags(res, {
+      action: "proxy_passthrough",
+      ...(requestId ? { upstream_request_id: requestId } : {}),
+    });
+  }
 
   // `res.end(buffer)` instead of `res.send(buffer)`: `res.send()`
   // auto-generates a weak ETag over the response body when the

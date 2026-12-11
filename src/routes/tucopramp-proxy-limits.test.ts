@@ -253,7 +253,8 @@ describe('P2P orders', () => {
     engine.reserve.mockResolvedValue({ ok: false, violation: VIOLATION })
     const res = await postOrder()
     expect(res.status).toBe(409)
-    expect(res.body).toEqual({ code: 'client_limit_exceeded', ...VIOLATION })
+    expect(res.body).toMatchObject({ code: 'client_limit_exceeded', ...VIOLATION })
+    expect(res.body).toMatchObject({ category: 'limit', retryable: false })
     expect(calls).toHaveLength(0)
   })
 
@@ -473,7 +474,7 @@ describe('P2P signing wallet', () => {
   it('answers an unsigned quote 401 without reading any limit', async () => {
     const res = await postOrder('/api/tucopramp/p2p/offramp/quote', order, {})
     expect(res.status).toBe(401)
-    expect(res.body).toEqual({ code: 'signature_invalid' })
+    expect(res.body).toMatchObject({ code: 'signature_invalid' })
     expect(engine.check).not.toHaveBeenCalled()
     expect(calls).toHaveLength(0)
   })
@@ -481,7 +482,7 @@ describe('P2P signing wallet', () => {
   it('answers an unsigned order 401 without holding anything', async () => {
     const res = await postOrder('/api/tucopramp/p2p/onramp/orders', order, { 'X-Wallet-Address': ACCOUNT.address })
     expect(res.status).toBe(401)
-    expect(res.body).toEqual({ code: 'signature_invalid' })
+    expect(res.body).toMatchObject({ code: 'signature_invalid' })
     expect(engine.reserve).not.toHaveBeenCalled()
     expect(calls).toHaveLength(0)
   })
@@ -504,7 +505,7 @@ describe('P2P signing wallet', () => {
     expect((await postOrder('/api/tucopramp/p2p/offramp/quote', order, headers)).status).toBe(200)
     const again = await postOrder('/api/tucopramp/p2p/offramp/quote', order, headers)
     expect(again.status).toBe(401)
-    expect(again.body).toEqual({ code: 'signature_replayed' })
+    expect(again.body).toMatchObject({ code: 'signature_replayed' })
     expect(engine.check).toHaveBeenCalledTimes(1)
   })
 

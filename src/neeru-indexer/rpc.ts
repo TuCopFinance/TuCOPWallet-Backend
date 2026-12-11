@@ -21,6 +21,7 @@ import {
   getThirdwebRpcUrl,
 } from '../lib/celoClient'
 import { createLogger } from '../lib/logger'
+import { redactUrl, scrubString } from '../lib/redact'
 
 const log = createLogger('neeru-indexer:rpc')
 
@@ -244,7 +245,7 @@ export function createNeeruRpc(
     if (s.consecutiveFailures >= ENDPOINT_SKIP_AFTER_FAILURES) {
       s.skipUntilMs = now() + ENDPOINT_SKIP_DURATION_MS
       log.warn(
-        `RPC endpoint '${endpoint.name}' (${endpoint.url}) skipped for ${ENDPOINT_SKIP_DURATION_MS}ms after ${s.consecutiveFailures} consecutive failures`,
+        `RPC endpoint '${endpoint.name}' (${redactUrl(endpoint.url)}) skipped for ${ENDPOINT_SKIP_DURATION_MS}ms after ${s.consecutiveFailures} consecutive failures`,
       )
     }
   }
@@ -268,11 +269,12 @@ export function createNeeruRpc(
         recordSuccess(endpoint.name)
         return result
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
-        errors.push({ endpoint: endpoint.url, error: message })
+        const message = scrubString(err instanceof Error ? err.message : String(err))
+        const safeUrl = redactUrl(endpoint.url)
+        errors.push({ endpoint: safeUrl, error: message })
         recordFailure(endpoint)
         log.warn(
-          `RPC ${label} failed on ${endpoint.url}: ${message} - falling back`,
+          `RPC ${label} failed on ${endpoint.name} (${safeUrl}): ${message} - falling back`,
         )
       }
     }

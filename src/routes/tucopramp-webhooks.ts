@@ -57,6 +57,7 @@ import { Webhook } from 'standardwebhooks'
 import { getDb } from '../lib/db'
 import { isTransientDbError } from '../lib/db-errors'
 import { env } from '../lib/env'
+import { markCaptured } from '../lib/errorReporting'
 import { createLogger } from '../lib/logger'
 import { tucoprampWebhookEventsTotal } from '../lib/metrics'
 import { Sentry } from '../lib/sentry'
@@ -127,6 +128,7 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
       tags: { event: 'tucopramp_webhook_secret_missing' },
     })
     log.warn('webhook rejected: TUCOPRAMP_WEBHOOK_SECRET_P2P is not set')
+    markCaptured(res)
     return res.status(503).json({ code: 'webhook_not_configured' })
   }
 
@@ -141,6 +143,7 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
       tags: { event: 'tucopramp_webhook_secret_unusable' },
     })
     log.warn('webhook rejected: TUCOPRAMP_WEBHOOK_SECRET_P2P is not a usable secret')
+    markCaptured(res)
     return res.status(503).json({ code: 'webhook_not_configured' })
   }
 
@@ -208,6 +211,7 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
       tags: { event: 'tucopramp_webhook_storage_unavailable' },
     })
     log.warn('webhook deferred: no database configured, asking upstream to retry')
+    markCaptured(res)
     return res.status(503).json({ code: 'webhook_storage_unavailable' })
   }
 
@@ -250,6 +254,7 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
         describeError(err)
       }`,
     )
+    markCaptured(res)
     if (transient) return res.status(503).json({ code: 'webhook_storage_unavailable' })
     await recordDeadLetter(db, { source: 'p2p', eventId: externalRef, type, err })
     return res.status(200).json({ received: false })

@@ -264,6 +264,13 @@ const envSchema = z.object({
   // Observability
   SENTRY_DSN: z.string().url().optional(),
   SENTRY_TRACES_SAMPLE_RATE: z.coerce.number().min(0).max(1).optional(),
+  // Root spans that are not part of an HTTP request (indexer RPC calls).
+  SENTRY_RPC_TRACES_SAMPLE_RATE: z.coerce.number().min(0).max(1).optional(),
+  SENTRY_TIMEOUT_SAMPLE_RATE: z.coerce.number().min(0).max(1).optional(),
+  GIT_SHA: z.string().optional(),
+  RAILWAY_GIT_COMMIT_SHA: z.string().optional(),
+  RAILWAY_ENVIRONMENT: z.string().optional(),
+  DEPLOY_TARGET: z.enum(['railway', 'vps']).optional(),
   // Statsig server-side SDK secret. When unset the backend Statsig
   // client is a no-op (dev / local runs). Required for backend
   // `logEvent` (business event stream) + `checkGate` (kill switches)
@@ -572,6 +579,30 @@ export function parseEnv(): Env {
   }
   cachedEnv = e
   return e
+}
+
+const sentryEnvSchema = envSchema.pick({
+  NODE_ENV: true,
+  SENTRY_DSN: true,
+  SENTRY_TRACES_SAMPLE_RATE: true,
+  SENTRY_RPC_TRACES_SAMPLE_RATE: true,
+  SENTRY_TIMEOUT_SAMPLE_RATE: true,
+  GIT_SHA: true,
+  RAILWAY_GIT_COMMIT_SHA: true,
+  RAILWAY_ENVIRONMENT: true,
+  DEPLOY_TARGET: true,
+})
+
+export type SentryEnv = z.infer<typeof sentryEnvSchema>
+
+// Sentry initialises before parseEnv() runs at boot, so it validates only its
+// own subset and must never throw: a bad value disables Sentry, and the full
+// parseEnv() then fails the boot with the detailed message.
+export function readSentryEnv(source: NodeJS.ProcessEnv = process.env): SentryEnv {
+  const result = sentryEnvSchema.safeParse(source)
+  if (result.success) return result.data
+  log.warn('sentry env invalid; Sentry disabled')
+  return { NODE_ENV: source.NODE_ENV ?? 'development' }
 }
 
 // Test-only escape hatch.
