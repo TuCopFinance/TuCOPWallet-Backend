@@ -1,6 +1,9 @@
 import { createHash } from "crypto";
+import http from "http";
+import type { AddressInfo } from "net";
 import request from "supertest";
 import { _resetParsedEnvForTests } from "../lib/env";
+import { hasUnsafePathSegment } from "./tucopramp-proxy";
 
 const REAL_FETCH = global.fetch;
 
@@ -1005,5 +1008,127 @@ describe("GET /document-types", () => {
     expect(res.status).toBe(200);
     expect(res.headers["cache-control"]).toBe("public, max-age=3600");
     expect(res.headers["etag"]).toBe('W/"doctypes-1"');
+  });
+});
+
+describe("dot segments and encoded separators (path traversal)", () => {
+  const ID = "00000000-0000-0000-0000-000000000000";
+
+  // supertest resolves dot segments on its side before sending, so these go
+  // out through a bare http.request, which writes the path as given.
+  async function raw(
+    method: string,
+    path: string,
+    headers: Record<string, string> = {},
+  ): Promise<{ status: number; body: { code?: string } }> {
+    const server = app.listen(0);
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const { port } = server.address() as AddressInfo;
+    try {
+      return await new Promise((resolve, reject) => {
+        const body = method === "POST" ? "{}" : undefined;
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port,
+            method,
+            path,
+            headers: body
+              ? { ...headers, "Content-Type": "application/json" }
+              : headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () => {
+              const text = Buffer.concat(chunks).toString("utf8");
+              let parsed: { code?: string } = {};
+              try {
+                parsed = JSON.parse(text) as { code?: string };
+              } catch {
+                parsed = {};
+              }
+              resolve({ status: res.statusCode ?? 0, body: parsed });
+            });
+          },
+        );
+        req.on("error", reject);
+        req.end(body);
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  it.each([
+    "/direct/sessions/%2e%2e/parties/x",
+    "/direct/sessions/%2E%2E/parties/x",
+    "/direct/sessions/.%2e/parties/x",
+    "/direct/sessions/%2e./parties/x",
+    "/direct/sessions/../parties/x",
+    "/direct/./parties/x",
+    "/direct/sessions/%2e/x",
+    "/direct/sessions/a%2f..%2fparties",
+    "/direct/sessions/a%2F..%2Fparties",
+    "/direct/sessions/a%5c..%5cparties",
+    "/direct/sessions/a\\..\\parties",
+    "/direct/sessions/%zz",
+  ])("flags %s", (path) => {
+    expect(hasUnsafePathSegment(path)).toBe(true);
+  });
+
+  it.each([
+    "/direct/parties/x",
+    "/p2p/onramp/orders",
+    "/direct/quotes/a.b",
+    "/direct/quotes/x..y",
+    "/direct/quotes/%2e%2ex",
+    "/document-types",
+  ])("leaves %s alone", (path) => {
+    expect(hasUnsafePathSegment(path)).toBe(false);
+  });
+
+  it.each([
+    ["GET", `/direct/sessions/%2e%2e/parties/${ID}`],
+    ["GET", `/sessions/%2e%2e/parties/${ID}`],
+    ["GET", `/ramp/sessions/%2E%2E/parties/${ID}`],
+    ["GET", `/direct/sessions/.%2e/parties/${ID}`],
+    ["GET", `/direct/sessions/a%2f..%2fparties/${ID}`],
+    ["GET", `/direct/sessions/a%5c..%5cparties/${ID}`],
+    ["GET", `/direct/sessions/../parties/${ID}`],
+    ["GET", `/direct/sessions/./../parties/${ID}`],
+    ["GET", "/p2p/x/%2e%2e/onramp/orders"],
+    ["POST", "/p2p/x/%2e%2e/onramp/orders"],
+    ["POST", "/direct/sessions/%2e%2e/payments"],
+    ["POST", "/direct/sessions/%2e%2e/limits"],
+  ])("%s %s is refused before upstream", async (method, path) => {
+    const res = await raw(method, `/api/tucopramp${path}`);
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("invalid_path");
+    expect(captured).toHaveLength(0);
+  });
+
+  it("still forwards a normal session route", async () => {
+    const res = await request(app).post("/api/tucopramp/direct/sessions");
+    expect(res.status).toBe(200);
+    expect(captured[0]!.url).toBe("https://api.ramp.tucop.xyz/direct/sessions");
+  });
+
+  it("still forwards a party route with a session", async () => {
+    const res = await request(app)
+      .get(`/api/tucopramp/direct/parties/${ID}`)
+      .set("X-TuCOPRamp-Party-Session", "tps_1");
+    expect(res.status).toBe(200);
+    expect(captured[0]!.url).toBe(
+      `https://api.ramp.tucop.xyz/direct/parties/${ID}`,
+    );
+  });
+
+  it("refuses a dot segment even with a party session", async () => {
+    const res = await raw("GET", `/api/tucopramp/direct/parties/a/%2e%2e/${ID}`, {
+      "X-TuCOPRamp-Party-Session": "tps_1",
+    });
+    expect(res.status).toBe(400);
+    expect(captured).toHaveLength(0);
   });
 });
