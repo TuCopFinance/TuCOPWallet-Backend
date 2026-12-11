@@ -4,6 +4,7 @@ import { privateKeyToAccount } from 'viem/accounts'
 import { _resetParsedEnvForTests } from '../lib/env'
 import { ClientLevelsConfigError } from '../tucopramp-limits/config'
 import { _resetPartyCacheForTests } from '../tucopramp-limits/party'
+import { decodeCursor, encodeCursor } from '../tucopramp-limits/payments'
 import { _resetQuotesForTests, _settleRecordingsForTests } from '../tucopramp-limits/proxy-hooks'
 import { _resetReportsForTests } from '../tucopramp-limits/report'
 
@@ -967,13 +968,20 @@ describe('GET /api/tucopramp/client-payments', () => {
     expect(mockDbQuery).not.toHaveBeenCalled()
   })
 
+  it('round-trips a cursor for any id shape', () => {
+    for (const id of ['op_1', 'pay.a', 'pay:b', '0b8f-uuid', 'pago \u00f1/1']) {
+      expect(decodeCursor(encodeCursor({ createdUs: '1765400000000001', id }))).toEqual({ createdUs: '1765400000000001', id })
+    }
+  })
+
   it('refuses a bad limit or cursor', async () => {
     for (const q of ['?limit=0', '?limit=51', '?limit=abc', '?limit=1&limit=2']) {
       const res = await list(q)
       expect(res.status).toBe(400)
       expect(res.body.code).toBe('invalid_limit')
     }
-    for (const c of ['x', Buffer.from('1:op;drop').toString('base64url'), '%2e%2e']) {
+    const bad = ['1:op\u0000x', `1:${'a'.repeat(201)}`, 'x:op_1', '1:'].map((v) => Buffer.from(v).toString('base64url'))
+    for (const c of ['x', '%2e%2e', ...bad]) {
       const res = await list(`?before=${c}`)
       expect(res.status).toBe(400)
       expect(res.body.code).toBe('invalid_cursor')
