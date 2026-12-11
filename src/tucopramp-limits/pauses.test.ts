@@ -4,7 +4,7 @@ import { join } from 'path'
 import { Pool } from 'pg'
 import { _resetParsedEnvForTests } from '../lib/env'
 import { ensureClient, recordOperation, summarize } from './engine'
-import { exhaustedWindow, pauseIfExhausted, refreshPauses, runSweepOnce, sweepPauses } from './pauses'
+import { exhaustedWindow, pauseIfExhausted, refreshPauses, restorePauses, runSweepOnce, sweepPauses } from './pauses'
 import { _resetReportsForTests } from './report'
 
 const capture = jest.fn()
@@ -271,5 +271,43 @@ suite('deposit and withdrawal pauses', () => {
       holder.release()
     }
     expect(await runSweepOnce(pool, NOW, true)).toMatchObject({ lifted: 0 })
+  })
+
+  describe('pauses come back when the flag is turned on again', () => {
+    it('the flag-off sweep lifts a pause; the first sweep after a start with the flag on restores it', async () => {
+      const key = await party('p_back')
+      await charge(key, 'deposit', 1000, 'ev_back')
+      await pauseIfExhausted(pool, key, 'deposit', at(1))
+      expect(await runSweepOnce(pool, at(2), false, { restore: true })).toMatchObject({ lifted: 1 })
+      expect((await pauseRow(key, 'deposit')).lifted_at).not.toBeNull()
+      expect((await summarize(pool, key, ['deposit'], at(3))).services.deposit?.paused_until).toBeNull()
+
+      expect(await runSweepOnce(pool, at(4), true, { restore: true })).toMatchObject({ restored: 1, lifted: 0 })
+      const row = await pauseRow(key, 'deposit')
+      expect(row.lifted_at).toBeNull()
+      expect(row.paused_until.toISOString()).toBe(NEXT_DAY)
+      expect((await summarize(pool, key, ['deposit'], at(5))).services.deposit?.paused_until).toBe(NEXT_DAY)
+    })
+
+    it('only clients with deposits or withdrawals this month, and only room-less ones get a pause', async () => {
+      const full = await party('p_full')
+      const room = await party('p_room2')
+      const old = await party('p_old')
+      await charge(full, 'withdraw', 1000, 'ev_full')
+      await charge(room, 'deposit', 10, 'ev_room2')
+      await charge(old, 'deposit', 1000, 'ev_old', new Date('2026-11-20T15:00:00.000Z'))
+      expect(await restorePauses(pool, at(1))).toBe(2)
+      expect(await pauseRow(full, 'withdraw')).toMatchObject({ period: 'day', lifted_at: null })
+      expect(await pauseRow(room, 'deposit')).toBeNull()
+      expect(await pauseRow(old, 'deposit')).toBeNull()
+    })
+
+    it('a normal sweep, or one with the flag off, restores nothing', async () => {
+      const key = await party('p_none')
+      await charge(key, 'deposit', 1000, 'ev_none')
+      expect(await runSweepOnce(pool, at(1), true)).not.toHaveProperty('restored')
+      expect(await runSweepOnce(pool, at(1), false, { restore: true })).not.toHaveProperty('restored')
+      expect(await pauseRow(key, 'deposit')).toBeNull()
+    })
   })
 })

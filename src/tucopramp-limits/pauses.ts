@@ -176,6 +176,21 @@ export async function _settlePausesForTests(): Promise<void> {
 export interface SweepResult {
   lifted: number
   converted: number
+  restored?: number
+}
+
+// With the flag off the sweep lifts every pause. Once it is on again, the
+// clients that moved money this month get their pauses back at once rather
+// than on their next notice. Returns how many clients were looked at.
+export async function restorePauses(db: Queryable, now: Date): Promise<number> {
+  const { rows } = await db.query<{ client_key: string }>(
+    `SELECT DISTINCT client_key FROM ramp_client_operations
+      WHERE service = ANY($1::text[]) AND created_at >= $2`,
+    [PAUSABLE, periodStarts(now).month],
+  )
+  for (const { client_key: key } of rows) await refreshPauses(db, key, now)
+  if (rows.length) log.warn(JSON.stringify({ event: 'tucopramp_client_pause_restore', clients: rows.length }))
+  return rows.length
 }
 
 async function convertFiat(db: Queryable): Promise<number> {
@@ -210,7 +225,12 @@ export async function sweepPauses(db: Queryable, now: Date, enforce: boolean): P
 const SWEEP_LOCK = 'tucopramp_client_pause_sweep'
 
 // Several processes may share the database; one sweeps at a time.
-export async function runSweepOnce(db: Db, now: Date, enforce: boolean): Promise<SweepResult | null> {
+export async function runSweepOnce(
+  db: Db,
+  now: Date,
+  enforce: boolean,
+  opts: { restore?: boolean } = {},
+): Promise<SweepResult | null> {
   const { conn, done } = await checkout(db)
   let failed: unknown
   try {
@@ -219,7 +239,15 @@ export async function runSweepOnce(db: Db, now: Date, enforce: boolean): Promise
     ])
     if (!rows[0]?.locked) return null
     try {
-      return await sweepPauses(db, now, enforce)
+      let restored: number | undefined
+      if (opts.restore && enforce) {
+        restored = await restorePauses(db, now).catch((err: unknown) => {
+          reportLimitsFailure('tucopramp_client_limits_restore_failed', err)
+          return undefined
+        })
+      }
+      const result = await sweepPauses(db, now, enforce)
+      return restored === undefined ? result : { ...result, restored }
     } finally {
       await conn.query('SELECT pg_advisory_unlock(hashtext($1))', [SWEEP_LOCK]).catch((err: unknown) => {
         failed = err
@@ -237,10 +265,16 @@ export function startPauseSweep(opts: {
   intervalMs?: number
 }): void {
   let running = false
+  // Until one restore has succeeded here with the lock: another process may
+  // hold it at start, or the restore may fail.
+  let restore = opts.enforce
   const tick = (): void => {
     if (running || opts.signal.aborted) return
     running = true
-    runSweepOnce(opts.db, new Date(), opts.enforce)
+    runSweepOnce(opts.db, new Date(), opts.enforce, { restore })
+      .then((result) => {
+        if (result?.restored !== undefined) restore = false
+      })
       .catch((err) => reportLimitsFailure('tucopramp_client_limits_sweep_failed', err))
       .finally(() => {
         running = false
