@@ -227,6 +227,14 @@ describe('P2P orders', () => {
     expect(engine.keepUnconfirmed).toHaveBeenCalledWith(expect.anything(), 'pending:1')
   })
 
+  it('keeps the hold on an upstream 408, which may still have created the order', async () => {
+    upstream = { status: 408, body: { code: 'request_timeout' } }
+    const res = await postOrder()
+    expect(res.status).toBe(408)
+    expect(engine.release).not.toHaveBeenCalled()
+    expect(engine.keepUnconfirmed).toHaveBeenCalledWith(expect.anything(), 'pending:1')
+  })
+
   it('confirms with the status time upstream reported', async () => {
     upstream = {
       status: 200,

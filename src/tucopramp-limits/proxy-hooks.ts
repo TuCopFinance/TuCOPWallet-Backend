@@ -121,11 +121,11 @@ function upstreamTime(body: Record<string, unknown> | null): Date | null {
   return Number.isNaN(ms) ? null : new Date(ms)
 }
 
-// Only a clear refusal frees the hold. After a timeout or a 5xx upstream may
-// have created the operation anyway, so the hold stays until it goes stale
-// instead of freeing a limit that is really in use.
+// Only a clear refusal frees the hold. After a timeout (ours or upstream's
+// 408) or a 5xx upstream may have created the operation anyway, so the hold
+// stays instead of freeing a limit that is really in use.
 function refused(status: number): boolean {
-  return status >= 400 && status < 500
+  return status >= 400 && status < 500 && status !== 408
 }
 
 const P2P_ROUTES: Record<string, { service: Service; create: boolean }> = {

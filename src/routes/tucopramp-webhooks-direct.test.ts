@@ -182,6 +182,18 @@ describe('POST /api/tucopramp/webhooks/direct accounting', () => {
     const res = await post(envelope('operation.updated', OPERATION))
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ received: false })
+    const dead = mockQuery.mock.calls.find(([sql]) => String(sql).includes('tucopramp_webhook_dead_letters'))
+    expect(dead![1]).toEqual(['direct', expect.any(String), 'operation.updated', expect.stringMatching(/^23514 /)])
+  })
+
+  it('still acknowledges when the dead letter cannot be stored', async () => {
+    mockEngine.updateOperationStatus.mockRejectedValueOnce(Object.assign(new Error('bad'), { code: '23514' }))
+    mockQuery
+      .mockResolvedValueOnce({ rowCount: 1, rows: [] })
+      .mockRejectedValueOnce(new Error('dead letter insert failed'))
+    const res = await post(envelope('operation.updated', OPERATION))
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ received: false })
   })
 
   it.each([

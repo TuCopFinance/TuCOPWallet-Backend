@@ -527,5 +527,20 @@ describe('POST /api/tucopramp/webhooks/p2p client limits accounting', () => {
     const res = await post(body, signedHeaders(body))
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ received: false })
+    const dead = mockQuery.mock.calls.find(([sql]) => String(sql).includes('tucopramp_webhook_dead_letters'))
+    expect(dead![1]).toEqual([
+      'p2p',
+      expect.stringContaining('8f14e45f-ceea-467a-9f0b-6c3a1f2d4e55'),
+      expect.any(String),
+      '23514 new row violates check constraint',
+    ])
+  })
+
+  it('does not dead-letter a transient failure', async () => {
+    mockUpdateOperationStatus.mockRejectedValueOnce(Object.assign(new Error('gone'), { code: '57P01' }))
+    const body = orderEnvelope({ status: 'COMPLETED' })
+    await post(body, signedHeaders(body))
+    const dead = mockQuery.mock.calls.find(([sql]) => String(sql).includes('tucopramp_webhook_dead_letters'))
+    expect(dead).toBeUndefined()
   })
 })

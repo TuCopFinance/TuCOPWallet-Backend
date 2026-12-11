@@ -21,6 +21,7 @@ import { createLogger } from '../lib/logger'
 import { tucoprampWebhookEventsTotal } from '../lib/metrics'
 import { Sentry } from '../lib/sentry'
 import { toUnits } from '../tucopramp-limits/config'
+import { recordDeadLetter } from '../tucopramp-limits/dead-letters'
 import {
   clientForResource,
   ensureClient,
@@ -257,6 +258,7 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
       }`,
     )
     if (transient) return res.status(503).json({ code: 'webhook_storage_unavailable' })
+    await recordDeadLetter(db, { source: 'direct', eventId, type, err })
     return res.status(200).json({ received: false })
   }
 
