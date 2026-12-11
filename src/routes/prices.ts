@@ -1,4 +1,5 @@
 import { Router } from 'express'
+import { reportUpstreamFailure } from '../lib/errorReporting'
 import { createLogger } from '../lib/logger'
 import { fetchSingleTokenPrice, type ProviderName } from '../lib/priceProviders'
 import { getRedis } from '../lib/redis'
@@ -105,6 +106,7 @@ router.get('/api/prices/xaut', async (req, res) => {
     return res.json(payload)
   } catch (err) {
     log.warn('upstream error:', err instanceof Error ? err.message : err)
+    reportUpstreamFailure({ feature: 'prices', provider: 'price_feed', action: 'xaut', err })
     // Upstream down: try to serve the last-known-good price from the
     // long-TTL stale key. Better than a 502 that pushes the wallet to a
     // hardcoded fallback that drifts from the real market. X-Stale +

@@ -4,7 +4,9 @@ import {
   getCeloRpcFallbackUrls,
 } from './celoClient'
 import { createLogger } from './logger'
+import { reportUpstreamFailure } from './errorReporting'
 import { celoRpcEndpointUsedTotal } from './metrics'
+import { redactUrl, scrubString } from './redact'
 import { Sentry } from './sentry'
 
 // Shared Celo RPC fallback executor for consumers that need every read to
@@ -107,7 +109,7 @@ export function createCeloFallbackExecutor(
     if (e.consecutiveFailures >= SKIP_AFTER_FAILURES) {
       e.skipUntilMs = now() + SKIP_DURATION_MS
       log.warn(
-        `endpoint skipped for ${SKIP_DURATION_MS}ms after ${e.consecutiveFailures} consecutive failures: ${e.url}`,
+        `endpoint skipped for ${SKIP_DURATION_MS}ms after ${e.consecutiveFailures} consecutive failures: ${redactUrl(e.url)}`,
       )
     }
   }
@@ -137,7 +139,7 @@ export function createCeloFallbackExecutor(
               op: 'http.client',
               attributes: {
                 provider,
-                url: e.url,
+                url: redactUrl(e.url),
                 method: label,
               },
             },
@@ -149,16 +151,18 @@ export function createCeloFallbackExecutor(
             .inc()
           return result
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err)
-          errors.push({ url: e.url, error: message })
+          const message = scrubString(err instanceof Error ? err.message : String(err))
+          const safeUrl = redactUrl(e.url)
+          errors.push({ url: safeUrl, error: message })
           recordFailure(e)
           celoRpcEndpointUsedTotal
             .labels({ provider, outcome: 'error' })
             .inc()
-          log.warn(`RPC ${label} failed on ${e.url}: ${message} - falling back`)
+          log.warn(`RPC ${label} failed on ${provider} (${safeUrl}): ${message} - falling back`)
         }
       }
       const summary = errors.map((x) => `${x.url}: ${x.error}`).join(' | ')
+      reportUpstreamFailure({ feature: 'rpc', provider: 'celo_rpc', action: label, level: 'error' })
       throw new Error(`all RPC endpoints failed for ${label} - ${summary}`)
     },
     getSkippedEndpoints() {

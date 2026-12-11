@@ -71,6 +71,8 @@ import {
 import express from "express";
 import { publicClientIp } from "../lib/clientIp";
 import { env } from "../lib/env";
+import { markCaptured, setErrorTags } from "../lib/errorReporting";
+import { sendError } from "../lib/httpError";
 import { fetchWithTimeout } from "../lib/http";
 import { createLogger } from "../lib/logger";
 import { Sentry } from "../lib/sentry";
@@ -317,6 +319,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
         hasKey: cfg.key !== null,
       },
     });
+    markCaptured(res);
     return res.status(503).json({ code: "proxy_misconfigured" });
   }
 
@@ -475,7 +478,10 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log.warn(`upstream request failed: ${msg}`);
-    return res.status(502).json({ code: "upstream_unavailable" });
+    setErrorTags(res, { action: "proxy_fetch" });
+    return sendError(res, 502, "upstream_unavailable", {
+      message: "upstream unavailable",
+    });
   }
 
   // Echo status + allowed headers + body verbatim. Read the response
@@ -520,6 +526,12 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     `proxy ${req.method} ${pathAfterPrefix} -> ${upstreamRes.status}` +
       (requestId ? ` request_id=${requestId}` : ""),
   );
+  if (upstreamRes.status >= 500) {
+    setErrorTags(res, {
+      action: "proxy_passthrough",
+      ...(requestId ? { upstream_request_id: requestId } : {}),
+    });
+  }
 
   // `res.end(buffer)` instead of `res.send(buffer)`: `res.send()`
   // auto-generates a weak ETag over the response body when the

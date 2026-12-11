@@ -8,5 +8,9 @@ RUN yarn install --frozen-lockfile
 COPY . .
 RUN yarn build
 ENV NODE_ENV=production
+# Sentry release. Pass with --build-arg GIT_SHA=$(git rev-parse HEAD).
+ARG GIT_SHA=
+ENV GIT_SHA=$GIT_SHA
+ENV DEPLOY_TARGET=vps
 EXPOSE 3000
 CMD ["yarn", "start"]

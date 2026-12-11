@@ -2,6 +2,7 @@
 // Public docs: `docs/api.md` section "GET /api/swap/quote". Any change to wire
 // shape or kill switches here must update both.
 import { Router, Request, Response } from 'express'
+import { reportUpstreamFailure } from '../lib/errorReporting'
 import { createLogger } from '../lib/logger'
 import { NATIVE_TOKEN_SENTINEL, networkIdToChainId } from '../lib/networks'
 import { buildCacheKey } from '../lib/query'
@@ -725,6 +726,13 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
     res.json(payload)
   } catch (err) {
     log.warn('squid upstream error:', err instanceof Error ? err.message : err)
+    reportUpstreamFailure({
+      feature: 'swap',
+      provider: 'squid',
+      action: 'quote',
+      status: err instanceof SquidUpstreamError ? err.status : undefined,
+      err,
+    })
     // Resolve the Uniswap quote (was launched in parallel with Squid) so
     // both the shadow log AND the fallback decision see it.
     const uniswapResultOnSquidFail = uniswapQuotePromise
