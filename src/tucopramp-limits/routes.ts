@@ -13,6 +13,7 @@ import {
   type ClientSummary,
 } from './engine'
 import { resolveParty } from './party'
+import { refreshPauses } from './pauses'
 import { verifyWalletRequest } from './wallet-signature'
 
 const log = createLogger('tucopramp-limits:routes')
@@ -160,6 +161,7 @@ router.post(ADMIN_CLIENTS_PATH, express.json({ limit: '16kb' }), async (req: Req
     // reason the proxy marks it verified on first sight.
     await ensureClient(db, key, { verified: key.startsWith('party:') })
     await db.query(`UPDATE ramp_clients SET ${sets.join(', ')}, updated_at = now() WHERE client_key = $1`, params)
+    await refreshPauses(db, key)
     log.warn(
       JSON.stringify({
         event: 'ramp_client_admin_update',

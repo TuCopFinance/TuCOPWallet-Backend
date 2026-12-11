@@ -4,7 +4,7 @@ import { join } from 'path'
 import { Pool } from 'pg'
 import { _resetParsedEnvForTests } from '../lib/env'
 import { ensureClient, recordOperation, summarize } from './engine'
-import { exhaustedWindow, pauseIfExhausted, runSweepOnce, sweepPauses } from './pauses'
+import { exhaustedWindow, pauseIfExhausted, refreshPauses, runSweepOnce, sweepPauses } from './pauses'
 import { _resetReportsForTests } from './report'
 
 const capture = jest.fn()
@@ -209,6 +209,56 @@ suite('deposit and withdrawal pauses', () => {
     expect(mockRate).toHaveBeenCalledWith('COP')
     const { rows } = await pool.query(`SELECT amount_units FROM ramp_client_operations WHERE operation_id = 'ev_fx'`)
     expect(rows[0].amount_units).toBe('100000000')
+  })
+
+  describe('support changes follow at once', () => {
+    const own = (day: string, month: string) =>
+      JSON.stringify({
+        deposit: { min_per_operation: null, max_per_operation: null, day, month, max_open_operations: null },
+      })
+
+    it('a higher level lifts the pause', async () => {
+      const key = await party('p_up')
+      await charge(key, 'deposit', 1000, 'ev_up')
+      await pauseIfExhausted(pool, key, 'deposit', at(1))
+      await pool.query('UPDATE ramp_clients SET manual_level = 5 WHERE client_key = $1', [key])
+      await refreshPauses(pool, key, at(2))
+      expect((await pauseRow(key, 'deposit')).lifted_at).not.toBeNull()
+      const s = await summarize(pool, key, ['deposit'], at(3))
+      expect(s.services.deposit?.paused_until).toBeNull()
+    })
+
+    it('a month pause moves back to the day when the month gets room', async () => {
+      const key = await party('p_mv')
+      await charge(key, 'deposit', 1000, 'ev_mv1', new Date('2026-12-02T15:00:00.000Z'))
+      await charge(key, 'deposit', 1000, 'ev_mv2')
+      await pauseIfExhausted(pool, key, 'deposit', at(1))
+      expect((await pauseRow(key, 'deposit')).period).toBe('month')
+      await pool.query('UPDATE ramp_clients SET overrides = $2::jsonb WHERE client_key = $1', [key, own('1000', '5000')])
+      await refreshPauses(pool, key, at(2))
+      const row = await pauseRow(key, 'deposit')
+      expect(row.period).toBe('day')
+      expect(row.paused_until.toISOString()).toBe(NEXT_DAY)
+      expect(row.lifted_at).toBeNull()
+    })
+
+    it('lower amounts pause a client that already used them', async () => {
+      const key = await party('p_down')
+      await charge(key, 'deposit', 50, 'ev_down')
+      await pool.query('UPDATE ramp_clients SET overrides = $2::jsonb WHERE client_key = $1', [key, own('40', '100')])
+      await refreshPauses(pool, key, at(1))
+      expect(await pauseRow(key, 'deposit')).toMatchObject({ period: 'day', lifted_at: null })
+      expect(await pauseRow(key, 'withdraw')).toBeNull()
+    })
+
+    it('a blocked client keeps its pauses as they are', async () => {
+      const key = await party('p_blk2')
+      await charge(key, 'deposit', 1000, 'ev_blk2')
+      await pauseIfExhausted(pool, key, 'deposit', at(1))
+      await pool.query('UPDATE ramp_clients SET blocked = true, manual_level = 5 WHERE client_key = $1', [key])
+      await refreshPauses(pool, key, at(2))
+      expect((await pauseRow(key, 'deposit')).lifted_at).toBeNull()
+    })
   })
 
   it('only one process sweeps at a time', async () => {

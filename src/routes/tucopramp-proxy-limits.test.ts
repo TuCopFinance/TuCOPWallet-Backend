@@ -44,6 +44,23 @@ jest.mock('../tucopramp-limits/engine', () => {
   }
 })
 
+// Ownership goes through the shared recorder; here it only links.
+const mockCharged = jest.fn()
+const mockSchedulePause = jest.fn()
+const mockRefreshPauses = jest.fn()
+jest.mock('../tucopramp-limits/direct-accounting', () => ({
+  ...jest.requireActual('../tucopramp-limits/direct-accounting'),
+  recordOwnership: async (db: unknown, id: string, key: string, kind: string) => {
+    await engine.linkResource(db, id, key, kind)
+    return mockCharged(id)
+  },
+}))
+jest.mock('../tucopramp-limits/pauses', () => ({
+  ...jest.requireActual('../tucopramp-limits/pauses'),
+  schedulePause: (...a: unknown[]) => mockSchedulePause(...a),
+  refreshPauses: (...a: unknown[]) => mockRefreshPauses(...a),
+}))
+
 const mockCaptureException = jest.fn()
 jest.mock('../lib/sentry', () => {
   const actual = jest.requireActual('../lib/sentry')
@@ -124,6 +141,9 @@ beforeEach(() => {
   engine.check.mockResolvedValue(null)
   engine.reserve.mockResolvedValue({ ok: true, reservationId: 'pending:1' })
   engine.loadActivePause.mockResolvedValue(null)
+  mockCharged.mockReset()
+  mockCharged.mockReturnValue([])
+  mockSchedulePause.mockReset()
   engine.clientForResource.mockResolvedValue(null)
   engine.loadContext.mockResolvedValue({ client: null, level: { level: 2 } })
   _resetPartyCacheForTests()
@@ -230,6 +250,73 @@ describe('limits off', () => {
     expect(res.body.id).toBe('dep_9')
     await _settleRecordingsForTests()
     expect(mockCaptureException).toHaveBeenCalled()
+  })
+})
+
+describe('ownership from the app listing its accounts', () => {
+  function list(path: string) {
+    return request(app).get(path).set('X-TuCOPRamp-Party-Session', 'tps_1')
+  }
+
+  it.each([
+    ['false', '/api/tucopramp/deposits', 'deposit'],
+    ['true', '/api/tucopramp/deposits', 'deposit'],
+    ['true', '/api/tucopramp/ramp/withdrawals', 'withdraw'],
+  ])('flag %s: records every listed id on %s as the party\'s, after answering', async (flag, path, kind) => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: flag })
+    upstream = { status: 200, body: { data: [{ id: 'r_1' }, { id: 'r_2' }, { nope: 1 }, 'x'] } }
+    const res = await list(path)
+    expect(res.status).toBe(200)
+    expect(res.body.data).toHaveLength(4)
+    await _settleRecordingsForTests()
+    expect(calls.map((c) => c.url.endsWith('/direct/sessions/current'))).toEqual([false, true])
+    expect(engine.linkResource.mock.calls.map((c) => c.slice(1))).toEqual([
+      ['r_1', 'party:pty_1', kind],
+      ['r_2', 'party:pty_1', kind],
+    ])
+  })
+
+  it('pauses clients whose parked notices were charged, only with the flag on', async () => {
+    mockCharged.mockReturnValue([{ clientKey: 'party:pty_1', service: 'deposit' }])
+    upstream = { status: 200, body: { data: [{ id: 'r_1' }, { id: 'r_2' }] } }
+    await list('/api/tucopramp/deposits')
+    await _settleRecordingsForTests()
+    expect(mockSchedulePause).toHaveBeenCalledTimes(2)
+    expect(mockSchedulePause.mock.calls[0].slice(1)).toEqual(['party:pty_1', 'deposit'])
+
+    mockSchedulePause.mockReset()
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
+    await list('/api/tucopramp/deposits')
+    await _settleRecordingsForTests()
+    expect(mockSchedulePause).not.toHaveBeenCalled()
+  })
+
+  it('records nothing on an error answer or one without a list', async () => {
+    upstream = { status: 401, body: { code: 'party_session_invalid' } }
+    await list('/api/tucopramp/deposits')
+    upstream = { status: 200, body: { id: 'dep_1' } }
+    await list('/api/tucopramp/deposits')
+    await _settleRecordingsForTests()
+    expect(engine.linkResource).not.toHaveBeenCalled()
+    expect(calls.every((c) => !c.url.endsWith('/direct/sessions/current'))).toBe(true)
+  })
+
+  it('answers the listing untouched when recording fails', async () => {
+    engine.linkResource.mockRejectedValue(new Error('db down'))
+    upstream = { status: 200, body: { data: [{ id: 'r_1' }] } }
+    const res = await list('/api/tucopramp/deposits')
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ data: [{ id: 'r_1' }] })
+    await _settleRecordingsForTests()
+    expect(mockCaptureException).toHaveBeenCalled()
+  })
+
+  it('does not record from a single account or other listings', async () => {
+    upstream = { status: 200, body: { data: [{ id: 'x_1' }] } }
+    await list('/api/tucopramp/deposits/dep_1')
+    await list('/api/tucopramp/destinations')
+    await _settleRecordingsForTests()
+    expect(engine.linkResource).not.toHaveBeenCalled()
   })
 })
 
@@ -639,6 +726,8 @@ describe('POST /api/admin/ramp-clients', () => {
   beforeEach(() => {
     setEnv({ TX_ADMIN_TOKEN: TOKEN })
     engine.summarize.mockResolvedValue({ level: 2, level_name: 'basico', services: {} })
+    mockRefreshPauses.mockReset()
+    mockRefreshPauses.mockResolvedValue(undefined)
   })
 
   afterEach(() => setEnv({ TX_ADMIN_TOKEN: undefined }))
@@ -656,6 +745,12 @@ describe('POST /api/admin/ramp-clients', () => {
     expect(res.status).toBe(200)
     expect(res.body.client_key).toBe('party:party_x')
     expect(engine.ensureClient).toHaveBeenCalledWith(expect.anything(), 'party:party_x', { verified: true })
+  })
+
+  it('recomputes the pauses right after the change', async () => {
+    const res = await admin({ party_id: 'party_y', manual_level: 4 })
+    expect(res.status).toBe(200)
+    expect(mockRefreshPauses).toHaveBeenCalledWith(expect.anything(), 'party:party_y')
   })
 
   it('creates a document client unverified', async () => {

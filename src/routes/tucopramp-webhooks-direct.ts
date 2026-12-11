@@ -8,7 +8,9 @@
 //
 // These events exist here for the per-client limits: the Direct notices carry
 // no party, so withdrawals and deposits are charged to the client through the
-// resource ids the proxy recorded when it created them.
+// resource ids the proxy recorded when it created or listed them. A notice for
+// a resource with no known owner yet is parked and charged when the owner is
+// recorded.
 
 import express from 'express'
 import { Router, type Request, type Response } from 'express'
@@ -21,23 +23,23 @@ import { markCaptured } from '../lib/errorReporting'
 import { createLogger } from '../lib/logger'
 import { tucoprampWebhookEventsTotal } from '../lib/metrics'
 import { Sentry } from '../lib/sentry'
-import { toUnits } from '../tucopramp-limits/config'
 import { describeError, recordDeadLetter } from '../tucopramp-limits/dead-letters'
+import {
+  chargeEvent,
+  isChargedType,
+  prefetchRate,
+  str,
+  date,
+  type Charged,
+  type Data,
+} from '../tucopramp-limits/direct-accounting'
 import { schedulePause } from '../tucopramp-limits/pauses'
 import { accountBestEffort } from '../tucopramp-limits/report'
+import type { FxRate } from '../tucopramp-limits/rates'
 import {
-  convertPendingFiat,
-  fiatPerUsdc,
-  fiatToUnits,
-  isFiat,
-  type FxRate,
-} from '../tucopramp-limits/rates'
-import {
-  clientForResource,
   ensureClient,
   partyClientKey,
   recordIncident,
-  recordOperation,
   updateOperationStatus,
   withTransaction,
 } from '../tucopramp-limits/engine'
@@ -51,37 +53,6 @@ export const DIRECT_WEBHOOK_PATH = '/api/tucopramp/webhooks/direct'
 const MAX_BODY_BYTES = 10 * 1024 * 1024
 
 type Db = Pick<Pool, 'query'>
-type Data = Record<string, unknown>
-
-// The client and service a notice charged, so a used-up limit can pause them
-// once the transaction committed.
-interface Charged {
-  clientKey: string
-  service: 'deposit' | 'withdraw'
-}
-
-function str(source: Data, key: string): string | null {
-  const value = source[key]
-  return typeof value === 'string' && value.trim().length > 0 ? value : null
-}
-
-function date(value: string | null): Date | null {
-  if (!value) return null
-  const ms = Date.parse(value)
-  return Number.isNaN(ms) ? null : new Date(ms)
-}
-
-// `amount` comes either as a decimal string or as a Money object.
-function money(value: unknown): { amount: string; asset: string | null } | null {
-  if (typeof value === 'string' && value.trim().length > 0) return { amount: value, asset: null }
-  if (typeof value === 'object' && value !== null) {
-    const m = value as Data
-    const amount = str(m, 'amount')
-    if (!amount) return null
-    return { amount, asset: str(m, 'asset') }
-  }
-  return null
-}
 
 async function onOperationUpdated(db: Db, data: Data): Promise<Charged | void> {
   const id = str(data, 'operation_id')
@@ -89,82 +60,6 @@ async function onOperationUpdated(db: Db, data: Data): Promise<Charged | void> {
   const at = date(str(data, 'updated_at'))
   if (!id || !status || !at) return
   await updateOperationStatus(db, id, status, at)
-}
-
-async function onWithdrawDrained(db: Db, data: Data): Promise<Charged | void> {
-  const withdrawalId = str(data, 'withdrawal_id')
-  const payoutId = str(data, 'payout_id')
-  const status = str(data, 'status')
-  const amount = money(data.amount)
-  if (!withdrawalId || !payoutId || !status || !amount) return
-  const clientKey = await clientForResource(db, withdrawalId)
-  if (!clientKey) return
-  await recordOperation(db, {
-    operationId: payoutId,
-    clientKey,
-    service: 'withdraw',
-    amount: toUnits(amount.amount, 'withdraw'),
-    status,
-    at: date(str(data, 'created_at')) ?? undefined,
-    statusAt: date(str(data, 'updated_at')) ?? date(str(data, 'created_at')) ?? undefined,
-  })
-  // Already recorded by an earlier notice for the same payout: move its status.
-  const updatedAt = date(str(data, 'updated_at')) ?? date(str(data, 'created_at'))
-  if (updatedAt) await updateOperationStatus(db, payoutId, status, updatedAt)
-  return { clientKey, service: 'withdraw' }
-}
-
-async function onDepositReceived(db: Db, data: Data, pre: Prefetched): Promise<Charged | void> {
-  const depositId = str(data, 'deposit_id')
-  const eventId = str(data, 'event_id')
-  if (!depositId || !eventId) return
-  const clientKey = await clientForResource(db, depositId)
-  if (!clientKey) return
-  const amount = money(data.amount)
-  const at = date(str(data, 'created_at')) ?? undefined
-  if (amount && amount.asset?.toUpperCase() === 'USDC') {
-    await recordOperation(db, {
-      operationId: eventId,
-      clientKey,
-      service: 'deposit',
-      amount: toUnits(amount.amount, 'deposit'),
-      status: 'received',
-      at,
-      statusAt: at,
-    })
-    return { clientKey, service: 'deposit' }
-  }
-  if (amount && isFiat(amount.asset)) {
-    // Limits are in USDC. Without a rate right now the fiat amount is kept
-    // and converted later, never dropped.
-    const currency = amount.asset.toUpperCase()
-    const rate = pre.rate ?? null
-    if (rate) await convertPendingFiat(db, currency, rate)
-    await recordOperation(db, {
-      operationId: eventId,
-      clientKey,
-      service: 'deposit',
-      amount: rate ? fiatToUnits(amount.amount, rate.value) : 0n,
-      status: 'received',
-      at,
-      statusAt: at,
-      fiat: { amount: amount.amount, currency, rate: rate?.value ?? null, rateAt: rate?.observedAt ?? null },
-    })
-    if (!rate) {
-      log.warn(
-        JSON.stringify({ event: 'tucopramp_client_limits_deposit_unconverted', event_id: eventId, currency }),
-      )
-    }
-    return { clientKey, service: 'deposit' }
-  }
-  log.warn(
-    JSON.stringify({
-      event: 'tucopramp_client_limits_deposit_unknown_amount',
-      deposit_id: depositId,
-      event_id: eventId,
-      asset: amount?.asset ?? null,
-    }),
-  )
 }
 
 const BAD_KYC = ['suspended', 'rejected']
@@ -187,24 +82,22 @@ async function onPartyUpdated(db: Db, data: Data): Promise<Charged | void> {
   }
 }
 
-interface Prefetched {
-  rate?: FxRate | null
+type Handler = (db: Db, data: Data, rate: FxRate | null, eventId: string) => Promise<Charged | void>
+
+// Deposits and withdrawals carry no party: they are charged to the owner of
+// the account or address, or parked until the owner is known.
+function chargeHandler(type: 'deposit.received' | 'withdraw.drained'): Handler {
+  return async (db, data, rate, eventId) => {
+    const outcome = await chargeEvent(db, type, eventId, data, rate)
+    return outcome.kind === 'charged' ? outcome.charged : undefined
+  }
 }
 
-// Anything that waits on the network is fetched before the transaction opens,
-// so a slow upstream never holds a database connection and its locks.
-async function prefetch(type: string, data: Data): Promise<Prefetched> {
-  if (type !== 'deposit.received') return {}
-  const amount = money(data.amount)
-  if (!amount || !isFiat(amount.asset)) return {}
-  return { rate: await fiatPerUsdc(amount.asset.toUpperCase()) }
-}
-
-const HANDLERS: Record<string, (db: Db, data: Data, pre: Prefetched) => Promise<Charged | void>> = {
-  'operation.updated': onOperationUpdated,
-  'withdraw.drained': onWithdrawDrained,
-  'deposit.received': onDepositReceived,
-  'party.updated': onPartyUpdated,
+const HANDLERS: Record<string, Handler> = {
+  'operation.updated': (db, data) => onOperationUpdated(db, data),
+  'withdraw.drained': chargeHandler('withdraw.drained'),
+  'deposit.received': chargeHandler('deposit.received'),
+  'party.updated': (db, data) => onPartyUpdated(db, data),
 }
 
 router.use(DIRECT_WEBHOOK_PATH, express.raw({ type: '*/*', limit: MAX_BODY_BYTES }))
@@ -287,7 +180,7 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
   // event for good. With the flag off the accounting is still kept, so turning
   // limits on finds the usage already counted, but its failure never costs
   // the receipt.
-  const pre = await prefetch(type, data as Data)
+  const rate = isChargedType(type) ? await prefetchRate(type, data as Data) : null
   let inserted: boolean
   let charged = null as Charged | null
   try {
@@ -300,8 +193,8 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
       )
       const stored = (result.rowCount ?? 0) > 0
       if (stored) {
-        if (env.RAMP_CLIENT_LIMITS_ENABLED) charged = (await handler(q, data as Data, pre)) || null
-        else await accountBestEffort(q, () => handler(q, data as Data, pre), { source: 'direct', type })
+        if (env.RAMP_CLIENT_LIMITS_ENABLED) charged = (await handler(q, data as Data, rate, eventId)) || null
+        else await accountBestEffort(q, () => handler(q, data as Data, rate, eventId), { source: 'direct', type })
       }
       return stored
     }
@@ -336,7 +229,7 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
   )
   tucoprampWebhookEventsTotal.inc({ type, outcome: inserted ? 'stored' : 'duplicate' })
 
-  // Pausing calls upstream: it runs after the receipt, never delays it.
+  // Pausing runs after the receipt committed and never delays the answer.
   if (charged) schedulePause(db, charged.clientKey, charged.service)
 
   return res.status(200).json({ received: true })

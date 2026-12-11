@@ -126,6 +126,38 @@ export async function pauseIfExhausted(
   return decision
 }
 
+const PAUSABLE: ReadonlyArray<PausableService> = ['deposit', 'withdraw']
+
+// After support changed a client's level, amounts or block: the pauses follow
+// the new limits at once, lifted when there is room again or moved to the new
+// window, instead of waiting for the old one to run out. A blocked client is
+// refused everything, so its pauses are left as they are.
+export async function refreshPauses(db: Queryable, clientKey: string, now: Date = new Date()): Promise<void> {
+  const ctx = await loadContext(db, clientKey, now)
+  if (ctx.client?.blocked) return
+  for (const service of PAUSABLE) {
+    const limits = limitsFor(ctx.client, ctx.level.level, service)
+    const window = limits ? exhaustedWindow(limits, await loadUsage(db, clientKey, service, now), service, now) : null
+    if (!window) {
+      await db.query(
+        `UPDATE ramp_client_pauses SET lifted_at = $3
+         WHERE client_key = $1 AND service = $2 AND lifted_at IS NULL`,
+        [clientKey, service, now],
+      )
+      continue
+    }
+    await db.query(
+      `INSERT INTO ramp_client_pauses (client_key, service, period, paused_until, created_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (client_key, service) DO UPDATE
+         SET period = EXCLUDED.period, paused_until = EXCLUDED.paused_until, lifted_at = NULL,
+             created_at = CASE WHEN ramp_client_pauses.lifted_at IS NULL
+                               THEN ramp_client_pauses.created_at ELSE EXCLUDED.created_at END`,
+      [clientKey, service, window.period, window.until, now],
+    )
+  }
+}
+
 const pendingPauses = new Set<Promise<unknown>>()
 
 export function schedulePause(db: Queryable, clientKey: string, service: PausableService): void {
