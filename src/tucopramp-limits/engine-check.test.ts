@@ -106,6 +106,11 @@ describe('walletConflict', () => {
 })
 
 describe('check: one wallet per document', () => {
+  beforeEach(() => {
+    process.env.RAMP_CLIENT_LEVELS_JSON = JSON.stringify({ ...DEFAULT_CONFIG, one_wallet_per_document_up_to_level: 2 })
+    _resetParsedEnvForTests()
+  })
+
   const conflict = { owner: 'doc:other', others: '0' }
 
   it('refuses a level 1 client signing with a wallet of another document', async () => {
@@ -159,8 +164,8 @@ describe('check: one wallet per document', () => {
     expect(ran('AS owner')).toHaveLength(0)
   })
 
-  it('the rule can be turned off from the config', async () => {
-    process.env.RAMP_CLIENT_LEVELS_JSON = JSON.stringify({ ...DEFAULT_CONFIG, one_wallet_per_document_up_to_level: 0 })
+  it('the default config leaves the rule off', async () => {
+    delete process.env.RAMP_CLIENT_LEVELS_JSON
     _resetParsedEnvForTests()
     state.wallets = conflict
     expect(await check(db, KEY, 'p2p_onramp', 300000n, NOW, { wallet: WALLET })).toBeNull()

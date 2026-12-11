@@ -10,7 +10,12 @@ import { _resetReportsForTests } from '../tucopramp-limits/report'
 const REAL_FETCH = global.fetch
 
 const mockDbQuery = jest.fn()
-jest.mock('../lib/db', () => ({ getDb: () => ({ query: mockDbQuery, connect: jest.fn() }) }))
+jest.mock('../lib/db', () => ({
+  getDb: () => ({
+    query: mockDbQuery,
+    connect: async () => ({ query: mockDbQuery, on: jest.fn(), off: jest.fn(), release: jest.fn() }),
+  }),
+}))
 
 const engine = {
   check: jest.fn(),
@@ -801,6 +806,34 @@ describe('POST /api/admin/ramp-clients', () => {
       expect(JSON.parse(log?.[1]?.[2] as string)).toEqual({ unlink_wallet: OTHER })
       expect(JSON.stringify(log)).not.toContain('1020304050')
     })
+  })
+
+  it('writes the change, the unlink and the log in one transaction', async () => {
+    const key = (await admin({ document_number: '1020304050', manual_level: 2 })).body.client_key as string
+    mockDbQuery.mockClear()
+    engine.clientForWallet.mockResolvedValue(key)
+    engine.unlinkWallet.mockResolvedValue(true)
+    await admin({ document_number: '1020304050', manual_level: 3, unlink_wallet: '0x1111111111111111111111111111111111111111', actor: 'support-1' })
+    const sql = mockDbQuery.mock.calls.map((c) => String(c[0]))
+    const begin = sql.indexOf('BEGIN')
+    const commit = sql.indexOf('COMMIT')
+    expect(begin).toBeGreaterThanOrEqual(0)
+    expect(sql.findIndex((q) => q.startsWith('UPDATE ramp_clients'))).toBeGreaterThan(begin)
+    expect(sql.findIndex((q) => q.includes('ramp_client_admin_log'))).toBeLessThan(commit)
+    expect(engine.unlinkWallet).toHaveBeenCalled()
+  })
+
+  it('rolls everything back when the log cannot be written', async () => {
+    mockDbQuery.mockImplementation(async (sql: string) => {
+      if (String(sql).includes('ramp_client_admin_log')) throw new Error('disk full')
+      return { rows: [], rowCount: 0 }
+    })
+    const res = await admin({ party_id: 'party_w', manual_level: 3 })
+    expect(res.status).toBe(503)
+    const sql = mockDbQuery.mock.calls.map((c) => String(c[0]))
+    expect(sql).toContain('ROLLBACK')
+    expect(sql).not.toContain('COMMIT')
+    expect(mockRefreshPauses).not.toHaveBeenCalled()
   })
 
   it('logs the new values of every change', async () => {

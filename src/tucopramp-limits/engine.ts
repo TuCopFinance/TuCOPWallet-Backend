@@ -524,6 +524,12 @@ export function unprovenLimits(
   return { ...base, max_open_operations: 1 }
 }
 
+// Operations placed before support unlinked the wallet do not count.
+const AFTER_UNLINK = `NOT EXISTS (
+  SELECT 1 FROM ramp_client_wallet_unlinks u
+   WHERE u.wallet_address = o.wallet_address AND u.client_key = o.client_key
+     AND o.created_at <= u.unlinked_at)`
+
 // The first completed operation from a wallet proves its link to the document.
 async function proveWallet(db: Queryable, operationId: string, at: Date | null): Promise<void> {
   await db.query(
@@ -531,7 +537,7 @@ async function proveWallet(db: Queryable, operationId: string, at: Date | null):
        FROM ramp_client_operations o
       WHERE o.operation_id = $1 AND o.wallet_address IS NOT NULL
         AND w.wallet_address = o.wallet_address AND w.client_key = o.client_key
-        AND w.proven_at IS NULL`,
+        AND w.proven_at IS NULL AND ${AFTER_UNLINK}`,
     [operationId, at],
   )
 }
@@ -861,8 +867,9 @@ export async function linkWallet(db: Queryable, wallet: string, clientKey: strin
   await db.query(
     `INSERT INTO ramp_client_wallets (wallet_address, client_key, proven_at)
      VALUES ($1, $2, (
-       SELECT min(coalesce(status_at, created_at)) FROM ramp_client_operations
-        WHERE client_key = $2 AND wallet_address = $1 AND status = ANY($3::text[])
+       SELECT min(coalesce(o.status_at, o.created_at)) FROM ramp_client_operations o
+        WHERE o.client_key = $2 AND o.wallet_address = $1 AND o.status = ANY($3::text[])
+          AND ${AFTER_UNLINK}
      ))
      ON CONFLICT (wallet_address) DO UPDATE
        SET client_key = EXCLUDED.client_key, updated_at = now(),
@@ -873,10 +880,21 @@ export async function linkWallet(db: Queryable, wallet: string, clientKey: strin
   )
 }
 
-export async function unlinkWallet(db: Queryable, wallet: string, clientKey: string): Promise<boolean> {
+export async function unlinkWallet(
+  db: Queryable,
+  wallet: string,
+  clientKey: string,
+  at: Date = new Date(),
+): Promise<boolean> {
   const { rowCount } = await db.query(
-    'DELETE FROM ramp_client_wallets WHERE wallet_address = $1 AND client_key = $2',
-    [wallet.toLowerCase(), clientKey],
+    `WITH gone AS (
+       DELETE FROM ramp_client_wallets WHERE wallet_address = $1 AND client_key = $2
+       RETURNING wallet_address, client_key
+     )
+     INSERT INTO ramp_client_wallet_unlinks (wallet_address, client_key, unlinked_at)
+     SELECT wallet_address, client_key, $3 FROM gone
+     ON CONFLICT (wallet_address, client_key) DO UPDATE SET unlinked_at = EXCLUDED.unlinked_at`,
+    [wallet.toLowerCase(), clientKey, at],
   )
   return (rowCount ?? 0) > 0
 }

@@ -17,6 +17,7 @@ import {
   walletProven,
   type Violation,
 } from './engine'
+import { DEFAULT_CONFIG } from './config'
 
 const TEST_DB = process.env.TEST_DATABASE_URL
 const suite = TEST_DB ? describe : describe.skip
@@ -52,9 +53,19 @@ suite('P2P wallets must prove themselves', () => {
   beforeEach(async () => {
     await pool.query(
       `TRUNCATE ramp_client_admin_log, ramp_client_pending_statuses, ramp_client_operations,
-                ramp_client_wallets, ramp_client_resources, ramp_clients CASCADE`,
+                ramp_client_wallets, ramp_client_wallet_unlinks, ramp_client_resources, ramp_clients CASCADE`,
     )
   })
+
+  afterEach(() => {
+    delete process.env.RAMP_CLIENT_LEVELS_JSON
+    _resetParsedEnvForTests()
+  })
+  // The one-wallet rule is off by default; some cases turn it on.
+  function oneWalletRule(): void {
+    process.env.RAMP_CLIENT_LEVELS_JSON = JSON.stringify({ ...DEFAULT_CONFIG, one_wallet_per_document_up_to_level: 2 })
+    _resetParsedEnvForTests()
+  }
 
   let seq = 0
   // Places an onramp order from a wallet the way the proxy does: hold, confirm
@@ -90,6 +101,7 @@ suite('P2P wallets must prove themselves', () => {
   })
 
   it('a squatter cannot lock the owner out, and is locked out once the owner proves', async () => {
+    oneWalletRule()
     const squat = ok(await order(SQUATTER, 200000, NOW))
     // The squatter's order never gets paid.
     await updateOperationStatus(pool, squat, 'EXPIRED', at(30))
@@ -147,7 +159,8 @@ suite('P2P wallets must prove themselves', () => {
     expect(await check(pool, DOC, 'p2p_onramp', 900000n, at(1), { wallet: OWNER })).toBeNull()
   })
 
-  it('a proven wallet of another document is still a mismatch', async () => {
+  it('with the one-wallet rule on, a proven wallet of another document is a mismatch', async () => {
+    oneWalletRule()
     ok(await order(OWNER, 200000, NOW, { doc: 'doc:other', complete: true }))
     expect(await check(pool, DOC, 'p2p_onramp', 200000n, at(1), { wallet: OWNER })).toMatchObject({
       check: 'identity_mismatch',
@@ -186,7 +199,16 @@ suite('P2P wallets must prove themselves', () => {
     expect(unknown.wallet_proven).toBe(false)
   })
 
+  it('by default a second wallet is not refused, only held to level-1 amounts', async () => {
+    ok(await order(SQUATTER, 200000, NOW, { complete: true }))
+    expect(await check(pool, DOC, 'p2p_onramp', 200000n, at(1), { wallet: OWNER })).toBeNull()
+    expect(await check(pool, DOC, 'p2p_onramp', 600000n, at(1), { wallet: OWNER })).toMatchObject({
+      check: 'above_maximum',
+    })
+  })
+
   it('support can unlink a squatted wallet', async () => {
+    oneWalletRule()
     ok(await order(SQUATTER, 200000, NOW, { complete: true }))
     expect(await check(pool, DOC, 'p2p_onramp', 200000n, at(1), { wallet: OWNER })).toMatchObject({
       check: 'identity_mismatch',
@@ -194,6 +216,29 @@ suite('P2P wallets must prove themselves', () => {
     expect(await unlinkWallet(pool, SQUATTER, DOC)).toBe(true)
     expect(await unlinkWallet(pool, SQUATTER, DOC)).toBe(false)
     expect(await check(pool, DOC, 'p2p_onramp', 200000n, at(1), { wallet: OWNER })).toBeNull()
+  })
+
+  it('an unlinked wallet that comes back starts unproven, whatever it did before', async () => {
+    ok(await order(SQUATTER, 200000, NOW, { complete: true }))
+    const late = ok(await order(SQUATTER, 200000, at(1)))
+    expect(await walletProven(pool, DOC, SQUATTER)).toBe(true)
+    expect(await unlinkWallet(pool, SQUATTER, DOC, at(2))).toBe(true)
+
+    // Its next request links it again.
+    await linkWallet(pool, SQUATTER, DOC)
+    expect(await walletProven(pool, DOC, SQUATTER)).toBe(false)
+    // An order placed before the unlink that completes now does not prove it.
+    await updateOperationStatus(pool, late, 'COMPLETED', at(3))
+    expect(await walletProven(pool, DOC, SQUATTER)).toBe(false)
+    expect(await check(pool, DOC, 'p2p_onramp', 100000n, at(4), { wallet: SQUATTER })).toBeNull()
+    expect(await summarize(pool, DOC, ['p2p_onramp'], at(4), { wallet: SQUATTER })).toMatchObject({
+      wallet_proven: false,
+    })
+
+    // A new operation after the unlink still can.
+    const next = ok(await order(SQUATTER, 100000, at(5)))
+    await updateOperationStatus(pool, next, 'COMPLETED', at(6))
+    expect(await walletProven(pool, DOC, SQUATTER)).toBe(true)
   })
 
   it('a wallet moved to another document starts unproven there', async () => {

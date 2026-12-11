@@ -11,6 +11,7 @@ import {
   partyClientKey,
   summarize,
   unlinkWallet,
+  withTransaction,
   type ClientSummary,
 } from './engine'
 import { resolveParty } from './party'
@@ -183,20 +184,24 @@ router.post(ADMIN_CLIENTS_PATH, express.json({ limit: '16kb' }), async (req: Req
   if (unlink) change.unlink_wallet = unlink
 
   try {
-    if (unlink && (await clientForWallet(db, unlink)) !== key) {
-      return res.status(404).json({ error: 'wallet not linked to this client' })
-    }
-    // A party only exists after identity verification started, the same
-    // reason the proxy marks it verified on first sight.
-    await ensureClient(db, key, { verified: key.startsWith('party:') })
-    if (sets.length > 0) {
-      await db.query(`UPDATE ramp_clients SET ${sets.join(', ')}, updated_at = now() WHERE client_key = $1`, params)
-    }
-    if (unlink) await unlinkWallet(db, unlink, key)
-    await db.query(
-      'INSERT INTO ramp_client_admin_log (client_hash, actor, change) VALUES ($1, $2, $3::jsonb)',
-      [clientKeyHash(key), actor, JSON.stringify(change)],
-    )
+    const clientKey = key
+    const found = await withTransaction(db, async (tx) => {
+      if (unlink && (await clientForWallet(tx, unlink)) !== clientKey) return false
+      // A party only exists after identity verification started, the same
+      // reason the proxy marks it verified on first sight.
+      await ensureClient(tx, clientKey, { verified: clientKey.startsWith('party:') })
+      if (sets.length > 0) {
+        await tx.query(`UPDATE ramp_clients SET ${sets.join(', ')}, updated_at = now() WHERE client_key = $1`, params)
+      }
+      if (unlink) await unlinkWallet(tx, unlink, clientKey)
+      await tx.query('INSERT INTO ramp_client_admin_log (client_hash, actor, change) VALUES ($1, $2, $3::jsonb)', [
+        clientKeyHash(clientKey),
+        actor,
+        JSON.stringify(change),
+      ])
+      return true
+    })
+    if (!found) return res.status(404).json({ error: 'wallet not linked to this client' })
     await refreshPauses(db, key)
     log.warn(
       JSON.stringify({
