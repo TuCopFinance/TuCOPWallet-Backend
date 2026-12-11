@@ -147,6 +147,24 @@ function normalizeForMatch(path: string): string {
   const collapsed = path.replace(/\/{2,}/g, "/");
   return collapsed.length > 1 ? collapsed.replace(/\/+$/, "") : collapsed;
 }
+
+// True when the raw path could reach upstream as a different path than the
+// one the gates below were checked on. fetch() parses the upstream URL with
+// the WHATWG parser, which resolves `.` and `..` segments (also as %2e) and
+// reads a backslash as a slash, and the upstream router decodes percent
+// escapes before it matches. Any of those would let a path such as
+// /sessions/%2e%2e/parties/<id> pass the gates as a session route and
+// arrive upstream as /parties/<id>, with our consumer key and without the
+// caller's party session. No wallet route needs anything outside the RFC
+// 3986 unreserved set plus `:` and `/`, so everything else is refused,
+// percent escapes included.
+const SAFE_PATH = /^[A-Za-z0-9._~:/-]*$/;
+
+export function hasUnsafePathSegment(path: string): boolean {
+  if (!SAFE_PATH.test(path)) return true;
+  return path.split("/").some((segment) => segment === "." || segment === "..");
+}
+
 const PROXY_ROUTE_PATTERNS = PROXY_UPSTREAM_PREFIXES.flatMap((prefix) => [
   `${PROXY_PATH_PREFIX}${prefix}`,
   `${PROXY_PATH_PREFIX}${prefix}/*`,
@@ -310,6 +328,10 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     ? originalUrl.slice(PROXY_PATH_PREFIX.length)
     : originalUrl;
   const upstreamPath = pathAfterPrefix.split("?")[0] ?? "";
+  if (hasUnsafePathSegment(upstreamPath)) {
+    log.warn(`unsafe path rejected: ${req.method}`);
+    return res.status(400).json({ code: "invalid_path" });
+  }
   // Every gate below compares the normalized form; only the raw
   // `pathAfterPrefix` is ever forwarded.
   const matchPath = normalizeForMatch(upstreamPath);
@@ -335,6 +357,22 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   }
   const trimmedUpstream = cfg.upstream.replace(/\/+$/, "");
   const upstreamUrl = `${trimmedUpstream}${pathAfterPrefix}`;
+  // The gates above ran on the raw path. Refuse anything that fetch() would
+  // send upstream under another pathname or to another origin, so what was
+  // checked is exactly what goes out. The string itself is still what is
+  // forwarded: the wallet signed these bytes.
+  const upstreamBase = new URL(trimmedUpstream);
+  const expectedPath = `${upstreamBase.pathname.replace(/\/+$/, "")}${upstreamPath}`;
+  let sent: URL;
+  try {
+    sent = new URL(upstreamUrl);
+  } catch {
+    return res.status(400).json({ code: "invalid_path" });
+  }
+  if (sent.origin !== upstreamBase.origin || sent.pathname !== expectedPath) {
+    log.warn(`upstream path mismatch rejected: ${req.method}`);
+    return res.status(400).json({ code: "invalid_path" });
+  }
 
   // Body: `express.raw()` yields Buffer for methods with a payload,
   // or an empty object for GET/HEAD (the middleware sees no
