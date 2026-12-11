@@ -4,6 +4,14 @@ import rateLimit from 'express-rate-limit'
 import helmet from 'helmet'
 import { hooksApiRouter } from './hooks-api/routes'
 import { corsReadSkippingWrite, corsWrite, WRITE_PATHS } from './lib/cors'
+import {
+  finalErrorHandler,
+  notFoundHandler,
+  requestIdMiddleware,
+  restoreRequestContext,
+  routeLabel,
+  serverErrorCapture,
+} from './lib/errorReporting'
 import { createLogger } from './lib/logger'
 import { httpRequestDurationSeconds } from './lib/metrics'
 import { hashWalletAddress } from './lib/pii'
@@ -32,6 +40,10 @@ export const app = express()
 // Drop the default `X-Powered-By: Express` header (fingerprinting signal that
 // tells attackers the framework in use). Nothing consumes it.
 app.disable('x-powered-by')
+
+// First so every response, including helmet/CORS/rate-limit rejections,
+// carries x-request-id and every log line in the chain can read it.
+app.use(requestIdMiddleware)
 
 // Baseline security headers via helmet. Defaults enable:
 // - Strict-Transport-Security (max-age=15552000; includeSubDomains)
@@ -87,26 +99,9 @@ app.use(
   }),
 )
 
-// TuCOPRamp proxy must own its own body-capture middleware BEFORE the
-// app-wide express.json() runs. The proxy forwards the raw request
-// body byte-for-byte to preserve the wallet's EIP-191 signature; any
-// JSON parse-then-reserialise breaks the signature check upstream.
-// Mounting the router here (out of order with the rest of the routers)
-// gives express.raw() first crack at /api/tucopramp/* and lets
-// express.json() no-op after the stream is already consumed.
-// Inbound TuCOPRamp webhooks, mounted BEFORE the proxy router so the
-// webhook path gets its own raw-body middleware rather than inheriting the
-// proxy's. Same reason as the proxy for sitting ahead of express.json():
-// the Standard Webhooks signature covers the raw bytes, so a JSON
-// parse-then-reserialise would make every delivery fail to verify.
-app.use(tucoprampWebhooksRouter)
-
-app.use(tucoprampProxyRouter)
-
-app.use(express.json({ limit: '16kb' }))
-
+// Per-request Sentry scope tags. Mounted before the raw-body routers below
+// (it never touches the body) so ramp traffic is tagged too.
 app.use((req, _res, next) => {
-  reqLog.info(`${req.method} ${req.path} ${JSON.stringify(req.query)}`)
   // Per-request Sentry scope enrichment. Any captureException /
   // captureMessage fired downstream (including the auto-captured
   // unhandled errors via setupExpressErrorHandler at the bottom of this
@@ -119,23 +114,12 @@ app.use((req, _res, next) => {
   // tx hash. The proxy path is normalized below to keep tag cardinality
   // low: `/api/v2/transactions/0xabc...` collapses to
   // `/api/v2/transactions/:hash`, likewise for the two other v2 param
-  // paths. Wallet address, tx hash, and full unnormalised URL still
-  // live in `request` context so per-user drill-down works from the
-  // issue detail sidebar.
-  const scope = Sentry.getCurrentScope()
-  scope.setTags({
+  // paths. The unnormalised path and a pseudonymised wallet live in the
+  // `request` context (set after body parsing below) so per-user
+  // drill-down works from the issue detail sidebar.
+  Sentry.getIsolationScope().setTags({
     'http.method': req.method,
     'http.route': normalizeRouteForTag(req.path),
-  })
-  const walletAddress = extractWalletAddress(req)
-  scope.setContext('request', {
-    path: req.path,
-    query: req.query,
-    // Pseudonymised pointer, not the raw address. Stable per user so
-    // per-user drill-down in Sentry still works; unreversible without a
-    // rainbow table of known addresses (PII_HASH_SALT makes any such
-    // table single-environment).
-    walletPseudonym: hashWalletAddress(walletAddress),
   })
   next()
 })
@@ -214,7 +198,7 @@ app.use((req, res, next) => {
   res.on('finish', () => {
     const elapsedNs = process.hrtime.bigint() - start
     const seconds = Number(elapsedNs) / 1e9
-    const route = req.route?.path ?? (req.baseUrl ? `${req.baseUrl}*` : 'unmatched')
+    const route = req.route ? routeLabel(req) : req.baseUrl ? `${req.baseUrl}*` : 'unmatched'
     httpRequestDurationSeconds
       .labels({
         method: req.method,
@@ -222,6 +206,43 @@ app.use((req, res, next) => {
         status: String(res.statusCode),
       })
       .observe(seconds)
+  })
+  next()
+})
+
+app.use(serverErrorCapture)
+
+// TuCOPRamp proxy must own its own body-capture middleware BEFORE the
+// app-wide express.json() runs. The proxy forwards the raw request
+// body byte-for-byte to preserve the wallet's EIP-191 signature; any
+// JSON parse-then-reserialise breaks the signature check upstream.
+// Mounting the router here (out of order with the rest of the routers)
+// gives express.raw() first crack at /api/tucopramp/* and lets
+// express.json() no-op after the stream is already consumed.
+// Inbound TuCOPRamp webhooks, mounted BEFORE the proxy router so the
+// webhook path gets its own raw-body middleware rather than inheriting the
+// proxy's. Same reason as the proxy for sitting ahead of express.json():
+// the Standard Webhooks signature covers the raw bytes, so a JSON
+// parse-then-reserialise would make every delivery fail to verify.
+app.use(tucoprampWebhooksRouter)
+
+app.use(tucoprampProxyRouter)
+
+app.use(express.json({ limit: '16kb' }))
+app.use(restoreRequestContext)
+
+app.use((req, _res, next) => {
+  reqLog.info(`${req.method} ${req.path} ${JSON.stringify(req.query)}`)
+  const walletAddress = extractWalletAddress(req)
+  Sentry.getIsolationScope().setContext('request', {
+    path: req.path,
+    // Keys only: values can carry plain wallet addresses.
+    queryKeys: Object.keys(req.query ?? {}),
+    // Pseudonymised pointer, not the raw address. Stable per user so
+    // per-user drill-down in Sentry still works; unreversible without a
+    // rainbow table of known addresses (PII_HASH_SALT makes any such
+    // table single-environment).
+    walletPseudonym: hashWalletAddress(walletAddress),
   })
   next()
 })
@@ -271,6 +292,5 @@ app.use(neeruTimelockRouter)
 // the catch-all 404 / final error middleware. No-op when SENTRY_DSN is unset.
 Sentry.setupExpressErrorHandler(app)
 
-app.use((_req, res) => {
-  res.status(404).json({ error: 'not found' })
-})
+app.use(notFoundHandler)
+app.use(finalErrorHandler)

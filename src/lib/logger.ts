@@ -1,3 +1,5 @@
+import { getRequestId } from './requestContext'
+
 type Level = 'debug' | 'info' | 'warn' | 'error'
 type LogFn = (msg: string, data?: unknown) => void
 
@@ -12,9 +14,18 @@ export function createLogger(namespace: string): Logger {
   const tag = `[${namespace}]`
   const make = (level: Level): LogFn => {
     if (LEVELS[level] < minLevel) return noop
+    // Resolved once at creation, like the previous bind(), so test spies
+    // installed after module load keep the same semantics.
     const target =
       level === 'warn' ? console.warn : level === 'error' ? console.error : console.log
-    return target.bind(console, tag) as LogFn
+    return ((...args: unknown[]) => {
+      const requestId = getRequestId()
+      if (requestId) {
+        target.call(console, tag, `[request_id=${requestId}]`, ...args)
+      } else {
+        target.call(console, tag, ...args)
+      }
+    }) as LogFn
   }
   return {
     debug: make('debug'),

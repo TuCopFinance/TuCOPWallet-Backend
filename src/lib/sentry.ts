@@ -1,5 +1,8 @@
 import * as Sentry from '@sentry/node'
+import type { Breadcrumb, ErrorEvent, Event, EventHint } from '@sentry/node'
+import { readSentryEnv, type SentryEnv } from './env'
 import { createLogger } from './logger'
+import { redactUrl, scrubDeep, scrubString } from './redact'
 
 const log = createLogger('lib:sentry')
 
@@ -11,6 +14,10 @@ let initialized = false
 // any actual user session gets buried. /metrics is similar: Prometheus
 // scrape endpoint hit by external monitors, not user traffic.
 const PROBE_ROUTES = new Set(['/health', '/api/health', '/ready', '/api/ready', '/metrics'])
+
+const DEFAULT_TRACES_SAMPLE_RATE = 0.02
+const DEFAULT_RPC_TRACES_SAMPLE_RATE = 0
+const DEFAULT_TIMEOUT_SAMPLE_RATE = 0.1
 
 // Upstream provider errors carry a `.provider` + `.status` tag so Sentry
 // fingerprints them into per-provider groups (cmc_500, coingecko_429,
@@ -36,6 +43,86 @@ export function attachUpstreamMeta<E extends Error>(
   return err
 }
 
+export type DeployTarget = 'railway' | 'vps' | 'local'
+
+export function resolveRelease(e: Partial<SentryEnv>): string | undefined {
+  return e.GIT_SHA || e.RAILWAY_GIT_COMMIT_SHA || undefined
+}
+
+export function resolveDeployTarget(e: Partial<SentryEnv>): DeployTarget {
+  if (e.DEPLOY_TARGET) return e.DEPLOY_TARGET
+  if (e.RAILWAY_ENVIRONMENT) return 'railway'
+  return e.NODE_ENV === 'production' ? 'vps' : 'local'
+}
+
+function isTimeoutLike(err: UpstreamError | undefined): boolean {
+  const name = err?.name ?? ''
+  return name === 'AbortError' || name === 'TimeoutError' || err?.code === 'ECONNRESET'
+}
+
+export function scrubBreadcrumb(crumb: Breadcrumb): Breadcrumb {
+  if (crumb.message) crumb.message = scrubString(crumb.message)
+  if (crumb.data) crumb.data = scrubDeep(crumb.data)
+  return crumb
+}
+
+export function scrubEvent<T extends Event>(event: T): T {
+  if (event.request) {
+    delete event.request.query_string
+    delete event.request.cookies
+    if (event.request.url) event.request.url = redactUrl(event.request.url)
+    if (event.request.data !== undefined) event.request.data = scrubDeep(event.request.data)
+  }
+  if (event.message) event.message = scrubString(event.message)
+  for (const ex of event.exception?.values ?? []) {
+    if (ex.value) ex.value = scrubString(ex.value)
+  }
+  if (event.breadcrumbs) event.breadcrumbs = event.breadcrumbs.map(scrubBreadcrumb)
+  if (event.extra) event.extra = scrubDeep(event.extra)
+  if (event.contexts) event.contexts = scrubDeep(event.contexts)
+  if (event.tags) event.tags = scrubDeep(event.tags)
+  for (const span of event.spans ?? []) {
+    if (span.data) span.data = scrubDeep(span.data)
+    if (span.description) span.description = scrubString(span.description)
+  }
+  return event
+}
+
+export function makeBeforeSend(
+  timeoutSampleRate: number,
+  random: () => number = Math.random,
+): (event: ErrorEvent, hint: EventHint) => ErrorEvent | null {
+  return (event, hint) => {
+    const err = hint?.originalException as UpstreamError | undefined
+    if (isTimeoutLike(err)) {
+      // Fallback tiers usually absorb these, but a provider that times out
+      // persistently must still show up, so keep a sample instead of none.
+      if (random() >= timeoutSampleRate) return null
+      event.tags = { ...event.tags, 'error.kind': 'timeout' }
+      event.fingerprint = ['upstream', err?.provider ?? 'unknown', 'timeout']
+    } else if (err?.provider && err?.status !== undefined) {
+      event.fingerprint = ['upstream', err.provider, String(err.status)]
+    }
+    return scrubEvent(event)
+  }
+}
+
+interface SamplingInput {
+  name?: string
+  parentSampled?: boolean
+}
+
+export function makeTracesSampler(
+  rate: number,
+  rpcRate: number,
+): (ctx: SamplingInput) => number | boolean {
+  return (ctx) => {
+    if (typeof ctx.parentSampled === 'boolean') return ctx.parentSampled
+    if (ctx.name?.startsWith('rpc.')) return rpcRate
+    return rate
+  }
+}
+
 // Initialise Sentry exactly once at process boot. No-op when SENTRY_DSN is
 // unset, so dev / local runs do not need a real Sentry project.
 //
@@ -43,21 +130,23 @@ export function attachUpstreamMeta<E extends Error>(
 // the SDK can patch http and async-context hooks for full request tracing.
 export function initSentry(): void {
   if (initialized) return
-  const dsn = process.env.SENTRY_DSN
-  if (!dsn) {
+  const e = readSentryEnv()
+  if (!e.SENTRY_DSN) {
     log.info('SENTRY_DSN not set; Sentry disabled')
     initialized = true
     return
   }
 
+  const host = resolveDeployTarget(e)
   Sentry.init({
-    dsn,
-    environment: process.env.NODE_ENV ?? 'development',
-    release: process.env.RAILWAY_GIT_COMMIT_SHA ?? undefined,
-    // Sampling. Default 0.1 (10%) for performance traces, 1.0 for errors.
-    // Free tier on Sentry handles ~5k events/month; this lets a busy day
-    // (~50k requests) stay within budget without losing the error signal.
-    tracesSampleRate: Number(process.env.SENTRY_TRACES_SAMPLE_RATE ?? 0.1),
+    dsn: e.SENTRY_DSN,
+    environment: e.NODE_ENV ?? 'development',
+    release: resolveRelease(e),
+    initialScope: { tags: { host } },
+    tracesSampler: makeTracesSampler(
+      e.SENTRY_TRACES_SAMPLE_RATE ?? DEFAULT_TRACES_SAMPLE_RATE,
+      e.SENTRY_RPC_TRACES_SAMPLE_RATE ?? DEFAULT_RPC_TRACES_SAMPLE_RATE,
+    ),
     integrations: [
       // Skip session + transaction creation on Railway health probes so
       // /health, /ready, /metrics do not saturate release-health
@@ -73,38 +162,12 @@ export function initSentry(): void {
         },
       }),
     ],
-    beforeSend(event, hint) {
-      // Drop noise from expected timeout / abort paths. The waterfall's
-      // next-tier retry already handles these; capturing them as issues
-      // would flood the tray with non-actionable events.
-      const err = hint?.originalException as UpstreamError | undefined
-      const errName = err?.name ?? ''
-      if (errName === 'AbortError' || errName === 'TimeoutError') return null
-      if (err?.code === 'ECONNRESET') return null
-
-      // Custom fingerprinting for upstream provider errors: group by
-      // [provider, status] so per-provider degradations stay distinct.
-      // Requires the throwing code to tag the error with `.provider` +
-      // `.status` (via `attachUpstreamMeta`). Silent fallback when unset
-      // so events that lack the tags still group by Sentry defaults.
-      if (err?.provider && err?.status !== undefined) {
-        event.fingerprint = ['upstream', err.provider, String(err.status)]
-      }
-
-      // Sanitize known-secret query params before sending to Sentry.
-      // The proxy routes strip these server-side, but if anything leaks
-      // through a future code path it should not land on Sentry's servers.
-      if (event.request?.query_string) {
-        const qs = String(event.request.query_string)
-        if (/(apikey|api_key|secret|token|pk)=/i.test(qs)) {
-          event.request.query_string = '<redacted>'
-        }
-      }
-      return event
-    },
+    beforeSend: makeBeforeSend(e.SENTRY_TIMEOUT_SAMPLE_RATE ?? DEFAULT_TIMEOUT_SAMPLE_RATE),
+    beforeSendTransaction: (event) => scrubEvent(event),
+    beforeBreadcrumb: (crumb: Breadcrumb) => scrubBreadcrumb(crumb),
   })
   initialized = true
-  log.info(`Sentry initialized (environment=${process.env.NODE_ENV ?? 'development'})`)
+  log.info(`Sentry initialized (environment=${e.NODE_ENV ?? 'development'}, host=${host})`)
 }
 
 // Re-export the namespace so callers can use `import { Sentry } from
