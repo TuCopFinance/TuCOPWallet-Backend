@@ -1,0 +1,183 @@
+import { createHash, timingSafeEqual } from 'crypto'
+import express, { Router, type Request, type Response } from 'express'
+import { getDb } from '../lib/db'
+import { env } from '../lib/env'
+import { createLogger } from '../lib/logger'
+import { ClientLevelsConfigError, P2P_SERVICES, validateServiceOverrides, type Service } from './config'
+import {
+  clientForWallet,
+  ensureClient,
+  p2pClientKey,
+  partyClientKey,
+  summarize,
+  type ClientSummary,
+} from './engine'
+import { resolveParty } from './party'
+import { verifyWalletRequest } from './wallet-signature'
+
+const log = createLogger('tucopramp-limits:routes')
+
+const router = Router()
+
+export const CLIENT_LIMITS_PATH = '/api/tucopramp/client-limits'
+export const ADMIN_CLIENTS_PATH = '/api/admin/ramp-clients'
+const SIGNED_PATH = '/client-limits'
+const DIRECT_SERVICES: ReadonlyArray<Service> = ['pay', 'withdraw', 'deposit']
+
+// GET /api/tucopramp/client-limits
+//
+// The client's level and what is left per service, for the amount screens.
+// Two independent halves, each present only when its credential came:
+// - p2p: the P2P client of the signing wallet (the same signed headers as a
+//   /p2p call, over GET /client-limits). Before its first order a wallet has
+//   no client yet and gets level 1 with nothing used.
+// - direct: the party of X-TuCOPRamp-Party-Session.
+// These are our limits only; TuCOPRamp still applies the integrator's own.
+router.get(CLIENT_LIMITS_PATH, async (req: Request, res: Response) => {
+  if (!env.RAMP_CLIENT_LIMITS_ENABLED) {
+    return res.json({ enabled: false, p2p: null, direct: null })
+  }
+  const db = getDb()
+  if (!db) return res.status(503).json({ code: 'client_limits_unavailable' })
+
+  const hasWallet = req.header('X-Wallet-Signature') !== undefined
+  const session = req.header('X-TuCOPRamp-Party-Session')?.trim()
+  if (!hasWallet && !session) {
+    return res.status(401).json({
+      code: 'credentials_required',
+      detail: 'Send the signed wallet headers, X-TuCOPRamp-Party-Session, or both.',
+    })
+  }
+
+  const now = new Date()
+  try {
+    let p2p: ClientSummary | null = null
+    if (hasWallet) {
+      const auth = await verifyWalletRequest({
+        method: 'GET',
+        path: SIGNED_PATH,
+        headers: (name) => req.header(name),
+      })
+      if (!auth.ok) return res.status(401).json({ code: auth.code })
+      const key = await clientForWallet(db, auth.wallet)
+      p2p = await summarize(db, key, P2P_SERVICES, now)
+    }
+
+    let direct: ClientSummary | null = null
+    if (session) {
+      const upstream = env.TUCOPRAMP_UPSTREAM_URL
+      const consumerKey = env.TUCOPRAMP_CONSUMER_KEY_PROD
+      if (!upstream || !consumerKey) return res.status(503).json({ code: 'proxy_misconfigured' })
+      const party = await resolveParty(session, upstream, consumerKey)
+      if (party.kind === 'invalid_session') return res.status(401).json({ code: 'party_session_invalid' })
+      if (party.kind === 'party') {
+        const key = partyClientKey(party.partyId)
+        await ensureClient(db, key, { verified: true })
+        direct = await summarize(db, key, DIRECT_SERVICES, now)
+      } else {
+        direct = await summarize(db, null, DIRECT_SERVICES, now)
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store')
+    return res.json({ enabled: true, p2p, direct })
+  } catch (err) {
+    log.warn(
+      `client-limits failed: ${err instanceof ClientLevelsConfigError || err instanceof Error ? err.message : String(err)}`,
+    )
+    return res.status(503).json({ code: 'client_limits_unavailable' })
+  }
+})
+
+function safeEqual(a: string, b: string): boolean {
+  const ha = createHash('sha256').update(a).digest()
+  const hb = createHash('sha256').update(b).digest()
+  return timingSafeEqual(ha, hb)
+}
+
+// POST /api/admin/ramp-clients
+//
+// Support: set a client's level by hand (5 = Comercio, only by hand), block or unblock it,
+// or give it amounts of its own. Same bearer token as the other admin routes.
+// The client is named by its document (hashed here, never stored), by its
+// party id, or by a wallet that already placed a P2P order.
+//
+// Body: { document_type?, document_number? | party_id? | wallet?,
+//         manual_level?: 1-5 | null, blocked?: boolean,
+//         overrides?: { <service>: limits } | null }
+router.post(ADMIN_CLIENTS_PATH, express.json({ limit: '16kb' }), async (req: Request, res: Response) => {
+  const expected = env.TX_ADMIN_TOKEN
+  if (!expected) return res.status(503).json({ error: 'admin not configured' })
+  const auth = req.header('authorization') ?? ''
+  const provided = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+  if (!provided || !safeEqual(provided, expected)) return res.status(401).json({ error: 'unauthorized' })
+  if (!env.RAMP_CLIENT_LIMITS_ENABLED) return res.status(409).json({ error: 'client limits disabled' })
+  const db = getDb()
+  if (!db) return res.status(503).json({ error: 'database not configured' })
+
+  const body = (req.body ?? {}) as Record<string, unknown>
+  let key: string | null = null
+  if (typeof body.document_number === 'string' && body.document_number.trim()) {
+    const type = typeof body.document_type === 'string' ? body.document_type : 'CC'
+    key = p2pClientKey(env.RAMP_CLIENT_KEY_SECRET ?? '', type, body.document_number)
+  } else if (typeof body.party_id === 'string' && body.party_id.trim()) {
+    key = partyClientKey(body.party_id.trim())
+  } else if (typeof body.wallet === 'string' && /^0x[0-9a-fA-F]{40}$/.test(body.wallet)) {
+    key = await clientForWallet(db, body.wallet)
+    if (!key) return res.status(404).json({ error: 'wallet has no P2P client yet' })
+  }
+  if (!key) return res.status(400).json({ error: 'name the client by document, party_id or wallet' })
+
+  const sets: string[] = []
+  const params: unknown[] = [key]
+  if ('manual_level' in body) {
+    const level = body.manual_level
+    if (level !== null && !(typeof level === 'number' && [1, 2, 3, 4, 5].includes(level))) {
+      return res.status(400).json({ error: 'manual_level must be 1-5 or null' })
+    }
+    params.push(level)
+    sets.push(`manual_level = $${params.length}`)
+  }
+  if ('blocked' in body) {
+    if (typeof body.blocked !== 'boolean') return res.status(400).json({ error: 'blocked must be boolean' })
+    params.push(body.blocked)
+    sets.push(`blocked = $${params.length}`)
+  }
+  if ('overrides' in body) {
+    if (body.overrides === null) {
+      sets.push('overrides = NULL')
+    } else {
+      const parsed = validateServiceOverrides(body.overrides)
+      if (!parsed.ok) return res.status(400).json({ error: `overrides: ${parsed.error}` })
+      params.push(JSON.stringify(parsed.value))
+      sets.push(`overrides = $${params.length}::jsonb`)
+    }
+  }
+  if (sets.length === 0) return res.status(400).json({ error: 'nothing to change' })
+
+  try {
+    // A party only exists after identity verification started, the same
+    // reason the proxy marks it verified on first sight.
+    await ensureClient(db, key, { verified: key.startsWith('party:') })
+    await db.query(`UPDATE ramp_clients SET ${sets.join(', ')}, updated_at = now() WHERE client_key = $1`, params)
+    log.warn(
+      JSON.stringify({
+        event: 'ramp_client_admin_update',
+        client_kind: key.split(':')[0],
+        fields: Object.keys(body).filter((k) => ['manual_level', 'blocked', 'overrides'].includes(k)),
+      }),
+    )
+    const summary = await summarize(
+      db,
+      key,
+      key.startsWith('party:') ? DIRECT_SERVICES : P2P_SERVICES,
+      new Date(),
+    )
+    return res.json({ client_key: key, ...summary })
+  } catch (err) {
+    log.warn(`admin update failed: ${err instanceof Error ? err.message : String(err)}`)
+    return res.status(503).json({ error: 'update failed' })
+  }
+})
+
+export default router

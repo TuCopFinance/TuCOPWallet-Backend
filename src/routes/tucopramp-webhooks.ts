@@ -55,11 +55,15 @@ import express from 'express'
 import { Router, type Request, type Response } from 'express'
 import { Webhook } from 'standardwebhooks'
 import { getDb } from '../lib/db'
+import { isTransientDbError } from '../lib/db-errors'
 import { env } from '../lib/env'
 import { markCaptured } from '../lib/errorReporting'
 import { createLogger } from '../lib/logger'
 import { tucoprampWebhookEventsTotal } from '../lib/metrics'
 import { Sentry } from '../lib/sentry'
+import { describeError, recordDeadLetter } from '../tucopramp-limits/dead-letters'
+import { updateOperationStatus, withTransaction } from '../tucopramp-limits/engine'
+import { accountBestEffort } from '../tucopramp-limits/report'
 
 const log = createLogger('routes:tucopramp-webhooks')
 
@@ -211,29 +215,49 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
     return res.status(503).json({ code: 'webhook_storage_unavailable' })
   }
 
+  // The receipt and the accounting commit together: a receipt stored without
+  // its accounting would turn upstream's retry into a duplicate and lose the
+  // status for good. With the flag off the accounting is still kept, so turning
+  // limits on finds the usage already counted, but its failure never costs
+  // the receipt.
   let inserted: boolean
   try {
-    const result = await db.query(
-      `INSERT INTO tucopramp_webhook_events
-         (external_ref, order_id, kind, status, updated_at)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (external_ref) DO NOTHING`,
-      [externalRef, update.orderId, update.kind, update.status, update.updatedAt],
-    )
-    inserted = (result.rowCount ?? 0) > 0
+    const store = async (q: Pick<typeof db, 'query'>): Promise<boolean> => {
+      const result = await q.query(
+        `INSERT INTO tucopramp_webhook_events
+           (external_ref, order_id, kind, status, updated_at)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (external_ref) DO NOTHING`,
+        [externalRef, update.orderId, update.kind, update.status, update.updatedAt],
+      )
+      const stored = (result.rowCount ?? 0) > 0
+      if (stored) {
+        const account = () =>
+          updateOperationStatus(q, update.orderId, update.status, new Date(update.updatedAt))
+        if (env.RAMP_CLIENT_LIMITS_ENABLED) await account()
+        else await accountBestEffort(q, account, { source: 'p2p', type })
+      }
+      return stored
+    }
+    inserted = await withTransaction(db, store)
   } catch (err) {
-    // A failed write means the event is NOT recorded, so the retry is wanted.
+    // Nothing was recorded. A retry helps only when the database itself
+    // failed; any other error would fail the same way forever, so it is
+    // acknowledged and left to Sentry.
+    const transient = isTransientDbError(err)
     Sentry.captureException(err, {
-      tags: { event: 'tucopramp_webhook_persist_failed' },
+      tags: { event: 'tucopramp_webhook_persist_failed', transient: String(transient) },
       extra: { order_id: update.orderId, status: update.status },
     })
     log.error(
-      `webhook persist failed for ${update.orderId}: ${
-        err instanceof Error ? err.message : String(err)
+      `webhook persist failed for ${update.orderId} (transient=${transient}): ${
+        describeError(err)
       }`,
     )
     markCaptured(res)
-    return res.status(503).json({ code: 'webhook_storage_unavailable' })
+    if (transient) return res.status(503).json({ code: 'webhook_storage_unavailable' })
+    await recordDeadLetter(db, { source: 'p2p', eventId: externalRef, type, err })
+    return res.status(200).json({ received: false })
   }
 
   // Audit trail, at warn so it survives the production log level. No personal

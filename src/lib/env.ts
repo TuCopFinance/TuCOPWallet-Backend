@@ -409,6 +409,26 @@ const envSchema = z.object({
   // Never logged, never sent to Sentry.
   TUCOPRAMP_WEBHOOK_SECRET_P2P: z.string().optional(),
 
+  // Same as above for the Direct, party and P2P notices sent to
+  // `POST /api/tucopramp/webhooks/direct` (per-client limit accounting).
+  TUCOPRAMP_WEBHOOK_SECRET_DIRECT: z.string().optional(),
+
+  // Per-client levels and limits enforced in the TuCOPRamp proxy, on top of
+  // the integrator tier TuCOPRamp enforces. Off by default: the proxy behaves
+  // exactly as before until this is "true". Needs DATABASE_URL and
+  // RAMP_CLIENT_KEY_SECRET (refined below).
+  RAMP_CLIENT_LIMITS_ENABLED: z
+    .string()
+    .optional()
+    .default('false')
+    .transform((v) => v === 'true'),
+  // HMAC key for the client id derived from a P2P document. The document
+  // itself is never stored; rotating this value resets every P2P client.
+  RAMP_CLIENT_KEY_SECRET: z.string().min(32).optional(),
+  // JSON override of the default levels (src/tucopramp-limits/config.ts).
+  // Validated at first use; an invalid value fails closed with 503.
+  RAMP_CLIENT_LEVELS_JSON: z.string().optional(),
+
   // Shared secret gating the admin endpoints (currently just
   // POST /api/admin/reset-backfill). REQUIRED for those routes to
   // respond; leaving it unset gates the route to 503 so a leaked
@@ -544,6 +564,16 @@ export function parseEnv(): Env {
     if (missing.length > 0) {
       throw new Error(
         `NEERU_TIMELOCK_ENABLED=true but these required vars are missing: ${missing.join(', ')}`,
+      )
+    }
+  }
+  if (e.RAMP_CLIENT_LIMITS_ENABLED) {
+    const missing: string[] = []
+    if (!e.DATABASE_URL || e.DATABASE_URL === 'disabled') missing.push('DATABASE_URL')
+    if (!e.RAMP_CLIENT_KEY_SECRET) missing.push('RAMP_CLIENT_KEY_SECRET')
+    if (missing.length > 0) {
+      throw new Error(
+        `RAMP_CLIENT_LIMITS_ENABLED=true but these required vars are missing: ${missing.join(', ')}`,
       )
     }
   }
