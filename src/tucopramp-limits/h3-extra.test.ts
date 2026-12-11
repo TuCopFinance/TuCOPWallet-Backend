@@ -117,6 +117,21 @@ suite('H3 parked statuses', () => {
     expect(await month('doc:h3e2', 30)).toBe(0n)
   })
 
+  it('an unconfirmed hold counts its amount but frees the open-operation slot', async () => {
+    const key = 'doc:h3g'
+    const first = await reserve(pool, key, 'p2p_onramp', 200_000n, NOW)
+    if (!first.ok) throw new Error('reserve failed')
+    const blocked = await reserve(pool, key, 'p2p_onramp', 200_000n, at(1))
+    expect(blocked.ok).toBe(false)
+    if (!blocked.ok) expect(blocked.violation.check).toBe('open_operations')
+    await keepUnconfirmed(pool, first.reservationId)
+    const usage = await loadUsage(pool, key, 'p2p_onramp', at(2))
+    expect(usage.open).toBe(0)
+    expect(usage.month).toBe(200_000n)
+    const second = await reserve(pool, key, 'p2p_onramp', 200_000n, at(2))
+    expect(second.ok).toBe(true)
+  })
+
   it('keepUnconfirmed leaves a confirmed operation alone', async () => {
     const key = 'doc:h3f'
     const held = await reserve(pool, key, 'p2p_onramp', 400_000n, NOW)

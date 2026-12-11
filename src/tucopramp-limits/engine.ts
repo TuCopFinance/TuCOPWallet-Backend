@@ -55,9 +55,10 @@ export const COMPLETED_STATUSES: ReadonlyArray<string> = ['COMPLETED', 'complete
 // finished (process restart mid-call) and stops counting.
 const STALE_RESERVATION_MS = 10 * 60 * 1000
 export const PENDING_STATUS = 'PENDING'
-// A hold whose order upstream may or may not have created (timeout, 5xx). It
-// keeps counting for a day, the safe side, then stops. Its webhooks cannot be
-// tied back to it, because the hold never learned the order id.
+// A hold whose order upstream may or may not have created (timeout, 5xx). Its
+// amount keeps counting for a day, the safe side, then stops; it does not take
+// an open-operation slot, so an upstream failure never locks the client out.
+// Its webhooks cannot be tied back to it: the hold never learned the order id.
 export const UNCONFIRMED_STATUS = 'UNCONFIRMED'
 const UNCONFIRMED_TTL_MS = 24 * 60 * 60 * 1000
 const PENDING_STATUS_TTL_DAYS = 30
@@ -152,7 +153,9 @@ export async function loadUsage(
   const { rows } = await db.query<{ day: string | null; month: string | null; open: string }>(
     `SELECT coalesce(sum(amount_units) FILTER (WHERE created_at >= $3), 0) AS day,
             coalesce(sum(amount_units) FILTER (WHERE created_at >= $4), 0) AS month,
-            count(*) FILTER (WHERE NOT (status = ANY($6::text[]))) AS open
+            count(*) FILTER (
+              WHERE NOT (status = ANY($6::text[])) AND status <> '${UNCONFIRMED_STATUS}'
+            ) AS open
        FROM ramp_client_operations
       WHERE client_key = $1 AND service = $2
         AND created_at >= least($3, $4)
