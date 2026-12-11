@@ -6,6 +6,7 @@
 import { Router, type Request, type Response } from 'express'
 import { getDb } from '../lib/db'
 import { HEX_ADDRESS_RE } from '../lib/hex'
+import { reportUpstreamFailure } from '../lib/errorReporting'
 import { createLogger } from '../lib/logger'
 import {
   getPositions as getAllbridgePositions,
@@ -109,6 +110,7 @@ router.get('/hooks-api/getPositions', async (req: Request, res: Response) => {
       log.warn(
         `allbridge getPositions failed: ${err instanceof Error ? err.message : String(err)}`,
       )
+      reportUpstreamFailure({ feature: 'hooks_api', provider: 'allbridge', action: 'positions', err })
       partialFailure.allbridge = true
     }
   }
@@ -188,6 +190,12 @@ router.get(
         log.warn(
           `allbridge getPositions (earn) failed: ${err instanceof Error ? err.message : String(err)}`,
         )
+        reportUpstreamFailure({
+          feature: 'hooks_api',
+          provider: 'allbridge',
+          action: 'earn_positions',
+          err,
+        })
         partialFailure.allbridge = true
       }
     }

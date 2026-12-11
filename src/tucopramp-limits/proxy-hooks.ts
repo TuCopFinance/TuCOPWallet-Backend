@@ -1,0 +1,365 @@
+import { createHash } from 'crypto'
+import type { Pool } from 'pg'
+import { env } from '../lib/env'
+import { createLogger } from '../lib/logger'
+import { Sentry } from '../lib/sentry'
+import { ClientLevelsConfigError, toUnits, type Service } from './config'
+import {
+  check,
+  confirm,
+  ensureClient,
+  linkResource,
+  keepUnconfirmed,
+  linkWallet,
+  p2pClientKey,
+  partyClientKey,
+  release,
+  reserve,
+  type Violation,
+} from './engine'
+import { resolveParty } from './party'
+import { reportLimitsFailure } from './report'
+import { verifyWalletRequest } from './wallet-signature'
+
+const log = createLogger('tucopramp-limits:proxy')
+
+export interface HookResponse {
+  status: number
+  body: Record<string, unknown>
+}
+
+export interface ForwardResult {
+  status: number
+  body: Buffer
+}
+
+// What the proxy does around one upstream call. `reject` answers without
+// calling upstream; `after` sees the upstream answer and may replace it.
+export interface LimitHook {
+  reject?: HookResponse
+  after?: (upstream: ForwardResult) => Promise<HookResponse | null>
+}
+
+export interface HookRequest {
+  method: string
+  // /p2p/... as matched, or the platform path without /direct or /ramp.
+  p2pPath: string | null
+  platformPath: string | null
+  // The path after /api/tucopramp exactly as received, without the query
+  // string: what a P2P wallet signature covers.
+  rawPath: string
+  body: Buffer | undefined
+  header: (name: string) => string | undefined
+  upstream: string
+  consumerKey: string
+  db: Pool
+  now: Date
+}
+
+// Pay quotes we answered, so the payment that uses one can be charged without
+// trusting the wallet for the amount. A pay quote lives 2 minutes upstream.
+const QUOTE_TTL_MS = 5 * 60 * 1000
+const quotes = new Map<string, { clientKey: string; units: bigint; expiresAt: number }>()
+
+export function _resetQuotesForTests(): void {
+  quotes.clear()
+}
+
+function rememberQuote(id: string, clientKey: string, units: bigint, nowMs: number): void {
+  for (const [k, v] of quotes) if (v.expiresAt <= nowMs) quotes.delete(k)
+  quotes.set(id, { clientKey, units, expiresAt: nowMs + QUOTE_TTL_MS })
+}
+
+export function limitExceeded(v: Violation): HookResponse {
+  return {
+    status: 409,
+    body: {
+      code: 'client_limit_exceeded',
+      check: v.check,
+      service: v.service,
+      currency: v.currency,
+      level: v.level,
+      limit: v.limit,
+      remaining: v.remaining,
+      resets_at: v.resets_at,
+    },
+  }
+}
+
+const UNAVAILABLE: HookResponse = { status: 503, body: { code: 'client_limits_unavailable' } }
+
+function parseJson(body: Buffer | undefined): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(body?.toString('utf8') ?? '')
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+}
+
+function moneyUnits(value: unknown, service: Service): bigint | null {
+  const amount =
+    typeof value === 'string'
+      ? value
+      : typeof value === 'object' && value !== null && typeof (value as { amount?: unknown }).amount === 'string'
+        ? (value as { amount: string }).amount
+        : null
+  if (amount === null || !/^\d+(\.\d+)?$/.test(amount)) return null
+  const [whole, frac = ''] = amount.split('.')
+  // Round up past 6 decimals: never charge less than what was quoted.
+  const trimmed = frac.length > 6 ? `${whole}.${frac.slice(0, 6)}` : amount
+  const units = toUnits(trimmed, service)
+  return frac.length > 6 && /[1-9]/.test(frac.slice(6)) ? units + 1n : units
+}
+
+// Upstream's own time for the status it answered, never ours.
+function upstreamTime(body: Record<string, unknown> | null): Date | null {
+  const raw = body?.updated_at ?? body?.created_at
+  if (typeof raw !== 'string') return null
+  const ms = Date.parse(raw)
+  return Number.isNaN(ms) ? null : new Date(ms)
+}
+
+// Only a clear refusal frees the hold. After a timeout (ours or upstream's
+// 408) or a 5xx upstream may have created the operation anyway, so the hold
+// stays instead of freeing a limit that is really in use.
+function refused(status: number): boolean {
+  return status >= 400 && status < 500 && status !== 408
+}
+
+const P2P_ROUTES: Record<string, { service: Service; create: boolean }> = {
+  '/p2p/onramp/quote': { service: 'p2p_onramp', create: false },
+  '/p2p/onramp/orders': { service: 'p2p_onramp', create: true },
+  '/p2p/offramp/quote': { service: 'p2p_offramp', create: false },
+  '/p2p/offramp/orders': { service: 'p2p_offramp', create: true },
+}
+
+function p2pClient(body: Record<string, unknown> | null): { key: string; amount: bigint } | null {
+  if (!body) return null
+  const amount = body.gross_amount_cop
+  const cedula = body.cedula
+  const documentType = typeof body.document_type === 'string' ? body.document_type : 'CC'
+  if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount <= 0) return null
+  if (typeof cedula !== 'string' || cedula.trim().length === 0) return null
+  return { key: p2pClientKey(env.RAMP_CLIENT_KEY_SECRET ?? '', documentType, cedula), amount: BigInt(amount) }
+}
+
+async function p2pHook(req: HookRequest, route: { service: Service; create: boolean }): Promise<LimitHook> {
+  const client = p2pClient(parseJson(req.body))
+  // A body upstream will reject anyway: let it, its error is the useful one.
+  if (!client) return {}
+  // Upstream requires the wallet signature on these routes with our key, but
+  // only after this hook ran. Checking it here first keeps an unsigned caller
+  // from reading anyone's limits by cedula or holding part of them.
+  const auth = await verifyWalletRequest({
+    method: req.method,
+    path: req.rawPath,
+    headers: req.header,
+    bodyHash: createHash('sha256')
+      .update(req.body ?? Buffer.alloc(0))
+      .digest('hex'),
+  })
+  if (!auth.ok) return { reject: { status: 401, body: { code: auth.code } } }
+  const signer = auth.wallet
+  if (!route.create) {
+    const violation = await check(req.db, client.key, route.service, client.amount, req.now, { wallet: signer })
+    return violation ? { reject: limitExceeded(violation) } : {}
+  }
+  const held = await reserve(req.db, client.key, route.service, client.amount, req.now, { wallet: signer })
+  if (!held.ok) return { reject: limitExceeded(held.violation) }
+  return {
+    after: async (up) => {
+      const res = up.status >= 200 && up.status < 300 ? parseJson(up.body) : null
+      const orderId = typeof res?.order_id === 'string' ? res.order_id : null
+      if (!orderId) {
+        if (refused(up.status)) await release(req.db, held.reservationId)
+        else await keepUnconfirmed(req.db, held.reservationId)
+        return null
+      }
+      const gross = typeof res?.gross_amount_cop === 'number' ? BigInt(res.gross_amount_cop) : client.amount
+      const status = typeof res?.status === 'string' ? res.status : 'CREATED'
+      await confirm(req.db, held.reservationId, orderId, gross, status, upstreamTime(res))
+      if (signer) await linkWallet(req.db, signer, client.key)
+      return null
+    },
+  }
+}
+
+async function partyKey(req: HookRequest): Promise<string | null | HookResponse> {
+  const token = req.header('X-TuCOPRamp-Party-Session')?.trim()
+  if (!token) return null
+  const party = await resolveParty(token, req.upstream, req.consumerKey)
+  // No party yet, or a dead session: upstream answers that better than we do.
+  if (party.kind !== 'party') return null
+  const key = partyClientKey(party.partyId)
+  // A party exists only after identity verification started with the
+  // provider, which refuses every operation until it is approved.
+  await ensureClient(req.db, key, { verified: true })
+  return key
+}
+
+async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
+  const isQuote = path === '/quotes'
+  const isPayment = path === '/payments'
+  const isWithdrawal = path === '/withdrawals'
+  const isDeposit = path === '/deposits'
+  if (!isQuote && !isPayment && !isWithdrawal && !isDeposit) return {}
+  const body = parseJson(req.body)
+  if (isQuote && body?.product !== 'pay' && body?.product !== 'withdraw') return {}
+
+  const key = await partyKey(req)
+  if (key === null) return {}
+  if (typeof key !== 'string') return { reject: key }
+
+  if (isQuote && body?.product === 'withdraw') {
+    // A withdraw quote is only a price; the limits apply to the address.
+    return {}
+  }
+
+  if (isQuote) {
+    return {
+      after: async (up) => {
+        if (up.status !== 201 && up.status !== 200) return null
+        const quote = parseJson(up.body)
+        const id = typeof quote?.id === 'string' ? quote.id : null
+        const units = moneyUnits(quote?.total_amount ?? quote?.source_amount, 'pay')
+        if (!id || units === null) return null
+        const violation = await check(req.db, key, 'pay', units, req.now)
+        if (violation) return limitExceeded(violation)
+        rememberQuote(id, key, units, req.now.getTime())
+        return null
+      },
+    }
+  }
+
+  if (isPayment) {
+    const quoteId = typeof body?.quote_id === 'string' ? body.quote_id : null
+    const quote = quoteId ? quotes.get(quoteId) : undefined
+    if (!quoteId || !quote || quote.expiresAt <= req.now.getTime() || quote.clientKey !== key) {
+      // Not one of our quotes for this client (or we restarted): a new quote
+      // is two minutes away and the only way to know the amount.
+      return { reject: { status: 409, body: { code: 'quote_expired' } } }
+    }
+    const held = await reserve(req.db, key, 'pay', quote.units, req.now)
+    if (!held.ok) return { reject: limitExceeded(held.violation) }
+    return {
+      after: async (up) => {
+        const payment = up.status === 201 || up.status === 200 ? parseJson(up.body) : null
+        const id = typeof payment?.id === 'string' ? payment.id : null
+        if (!id) {
+          if (refused(up.status)) await release(req.db, held.reservationId)
+          else await keepUnconfirmed(req.db, held.reservationId)
+          return null
+        }
+        quotes.delete(quoteId)
+        const deposit = payment?.deposit as { amount?: unknown } | undefined
+        const units = moneyUnits(deposit?.amount, 'pay') ?? quote.units
+        const status = typeof payment?.status === 'string' ? payment.status : 'creating'
+        await confirm(req.db, held.reservationId, id, units, status, upstreamTime(payment))
+        return null
+      },
+    }
+  }
+
+  // Withdrawal and deposit addresses carry no amount: the money that moves
+  // through them is charged from the webhooks. What we can stop is a new or
+  // re-enabled address once the client has nothing left this day or month.
+  const service: Service = isWithdrawal ? 'withdraw' : 'deposit'
+  const violation = await check(req.db, key, service, null, req.now)
+  if (violation) return { reject: limitExceeded(violation) }
+  return {
+    after: async (up) => {
+      if (up.status !== 200 && up.status !== 201) return null
+      const res = parseJson(up.body)
+      if (typeof res?.id === 'string') await linkResource(req.db, res.id, key, service)
+      return null
+    },
+  }
+}
+
+const RECORDING_TIMEOUT_MS = 2000
+const pendingRecordings = new Set<Promise<void>>()
+
+async function recordOwner(
+  req: HookRequest,
+  token: string,
+  id: string,
+  service: 'deposit' | 'withdraw',
+): Promise<void> {
+  const party = await resolveParty(token, req.upstream, req.consumerKey, Date.now(), RECORDING_TIMEOUT_MS)
+  if (party.kind !== 'party') return
+  const key = partyClientKey(party.partyId)
+  await ensureClient(req.db, key, { verified: true })
+  await linkResource(req.db, id, key, service)
+}
+
+// With the flag off nothing is refused, but who owns each new withdrawal or
+// deposit address is still recorded, so turning limits on later finds every
+// address made meanwhile. It runs in the background once upstream answered:
+// the call waits on nothing new, and a failure is only reported.
+export async function recordHookFor(req: HookRequest): Promise<LimitHook> {
+  if (req.method !== 'POST') return {}
+  const path = req.platformPath
+  if (path !== '/withdrawals' && path !== '/deposits') return {}
+  const service = path === '/withdrawals' ? 'withdraw' : 'deposit'
+  const token = req.header('X-TuCOPRamp-Party-Session')?.trim()
+  if (!token) return {}
+  return {
+    after: async (up) => {
+      if (up.status !== 200 && up.status !== 201) return null
+      const res = parseJson(up.body)
+      if (typeof res?.id !== 'string') return null
+      const task: Promise<void> = recordOwner(req, token, res.id, service)
+        .catch((err) => reportLimitsFailure('tucopramp_client_limits_recording_failed', err, { service }))
+        .finally(() => {
+          pendingRecordings.delete(task)
+        })
+      pendingRecordings.add(task)
+      return null
+    },
+  }
+}
+
+export async function _settleRecordingsForTests(): Promise<void> {
+  await Promise.all([...pendingRecordings])
+}
+
+// Fails closed: when the limits cannot be checked, the call does not go out.
+export async function limitHookFor(req: HookRequest): Promise<LimitHook> {
+  if (req.method !== 'POST') return {}
+  try {
+    if (req.p2pPath && P2P_ROUTES[req.p2pPath]) return await p2pHook(req, P2P_ROUTES[req.p2pPath]!)
+    if (req.platformPath) return await directHook(req, req.platformPath)
+    return {}
+  } catch (err) {
+    // Every ramp order is refused while this lasts, so it must page, not just log.
+    Sentry.captureException(err, {
+      tags: { event: 'tucopramp_client_limits_unavailable', config_error: String(err instanceof ClientLevelsConfigError) },
+      extra: { method: req.method, p2p_path: req.p2pPath, platform_path: req.platformPath },
+    })
+    log.warn(
+      `client limits unavailable: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    return { reject: UNAVAILABLE }
+  }
+}
+
+// After-hooks run once upstream already acted, so a failure here must not
+// turn a done operation into an error for the user. It is logged instead.
+export async function runAfter(hook: LimitHook, upstream: ForwardResult): Promise<HookResponse | null> {
+  if (!hook.after) return null
+  try {
+    return await hook.after(upstream)
+  } catch (err) {
+    // The operation went through upstream but was not counted, so the client
+    // has more room than they should until support looks.
+    Sentry.captureException(err, {
+      tags: { event: 'tucopramp_client_limits_accounting_failed' },
+      extra: { upstream_status: upstream.status },
+    })
+    log.warn(`client limits accounting failed: ${err instanceof Error ? err.message : String(err)}`)
+    return null
+  }
+}

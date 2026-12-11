@@ -264,6 +264,13 @@ const envSchema = z.object({
   // Observability
   SENTRY_DSN: z.string().url().optional(),
   SENTRY_TRACES_SAMPLE_RATE: z.coerce.number().min(0).max(1).optional(),
+  // Root spans that are not part of an HTTP request (indexer RPC calls).
+  SENTRY_RPC_TRACES_SAMPLE_RATE: z.coerce.number().min(0).max(1).optional(),
+  SENTRY_TIMEOUT_SAMPLE_RATE: z.coerce.number().min(0).max(1).optional(),
+  GIT_SHA: z.string().optional(),
+  RAILWAY_GIT_COMMIT_SHA: z.string().optional(),
+  RAILWAY_ENVIRONMENT: z.string().optional(),
+  DEPLOY_TARGET: z.enum(['railway', 'vps']).optional(),
   // Statsig server-side SDK secret. When unset the backend Statsig
   // client is a no-op (dev / local runs). Required for backend
   // `logEvent` (business event stream) + `checkGate` (kill switches)
@@ -401,6 +408,26 @@ const envSchema = z.object({
   // which keeps TuCOPRamp retrying rather than silently dropping events.
   // Never logged, never sent to Sentry.
   TUCOPRAMP_WEBHOOK_SECRET_P2P: z.string().optional(),
+
+  // Same as above for the Direct, party and P2P notices sent to
+  // `POST /api/tucopramp/webhooks/direct` (per-client limit accounting).
+  TUCOPRAMP_WEBHOOK_SECRET_DIRECT: z.string().optional(),
+
+  // Per-client levels and limits enforced in the TuCOPRamp proxy, on top of
+  // the integrator tier TuCOPRamp enforces. Off by default: the proxy behaves
+  // exactly as before until this is "true". Needs DATABASE_URL and
+  // RAMP_CLIENT_KEY_SECRET (refined below).
+  RAMP_CLIENT_LIMITS_ENABLED: z
+    .string()
+    .optional()
+    .default('false')
+    .transform((v) => v === 'true'),
+  // HMAC key for the client id derived from a P2P document. The document
+  // itself is never stored; rotating this value resets every P2P client.
+  RAMP_CLIENT_KEY_SECRET: z.string().min(32).optional(),
+  // JSON override of the default levels (src/tucopramp-limits/config.ts).
+  // Validated at first use; an invalid value fails closed with 503.
+  RAMP_CLIENT_LEVELS_JSON: z.string().optional(),
 
   // Shared secret gating the admin endpoints (currently just
   // POST /api/admin/reset-backfill). REQUIRED for those routes to
@@ -540,8 +567,42 @@ export function parseEnv(): Env {
       )
     }
   }
+  if (e.RAMP_CLIENT_LIMITS_ENABLED) {
+    const missing: string[] = []
+    if (!e.DATABASE_URL || e.DATABASE_URL === 'disabled') missing.push('DATABASE_URL')
+    if (!e.RAMP_CLIENT_KEY_SECRET) missing.push('RAMP_CLIENT_KEY_SECRET')
+    if (missing.length > 0) {
+      throw new Error(
+        `RAMP_CLIENT_LIMITS_ENABLED=true but these required vars are missing: ${missing.join(', ')}`,
+      )
+    }
+  }
   cachedEnv = e
   return e
+}
+
+const sentryEnvSchema = envSchema.pick({
+  NODE_ENV: true,
+  SENTRY_DSN: true,
+  SENTRY_TRACES_SAMPLE_RATE: true,
+  SENTRY_RPC_TRACES_SAMPLE_RATE: true,
+  SENTRY_TIMEOUT_SAMPLE_RATE: true,
+  GIT_SHA: true,
+  RAILWAY_GIT_COMMIT_SHA: true,
+  RAILWAY_ENVIRONMENT: true,
+  DEPLOY_TARGET: true,
+})
+
+export type SentryEnv = z.infer<typeof sentryEnvSchema>
+
+// Sentry initialises before parseEnv() runs at boot, so it validates only its
+// own subset and must never throw: a bad value disables Sentry, and the full
+// parseEnv() then fails the boot with the detailed message.
+export function readSentryEnv(source: NodeJS.ProcessEnv = process.env): SentryEnv {
+  const result = sentryEnvSchema.safeParse(source)
+  if (result.success) return result.data
+  log.warn('sentry env invalid; Sentry disabled')
+  return { NODE_ENV: source.NODE_ENV ?? 'development' }
 }
 
 // Test-only escape hatch.

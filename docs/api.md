@@ -2,6 +2,26 @@
 
 > Full endpoint reference for TuCOPWallet-Backend. See [`../README.md`](../README.md) for the project overview and [`operations.md`](./operations.md) for deploy / env vars / ops runbooks.
 
+## Request id
+
+Every response carries an `X-Request-Id` header. A client may send its own `X-Request-Id` (8 to 128 characters from `A-Z a-z 0-9 . _ : -`); otherwise the server generates a UUID. Quote it when reporting a problem.
+
+## Error bodies
+
+Error responses are JSON. Bodies produced by the shared error helper, including any unexpected server error, have this shape:
+
+```json
+{
+  "error": "internal error",
+  "code": "internal_error",
+  "category": "internal",
+  "retryable": false,
+  "request_id": "6f1c2d4e-..."
+}
+```
+
+`category`, `retryable` and `request_id` are optional: clients must not require them, and older endpoints may return only `error` or `code`.
+
 ## Endpoints
 
 ### `GET /health`
