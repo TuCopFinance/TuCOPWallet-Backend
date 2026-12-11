@@ -156,7 +156,9 @@ router.post(ADMIN_CLIENTS_PATH, express.json({ limit: '16kb' }), async (req: Req
   if (sets.length === 0) return res.status(400).json({ error: 'nothing to change' })
 
   try {
-    await ensureClient(db, key)
+    // A party only exists after identity verification started, the same
+    // reason the proxy marks it verified on first sight.
+    await ensureClient(db, key, { verified: key.startsWith('party:') })
     await db.query(`UPDATE ramp_clients SET ${sets.join(', ')}, updated_at = now() WHERE client_key = $1`, params)
     log.warn(
       JSON.stringify({

@@ -1,5 +1,6 @@
 import request from 'supertest'
 import { _resetParsedEnvForTests } from '../lib/env'
+import { ClientLevelsConfigError } from '../tucopramp-limits/config'
 import { _resetPartyCacheForTests } from '../tucopramp-limits/party'
 import { _resetQuotesForTests } from '../tucopramp-limits/proxy-hooks'
 
@@ -15,6 +16,7 @@ const engine = {
   ensureClient: jest.fn(),
   linkWallet: jest.fn(),
   linkResource: jest.fn(),
+  summarize: jest.fn(),
 }
 jest.mock('../tucopramp-limits/engine', () => {
   const actual = jest.requireActual('../tucopramp-limits/engine')
@@ -27,6 +29,19 @@ jest.mock('../tucopramp-limits/engine', () => {
     ensureClient: (...a: unknown[]) => engine.ensureClient(...a),
     linkWallet: (...a: unknown[]) => engine.linkWallet(...a),
     linkResource: (...a: unknown[]) => engine.linkResource(...a),
+    summarize: (...a: unknown[]) => engine.summarize(...a),
+  }
+})
+
+const mockCaptureException = jest.fn()
+jest.mock('../lib/sentry', () => {
+  const actual = jest.requireActual('../lib/sentry')
+  return {
+    ...actual,
+    Sentry: {
+      ...actual.Sentry,
+      captureException: (...args: unknown[]) => mockCaptureException(...args),
+    },
   }
 })
 
@@ -307,5 +322,114 @@ describe('GET /api/tucopramp/client-limits', () => {
       .set('X-Wallet-Signature', '0x1234')
     expect(res.status).toBe(401)
     expect(res.body.code).toBe('signature_invalid')
+  })
+})
+
+describe('P2P signing wallet', () => {
+  it('passes the signing wallet to reserve on orders', async () => {
+    upstream = { status: 200, body: { order_id: 'o1', gross_amount_cop: 300000, status: 'AWAITING_PROOF' } }
+    await postOrder()
+    expect(engine.reserve.mock.calls[0][5]).toEqual({ wallet: WALLET })
+  })
+
+  it('passes the signing wallet to check on quotes', async () => {
+    await postOrder('/api/tucopramp/p2p/offramp/quote')
+    const [, , service, amount, , opts] = engine.check.mock.calls[0]
+    expect(service).toBe('p2p_offramp')
+    expect(amount).toBe(300000n)
+    expect(opts).toEqual({ wallet: WALLET })
+  })
+
+  it('ignores a header that is not an address', async () => {
+    await request(app)
+      .post('/api/tucopramp/p2p/onramp/quote')
+      .set('Content-Type', 'application/json')
+      .set('X-Wallet-Address', 'not-a-wallet')
+      .send(order)
+    expect(engine.check.mock.calls[0][5]).toEqual({ wallet: undefined })
+  })
+
+  it('sends no wallet when the header is missing', async () => {
+    await request(app).post('/api/tucopramp/p2p/offramp/quote').set('Content-Type', 'application/json').send(order)
+    expect(engine.check.mock.calls[0][5]).toEqual({ wallet: undefined })
+  })
+})
+
+describe('Sentry on limits failures', () => {
+  it('pages when the limits cannot be checked', async () => {
+    engine.reserve.mockRejectedValue(new Error('pool exhausted'))
+    const res = await postOrder()
+    expect(res.status).toBe(503)
+    expect(mockCaptureException).toHaveBeenCalledTimes(1)
+    const [err, ctx] = mockCaptureException.mock.calls[0]
+    expect((err as Error).message).toBe('pool exhausted')
+    expect(ctx).toEqual({
+      tags: { event: 'tucopramp_client_limits_unavailable', config_error: 'false' },
+      extra: { method: 'POST', p2p_path: '/p2p/onramp/orders', platform_path: null },
+    })
+  })
+
+  it('tags a bad levels config as a config error', async () => {
+    engine.check.mockRejectedValue(new ClientLevelsConfigError('RAMP_CLIENT_LEVELS_JSON is not valid JSON'))
+    const res = await postOrder('/api/tucopramp/p2p/onramp/quote')
+    expect(res.status).toBe(503)
+    expect(mockCaptureException.mock.calls[0][1].tags).toEqual({
+      event: 'tucopramp_client_limits_unavailable',
+      config_error: 'true',
+    })
+  })
+
+  it('reports an operation that went through upstream but was not counted', async () => {
+    upstream = { status: 200, body: { order_id: 'o1', gross_amount_cop: 300000, status: 'AWAITING_PROOF' } }
+    engine.confirm.mockRejectedValue(new Error('db down'))
+    const res = await postOrder()
+    expect(res.status).toBe(200)
+    expect(mockCaptureException).toHaveBeenCalledTimes(1)
+    const [err, ctx] = mockCaptureException.mock.calls[0]
+    expect((err as Error).message).toBe('db down')
+    expect(ctx).toEqual({
+      tags: { event: 'tucopramp_client_limits_accounting_failed' },
+      extra: { upstream_status: 200 },
+    })
+  })
+
+  it('does not page on a normal refusal', async () => {
+    engine.reserve.mockResolvedValue({ ok: false, violation: VIOLATION })
+    expect((await postOrder()).status).toBe(409)
+    expect(mockCaptureException).not.toHaveBeenCalled()
+  })
+})
+
+describe('POST /api/admin/ramp-clients', () => {
+  const TOKEN = 'admin-token-for-tests'
+
+  beforeEach(() => {
+    setEnv({ TX_ADMIN_TOKEN: TOKEN })
+    engine.summarize.mockResolvedValue({ level: 2, level_name: 'basico', services: {} })
+  })
+
+  afterEach(() => setEnv({ TX_ADMIN_TOKEN: undefined }))
+
+  function admin(body: unknown) {
+    return request(app)
+      .post('/api/admin/ramp-clients')
+      .set('Authorization', `Bearer ${TOKEN}`)
+      .set('Content-Type', 'application/json')
+      .send(JSON.stringify(body))
+  }
+
+  it('creates an unseen party as verified, as the proxy would', async () => {
+    const res = await admin({ party_id: 'party_x', blocked: true })
+    expect(res.status).toBe(200)
+    expect(res.body.client_key).toBe('party:party_x')
+    expect(engine.ensureClient).toHaveBeenCalledWith(expect.anything(), 'party:party_x', { verified: true })
+  })
+
+  it('creates a document client unverified', async () => {
+    const res = await admin({ document_number: '1020304050', manual_level: 3 })
+    expect(res.status).toBe(200)
+    expect(engine.ensureClient).toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/^doc:/), {
+      verified: false,
+    })
   })
 })
