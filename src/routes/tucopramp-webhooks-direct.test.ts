@@ -20,6 +20,17 @@ const mockEngine = {
   updateOperationStatus: jest.fn(),
 }
 
+const mockRate = jest.fn()
+const mockConvertPending = jest.fn()
+jest.mock('../tucopramp-limits/rates', () => {
+  const actual = jest.requireActual('../tucopramp-limits/rates')
+  return {
+    ...actual,
+    fiatPerUsdc: (...a: unknown[]) => mockRate(...a),
+    convertPendingFiat: (...a: unknown[]) => mockConvertPending(...a),
+  }
+})
+
 jest.mock('../tucopramp-limits/engine', () => ({
   clientForResource: (...a: unknown[]) => mockEngine.clientForResource(...a),
   ensureClient: (...a: unknown[]) => mockEngine.ensureClient(...a),
@@ -258,16 +269,50 @@ describe('POST /api/tucopramp/webhooks/direct accounting', () => {
     })
   })
 
-  it('does not count a deposit reported in COP', async () => {
-    mockEngine.clientForResource.mockResolvedValueOnce('party:pty_2')
-    const res = await post(
+  function copDeposit(asset = 'COP') {
+    return post(
       envelope('deposit.received', {
         deposit_id: 'dep_1',
         event_id: 'dev_2',
-        amount: { amount: '1200000', asset: 'COP' },
+        amount: { amount: '1200000.00', asset },
+        created_at: '2026-12-10T03:00:00.000Z',
       }),
     )
+  }
+
+  it('counts a COP deposit converted with the current rate', async () => {
+    mockEngine.clientForResource.mockResolvedValueOnce('party:pty_2')
+    const rate = { value: '4000', observedAt: new Date('2026-12-10T02:59:00.000Z') }
+    mockRate.mockResolvedValueOnce(rate)
+    const res = await copDeposit()
     expect(res.status).toBe(200)
+    expect(mockRate).toHaveBeenCalledWith('COP')
+    expect(mockConvertPending).toHaveBeenCalledWith(expect.anything(), 'COP', rate)
+    expect(mockEngine.recordOperation.mock.calls[0][1]).toMatchObject({
+      operationId: 'dev_2',
+      service: 'deposit',
+      amount: 300_000_000n,
+      fiat: { amount: '1200000.00', currency: 'COP', rate: '4000', rateAt: rate.observedAt },
+    })
+  })
+
+  it('keeps a COP deposit in pesos when there is no rate, to convert later', async () => {
+    mockEngine.clientForResource.mockResolvedValueOnce('party:pty_2')
+    mockRate.mockResolvedValueOnce(null)
+    const res = await copDeposit()
+    expect(res.status).toBe(200)
+    expect(mockConvertPending).not.toHaveBeenCalled()
+    expect(mockEngine.recordOperation.mock.calls[0][1]).toMatchObject({
+      amount: 0n,
+      fiat: { amount: '1200000.00', currency: 'COP', rate: null, rateAt: null },
+    })
+  })
+
+  it('does not count a deposit in an asset it cannot price', async () => {
+    mockEngine.clientForResource.mockResolvedValueOnce('party:pty_2')
+    const res = await copDeposit('EUR')
+    expect(res.status).toBe(200)
+    expect(mockRate).not.toHaveBeenCalled()
     expect(mockEngine.recordOperation).not.toHaveBeenCalled()
   })
 

@@ -22,6 +22,7 @@ import { tucoprampWebhookEventsTotal } from '../lib/metrics'
 import { Sentry } from '../lib/sentry'
 import { toUnits } from '../tucopramp-limits/config'
 import { describeError, recordDeadLetter } from '../tucopramp-limits/dead-letters'
+import { convertPendingFiat, fiatPerUsdc, fiatToUnits, isFiat } from '../tucopramp-limits/rates'
 import {
   clientForResource,
   ensureClient,
@@ -103,27 +104,50 @@ async function onDepositReceived(db: Db, data: Data): Promise<void> {
   const clientKey = await clientForResource(db, depositId)
   if (!clientKey) return
   const amount = money(data.amount)
-  // Limits are in USDC and we have no rate to convert a fiat amount with.
-  if (!amount || amount.asset?.toUpperCase() !== 'USDC') {
-    log.warn(
-      JSON.stringify({
-        event: 'tucopramp_client_limits_deposit_not_usdc',
-        deposit_id: depositId,
-        event_id: eventId,
-        asset: amount?.asset ?? null,
-      }),
-    )
+  const at = date(str(data, 'created_at')) ?? undefined
+  if (amount && amount.asset?.toUpperCase() === 'USDC') {
+    await recordOperation(db, {
+      operationId: eventId,
+      clientKey,
+      service: 'deposit',
+      amount: toUnits(amount.amount, 'deposit'),
+      status: 'received',
+      at,
+      statusAt: at,
+    })
     return
   }
-  await recordOperation(db, {
-    operationId: eventId,
-    clientKey,
-    service: 'deposit',
-    amount: toUnits(amount.amount, 'deposit'),
-    status: 'received',
-    at: date(str(data, 'created_at')) ?? undefined,
-    statusAt: date(str(data, 'created_at')) ?? undefined,
-  })
+  if (amount && isFiat(amount.asset)) {
+    // Limits are in USDC. Without a rate right now the fiat amount is kept
+    // and converted later, never dropped.
+    const currency = amount.asset.toUpperCase()
+    const rate = await fiatPerUsdc(currency)
+    if (rate) await convertPendingFiat(db, currency, rate)
+    await recordOperation(db, {
+      operationId: eventId,
+      clientKey,
+      service: 'deposit',
+      amount: rate ? fiatToUnits(amount.amount, rate.value) : 0n,
+      status: 'received',
+      at,
+      statusAt: at,
+      fiat: { amount: amount.amount, currency, rate: rate?.value ?? null, rateAt: rate?.observedAt ?? null },
+    })
+    if (!rate) {
+      log.warn(
+        JSON.stringify({ event: 'tucopramp_client_limits_deposit_unconverted', event_id: eventId, currency }),
+      )
+    }
+    return
+  }
+  log.warn(
+    JSON.stringify({
+      event: 'tucopramp_client_limits_deposit_unknown_amount',
+      deposit_id: depositId,
+      event_id: eventId,
+      asset: amount?.asset ?? null,
+    }),
+  )
 }
 
 const BAD_KYC = ['suspended', 'rejected']

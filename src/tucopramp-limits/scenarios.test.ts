@@ -29,6 +29,7 @@ import {
   reserve,
   summarize,
 } from './engine'
+import { convertPendingFiat } from './rates'
 import type { Service } from './config'
 
 const SECRET = `whsec_${Buffer.alloc(32, 7).toString('base64')}`
@@ -334,13 +335,17 @@ suite('client levels on real Postgres', () => {
       expect(s.services.pay?.day?.used).toBe('0')
     })
 
-    it('USDC deposits count, COP deposits do not', async () => {
+    it('USDC deposits count; COP deposits wait in pesos until a rate converts them', async () => {
       await ensureClient(db(), key, { verified: true })
       await linkResource(db(), 'dep_scn', key, 'deposit')
       await webhook('deposit.received', { deposit_id: 'dep_scn', event_id: 'dev_a', amount: { amount: '300', asset: 'usdc' }, created_at: daysAgo(0.1).toISOString() })
       await webhook('deposit.received', { deposit_id: 'dep_scn', event_id: 'dev_b', amount: { amount: '900000', asset: 'cop' }, created_at: daysAgo(0.1).toISOString() })
       const s = await summarize(db(), key, ['deposit'], NOW)
       expect(s.services.deposit?.day?.used).toBe('300')
+      const converted = await convertPendingFiat(db(), 'COP', { value: '4000', observedAt: NOW })
+      expect(converted).toBe(1)
+      const after = await summarize(db(), key, ['deposit'], NOW)
+      expect(after.services.deposit?.day?.used).toBe('525')
     })
 
     it('party approved -> level 2; restricted later -> level 1', async () => {
