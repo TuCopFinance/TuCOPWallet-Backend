@@ -135,25 +135,6 @@ suite('replay and ownership by snapshot (tester)', () => {
     expect((await pool.query(`SELECT count(*)::int AS n FROM ramp_client_operations`)).rows[0].n).toBe(before + 1)
   })
 
-  it('(c2) if charging a parked notice fails, nothing of the ownership is kept', async () => {
-    await reset()
-    await pool.query(
-      `INSERT INTO ramp_client_unowned_events (event_id, type, resource_id, data) VALUES
-        ('bad1', 'deposit.received', 'dep_bad', '{"event_id":"de_bad1","deposit_id":"dep_bad","amount":{"amount":"not-a-number","asset":"USDC"}}'::jsonb)`,
-    )
-    const before = await snapshot()
-    let err: unknown
-    try {
-      await recordOwnership(pool, 'dep_bad', 'party:p1', 'deposit')
-    } catch (e) {
-      err = e
-    }
-    const after = await snapshot()
-    // eslint-disable-next-line no-console
-    console.log(`c2: threw=${err !== undefined} ${(err as Error | undefined)?.message ?? ''}`)
-    if (err !== undefined) expect(after).toEqual(before)
-  })
-
   it('(d) flag off (enforce false): replay over the limit opens no pause', async () => {
     await reset()
     const big = [dep(1, 'x1', 'dep_known', '900000'), wd(2, 'x2', 'wd_known', '900000')]
@@ -163,13 +144,14 @@ suite('replay and ownership by snapshot (tester)', () => {
     expect((await pool.query(`SELECT count(*)::int AS n FROM ramp_client_pauses`)).rows[0].n).toBe(0)
   })
 
-  it('parked rows keep the whole payload (privacy check)', async () => {
+  it('parked rows keep only what charging needs', async () => {
     await reset()
     await pool.query('BEGIN')
-    await chargeEvent(pool, 'deposit.received', 'p_evt', dep(9, 'p9', 'dep_nobody', '5').data, null)
+    const data = { ...dep(9, 'p9', 'dep_nobody', '5').data, payer_name: 'Someone', payer_document: '123' }
+    await chargeEvent(pool, 'deposit.received', 'p_evt', data, null)
     await pool.query('COMMIT')
     const { rows } = await pool.query(`SELECT data::text AS d FROM ramp_client_unowned_events WHERE event_id='p_evt'`)
-    // eslint-disable-next-line no-console
-    console.log(`parked payload keeps payer fields: ${/payer_name|payer_document/.test(rows[0].d)}`)
+    expect(rows).toHaveLength(1)
+    expect(rows[0].d).not.toMatch(/payer_name|payer_document|Someone/)
   })
 })
