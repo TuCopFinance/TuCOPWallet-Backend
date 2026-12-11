@@ -30,9 +30,11 @@ export function encodeCursor(c: Cursor): string {
   return Buffer.from(`${c.createdUs}:${c.id}`, 'utf8').toString('base64url')
 }
 
+// Any upstream id shape round-trips (it is a bound parameter); only control
+// characters, which Postgres text cannot hold (NUL), are refused.
 export function decodeCursor(raw: string): Cursor | null {
-  if (!/^[A-Za-z0-9_-]{1,200}$/.test(raw)) return null
-  const m = /^(\d{1,18}):([A-Za-z0-9_-]{1,100})$/.exec(Buffer.from(raw, 'base64url').toString('utf8'))
+  if (!/^[A-Za-z0-9_-]{1,1100}$/.test(raw)) return null
+  const m = /^(\d{1,18}):(\P{Cc}{1,200})$/u.exec(Buffer.from(raw, 'base64url').toString('utf8'))
   return m ? { createdUs: m[1]!, id: m[2]! } : null
 }
 
