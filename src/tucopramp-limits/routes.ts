@@ -10,10 +10,11 @@ import {
   p2pClientKey,
   partyClientKey,
   summarize,
+  unlinkWallet,
   type ClientSummary,
 } from './engine'
 import { resolveParty } from './party'
-import { refreshPauses } from './pauses'
+import { clientKeyHash, refreshPauses } from './pauses'
 import { verifyWalletRequest } from './wallet-signature'
 
 const log = createLogger('tucopramp-limits:routes')
@@ -61,7 +62,7 @@ router.get(CLIENT_LIMITS_PATH, async (req: Request, res: Response) => {
       })
       if (!auth.ok) return res.status(401).json({ code: auth.code })
       const key = await clientForWallet(db, auth.wallet)
-      p2p = await summarize(db, key, P2P_SERVICES, now)
+      p2p = await summarize(db, key, P2P_SERVICES, now, { wallet: auth.wallet })
     }
 
     let direct: ClientSummary | null = null
@@ -105,7 +106,11 @@ function safeEqual(a: string, b: string): boolean {
 //
 // Body: { document_type?, document_number? | party_id? | wallet?,
 //         manual_level?: 1-5 | null, blocked?: boolean,
-//         overrides?: { <service>: limits } | null }
+//         overrides?: { <service>: limits } | null,
+//         unlink_wallet?: address, actor?: string }
+// unlink_wallet clears a wallet's link to the document (a squatted one) and
+// needs actor, the person making the change. Every change is kept in the
+// admin log with what it set and who set it.
 router.post(ADMIN_CLIENTS_PATH, express.json({ limit: '16kb' }), async (req: Request, res: Response) => {
   const expected = env.TX_ADMIN_TOKEN
   if (!expected) return res.status(503).json({ error: 'admin not configured' })
@@ -154,19 +159,52 @@ router.post(ADMIN_CLIENTS_PATH, express.json({ limit: '16kb' }), async (req: Req
       sets.push(`overrides = $${params.length}::jsonb`)
     }
   }
-  if (sets.length === 0) return res.status(400).json({ error: 'nothing to change' })
+  let unlink: string | null = null
+  if ('unlink_wallet' in body) {
+    if (typeof body.unlink_wallet !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(body.unlink_wallet)) {
+      return res.status(400).json({ error: 'unlink_wallet must be a wallet address' })
+    }
+    unlink = body.unlink_wallet.toLowerCase()
+  }
+  let actor: string | null = null
+  if ('actor' in body) {
+    if (typeof body.actor !== 'string' || !body.actor.trim() || body.actor.length > 100) {
+      return res.status(400).json({ error: 'actor must be a short text' })
+    }
+    actor = body.actor.trim()
+  }
+  if (unlink && !actor) return res.status(400).json({ error: 'unlink_wallet needs actor' })
+  if (sets.length === 0 && !unlink) return res.status(400).json({ error: 'nothing to change' })
+
+  const change: Record<string, unknown> = {}
+  for (const field of ['manual_level', 'blocked', 'overrides'] as const) {
+    if (field in body) change[field] = body[field]
+  }
+  if (unlink) change.unlink_wallet = unlink
 
   try {
+    if (unlink && (await clientForWallet(db, unlink)) !== key) {
+      return res.status(404).json({ error: 'wallet not linked to this client' })
+    }
     // A party only exists after identity verification started, the same
     // reason the proxy marks it verified on first sight.
     await ensureClient(db, key, { verified: key.startsWith('party:') })
-    await db.query(`UPDATE ramp_clients SET ${sets.join(', ')}, updated_at = now() WHERE client_key = $1`, params)
+    if (sets.length > 0) {
+      await db.query(`UPDATE ramp_clients SET ${sets.join(', ')}, updated_at = now() WHERE client_key = $1`, params)
+    }
+    if (unlink) await unlinkWallet(db, unlink, key)
+    await db.query(
+      'INSERT INTO ramp_client_admin_log (client_hash, actor, change) VALUES ($1, $2, $3::jsonb)',
+      [clientKeyHash(key), actor, JSON.stringify(change)],
+    )
     await refreshPauses(db, key)
     log.warn(
       JSON.stringify({
         event: 'ramp_client_admin_update',
         client_kind: key.split(':')[0],
-        fields: Object.keys(body).filter((k) => ['manual_level', 'blocked', 'overrides'].includes(k)),
+        client: clientKeyHash(key),
+        actor,
+        change,
       }),
     )
     const summary = await summarize(

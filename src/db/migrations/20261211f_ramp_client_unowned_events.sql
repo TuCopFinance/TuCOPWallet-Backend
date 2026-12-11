@@ -13,3 +13,6 @@ CREATE TABLE IF NOT EXISTS ramp_client_unowned_events (
 
 CREATE INDEX IF NOT EXISTS ramp_client_unowned_events_resource_idx
   ON ramp_client_unowned_events (resource_id);
+
+CREATE INDEX IF NOT EXISTS ramp_client_unowned_events_created_idx
+  ON ramp_client_unowned_events (created_at);

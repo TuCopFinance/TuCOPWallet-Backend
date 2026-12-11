@@ -46,7 +46,7 @@ suite('direct notices: charge, park and apply on ownership', () => {
   })
   beforeEach(async () => {
     await pool.query(
-      `TRUNCATE ramp_client_unowned_events, ramp_client_pauses, ramp_client_resources,
+      `TRUNCATE tucopramp_webhook_dead_letters, ramp_client_unowned_events, ramp_client_pauses, ramp_client_resources,
                 ramp_client_pending_statuses, ramp_client_operations, ramp_client_wallets,
                 ramp_clients CASCADE`,
     )
@@ -144,6 +144,37 @@ suite('direct notices: charge, park and apply on ownership', () => {
     await expect(recordOwnership(pool, 'dep_5', 'party:missing', 'deposit')).rejects.toThrow()
     expect(await parked()).toHaveLength(1)
     expect(await operation('ev_5')).toBeNull()
+  })
+
+  it('keeps only what charging needs while a notice waits', async () => {
+    const data = {
+      ...deposit('ev_slim', 'dep_slim', { amount: '5', asset: 'USDC', note: 'x' }),
+      payer_name: 'SOMEONE',
+      payer_document: '1098765432',
+    }
+    await chargeEvent(pool, 'deposit.received', 'ev_slim', data, null)
+    const { rows } = await pool.query(`SELECT data FROM ramp_client_unowned_events WHERE event_id = 'ev_slim'`)
+    expect(rows[0].data).toEqual({
+      event_id: 'ev_slim',
+      deposit_id: 'dep_slim',
+      amount: { amount: '5', asset: 'USDC' },
+      created_at: '2026-12-10T15:00:00.000Z',
+    })
+  })
+
+  it('a parked notice that cannot be charged is set aside and the owner is still recorded', async () => {
+    const key = await party('p6')
+    await chargeEvent(pool, 'deposit.received', 'ev_bad', deposit('ev_bad', 'dep_6', { amount: 'not-a-number', asset: 'USDC' }), null)
+    await chargeEvent(pool, 'deposit.received', 'ev_good', deposit('ev_good', 'dep_6', { amount: '5', asset: 'USDC' }), null)
+    const charged = await recordOwnership(pool, 'dep_6', key, 'deposit')
+    expect(charged).toEqual([{ clientKey: key, service: 'deposit' }])
+    expect(await operation('ev_good')).toMatchObject({ client_key: key, amount_units: '5000000' })
+    expect(await parked()).toEqual([])
+    const owner = await pool.query(`SELECT client_key FROM ramp_client_resources WHERE resource_id = 'dep_6'`)
+    expect(owner.rows[0].client_key).toBe(key)
+    const dead = await pool.query(`SELECT source, type, error FROM tucopramp_webhook_dead_letters WHERE event_id = 'ev_bad'`)
+    expect(dead.rows[0]).toMatchObject({ source: 'direct', type: 'deposit.received' })
+    expect(dead.rows[0].error).not.toContain('not-a-number')
   })
 
   it('notices parked more than 40 days ago are purged', async () => {

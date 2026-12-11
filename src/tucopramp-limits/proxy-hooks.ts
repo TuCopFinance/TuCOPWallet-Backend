@@ -333,7 +333,14 @@ async function recordOwner(
   if (party.kind !== 'party') return
   const key = partyClientKey(party.partyId)
   await ensureClient(req.db, key, { verified: true })
+  // Lists repeat the same ids on every visit: only new ones open a transaction.
+  const { rows } = await req.db.query<{ resource_id: string }>(
+    'SELECT resource_id FROM ramp_client_resources WHERE resource_id = ANY($1::text[]) AND client_key = $2',
+    [ids, key],
+  )
+  const known = new Set(rows.map((r) => r.resource_id))
   for (const id of ids) {
+    if (known.has(id)) continue
     const charged = await recordOwnership(req.db, id, key, service)
     if (enforce) pauseCharged(req.db, charged)
   }

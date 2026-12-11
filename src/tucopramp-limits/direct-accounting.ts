@@ -2,6 +2,7 @@
 // by the webhook receiver and the replay from the event feed.
 import type { Pool } from 'pg'
 import { createLogger } from '../lib/logger'
+import { recordDeadLetter } from './dead-letters'
 import { toUnits } from './config'
 import {
   clientForResource,
@@ -146,12 +147,39 @@ async function charge(
   return type === 'deposit.received' ? chargeDeposit(db, data, clientKey, rate) : chargeWithdrawal(db, data, clientKey)
 }
 
+// Only what charging needs is kept while a notice waits for its owner.
+const PARKED_FIELDS = [
+  'event_id',
+  'deposit_id',
+  'withdrawal_id',
+  'payout_id',
+  'status',
+  'amount',
+  'chain',
+  'created_at',
+  'updated_at',
+] as const
+
+export function parkedFields(data: Data): Data {
+  const out: Data = {}
+  for (const field of PARKED_FIELDS) {
+    const value = data[field]
+    if (field === 'amount' && typeof value === 'object' && value !== null) {
+      const m = value as Data
+      out.amount = { amount: m.amount, asset: m.asset }
+    } else if (typeof value === 'string' || typeof value === 'number') {
+      out[field] = value
+    }
+  }
+  return out
+}
+
 async function park(db: Db, eventId: string, type: ChargedType, resourceId: string, data: Data): Promise<void> {
   await db.query(
     `INSERT INTO ramp_client_unowned_events (event_id, type, resource_id, data)
      VALUES ($1, $2, $3, $4::jsonb)
      ON CONFLICT (event_id) DO NOTHING`,
-    [eventId, type, resourceId, JSON.stringify(data)],
+    [eventId, type, resourceId, JSON.stringify(parkedFields(data))],
   )
   const purged = await db.query(
     `DELETE FROM ramp_client_unowned_events WHERE created_at < now() - make_interval(days => $1)`,
@@ -186,14 +214,16 @@ export async function chargeEvent(
 
 // Records who owns an account or address and, in the same transaction,
 // charges the notices that were waiting for it. Fiat deposits among them are
-// kept in fiat and converted by the sweep.
+// kept in fiat and converted by the sweep. A notice that cannot be charged is
+// set aside as a dead letter, so it never stops the owner from being recorded.
 export async function recordOwnership(
-  pool: Pick<Pool, 'connect'>,
+  pool: Pick<Pool, 'connect' | 'query'>,
   resourceId: string,
   clientKey: string,
   kind: 'deposit' | 'withdraw',
 ): Promise<Charged[]> {
-  return withTransaction(pool, async (tx) => {
+  const failed: { eventId: string; type: ChargedType; err: unknown }[] = []
+  const out = await withTransaction(pool, async (tx) => {
     await linkResource(tx, resourceId, clientKey, kind)
     const owner = await clientForResource(tx, resourceId)
     if (owner !== clientKey) return []
@@ -202,14 +232,27 @@ export async function recordOwnership(
        RETURNING event_id, type, data`,
       [resourceId],
     )
-    const out: Charged[] = []
+    const charged: Charged[] = []
     for (const row of rows) {
-      const charged = await charge(tx, row.type, row.data, clientKey, null)
-      if (charged) out.push(charged)
+      await tx.query('SAVEPOINT parked_event')
+      try {
+        const c = await charge(tx, row.type, row.data, clientKey, null)
+        if (c) charged.push(c)
+      } catch (err) {
+        await tx.query('ROLLBACK TO SAVEPOINT parked_event')
+        failed.push({ eventId: row.event_id, type: row.type, err })
+      }
+      await tx.query('RELEASE SAVEPOINT parked_event')
     }
     if (rows.length > 0) {
-      log.warn(JSON.stringify({ event: 'ramp_client_unowned_events_applied', count: rows.length, kind }))
+      log.warn(
+        JSON.stringify({ event: 'ramp_client_unowned_events_applied', count: rows.length, failed: failed.length, kind }),
+      )
     }
-    return out
+    return charged
   })
+  for (const f of failed) {
+    await recordDeadLetter(pool, { source: 'direct', eventId: f.eventId, type: f.type, err: f.err })
+  }
+  return out
 }
