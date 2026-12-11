@@ -8,6 +8,7 @@ import {
 } from './config'
 import {
   evaluateLevel,
+  findAggregateViolation,
   findViolation,
   limitsFor,
   p2pClientKey,
@@ -102,48 +103,55 @@ describe('evaluateLevel', () => {
     expect(r.name).toBe('nuevo')
     expect(r.next).toEqual({
       level: 2,
-      name: 'confiable',
-      missing: { completed_operations: 5, days: 30, incident_free_days: 0 },
+      name: 'basico',
+      missing: { completed_operations: 3, days: 7, incident_free_days: 0 },
       verified_shortcut: true,
     })
   })
 
-  it('5 completed and 30 days reaches level 2', () => {
-    expect(evaluateLevel(client(), stats(5, 30), NOW, DEFAULT_CONFIG).level).toBe(2)
-    expect(evaluateLevel(client(), stats(5, 29), NOW, DEFAULT_CONFIG).level).toBe(1)
-    expect(evaluateLevel(client(), stats(4, 40), NOW, DEFAULT_CONFIG).level).toBe(1)
+  it('3 completed and 7 days reaches level 2', () => {
+    expect(evaluateLevel(client(), stats(3, 7), NOW, DEFAULT_CONFIG).level).toBe(2)
+    expect(evaluateLevel(client(), stats(3, 6), NOW, DEFAULT_CONFIG).level).toBe(1)
+    expect(evaluateLevel(client(), stats(2, 40), NOW, DEFAULT_CONFIG).level).toBe(1)
   })
 
-  it('a verified client reaches level 2 without history', () => {
+  it('a verified client reaches level 2 without history, not level 3', () => {
     expect(evaluateLevel(client({ verified: true }), NO_STATS, NOW, DEFAULT_CONFIG).level).toBe(2)
   })
 
-  it('an incident in the last 90 days keeps it at 1, even verified', () => {
+  it('5 completed and 30 days reaches level 3', () => {
+    expect(evaluateLevel(client(), stats(5, 30), NOW, DEFAULT_CONFIG)).toMatchObject({ level: 3, name: 'confiable' })
+    expect(evaluateLevel(client(), stats(4, 30), NOW, DEFAULT_CONFIG).level).toBe(2)
+  })
+
+  it('20 completed and 90 days reaches level 4, never 5', () => {
+    expect(evaluateLevel(client(), stats(20, 90), NOW, DEFAULT_CONFIG)).toMatchObject({ level: 4, name: 'frecuente', next: null })
+    expect(evaluateLevel(client(), stats(500, 900), NOW, DEFAULT_CONFIG).level).toBe(4)
+    expect(evaluateLevel(client(), stats(19, 90), NOW, DEFAULT_CONFIG).level).toBe(3)
+  })
+
+  it('an incident sends any earned level back to 1, even verified', () => {
     const c = client({ verified: true, last_incident_at: new Date(NOW.getTime() - 10 * DAY) })
     const r = evaluateLevel(c, stats(30, 200), NOW, DEFAULT_CONFIG)
     expect(r.level).toBe(1)
     expect(r.next?.missing.incident_free_days).toBe(80)
   })
 
-  it('20 completed and 90 days reaches level 3', () => {
-    expect(evaluateLevel(client(), stats(20, 90), NOW, DEFAULT_CONFIG).level).toBe(3)
-    expect(evaluateLevel(client(), stats(19, 90), NOW, DEFAULT_CONFIG).level).toBe(2)
+  it('drops one level after 180 days without a completed operation', () => {
+    expect(evaluateLevel(client(), stats(20, 400, 179), NOW, DEFAULT_CONFIG)).toMatchObject({ level: 4, inactive: false })
+    expect(evaluateLevel(client(), stats(20, 400, 180), NOW, DEFAULT_CONFIG)).toMatchObject({ level: 3, inactive: true })
+    expect(evaluateLevel(client({ verified: true }), stats(1, 400, 300), NOW, DEFAULT_CONFIG).level).toBe(1)
   })
 
-  it('level 3 drops to 2 after 180 days without operating', () => {
-    expect(evaluateLevel(client(), stats(20, 400, 179), NOW, DEFAULT_CONFIG).level).toBe(3)
-    expect(evaluateLevel(client(), stats(20, 400, 180), NOW, DEFAULT_CONFIG).level).toBe(2)
+  it('manual_level wins and never drops', () => {
+    const r = evaluateLevel(client({ manual_level: 5, last_incident_at: NOW }), stats(1, 900, 800), NOW, DEFAULT_CONFIG)
+    expect(r).toEqual({ level: 5, name: 'comercio', manual: true, inactive: false, next: null })
   })
 
-  it('manual_level wins', () => {
-    const r = evaluateLevel(client({ manual_level: 4, last_incident_at: NOW }), NO_STATS, NOW, DEFAULT_CONFIG)
-    expect(r).toEqual({ level: 4, name: 'comercio', manual: true, next: null })
-  })
-
-  it('counts what is missing for level 3', () => {
+  it('counts what is missing for level 4', () => {
     const r = evaluateLevel(client(), stats(12, 50), NOW, DEFAULT_CONFIG)
-    expect(r.level).toBe(2)
-    expect(r.next).toMatchObject({ level: 3, missing: { completed_operations: 8, days: 40 } })
+    expect(r.level).toBe(3)
+    expect(r.next).toMatchObject({ level: 4, missing: { completed_operations: 8, days: 40 } })
   })
 })
 
@@ -229,12 +237,12 @@ describe('findViolation', () => {
       service: 'p2p_offramp',
       amount: 500000n,
       limits: l2p2p,
-      usage: { day: 0n, month: 9800000n, open: 0 },
+      usage: { day: 0n, month: 4800000n, open: 0 },
       level: 2,
       blocked: false,
       now: NOW,
     })
-    expect(v).toMatchObject({ check: 'month', limit: '10000000', remaining: '200000', resets_at: '2027-01-01T05:00:00.000Z' })
+    expect(v).toMatchObject({ check: 'month', limit: '5000000', remaining: '200000', resets_at: '2027-01-01T05:00:00.000Z' })
   })
 
   it('open operations only apply to p2p', () => {
@@ -252,6 +260,50 @@ describe('findViolation', () => {
     expect(
       findViolation({ ...base, usage: { day: toUnits('1000', 'withdraw'), month: toUnits('1000', 'withdraw'), open: 0 } }),
     ).toMatchObject({ check: 'day', remaining: '0' })
+  })
+})
+
+describe('findAggregateViolation (growth tier defaults)', () => {
+  const none = { day: 0n, month: 0n, topDay: 0n, topMonth: 0n }
+  const usd = (v: string) => toUnits(v, 'withdraw')
+  const run = (level: 1 | 2 | 3 | 4 | 5, amount: bigint | null, totals: typeof none) =>
+    findAggregateViolation({ service: 'withdraw', amount, level, totals, now: NOW, cfg: DEFAULT_CONFIG })
+
+  it('nothing used: no violation, no alert', () => {
+    expect(run(1, usd('100'), none)).toEqual({ violation: null, alert: false })
+  })
+
+  it('alerts once the integrator month reaches 70%', () => {
+    expect(run(3, usd('100'), { ...none, month: usd('209900') }).alert).toBe(true)
+    expect(run(3, usd('100'), { ...none, month: usd('209800') }).alert).toBe(false)
+  })
+
+  it('pauses levels 1-2 past 80% of the integrator month, not level 3', () => {
+    const totals = { ...none, month: usd('239950') }
+    expect(run(2, usd('100'), totals).violation).toMatchObject({ check: 'service_paused', resets_at: '2027-01-01T05:00:00.000Z' })
+    expect(run(3, usd('100'), totals).violation).toBeNull()
+    expect(run(2, null, { ...none, month: usd('240000') }).violation?.check).toBe('service_paused')
+    expect(run(2, null, { ...none, month: usd('239999') }).violation).toBeNull()
+  })
+
+  it('level 5 together may use 40% of the integrator day and month', () => {
+    expect(run(5, usd('100'), { ...none, topMonth: usd('119950') }).violation).toMatchObject({
+      check: 'capacity_reached',
+      remaining: '50',
+      resets_at: '2027-01-01T05:00:00.000Z',
+    })
+    expect(run(5, usd('100'), { ...none, topDay: usd('39950'), topMonth: usd('39950') }).violation).toMatchObject({
+      check: 'capacity_reached',
+      resets_at: '2026-12-11T05:00:00.000Z',
+    })
+    expect(run(4, usd('100'), { ...none, topDay: usd('39950'), topMonth: usd('119950') }).violation).toBeNull()
+  })
+
+  it('a service without integrator caps is never limited here', () => {
+    const cfg = { ...DEFAULT_CONFIG, aggregate: null }
+    expect(
+      findAggregateViolation({ service: 'withdraw', amount: usd('1'), level: 1, totals: { ...none, month: usd('999999') }, now: NOW, cfg }),
+    ).toEqual({ violation: null, alert: false })
   })
 })
 

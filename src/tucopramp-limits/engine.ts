@@ -1,7 +1,11 @@
 import { createHmac, randomUUID } from 'crypto'
 import type { Pool, PoolClient } from 'pg'
+import { createLogger } from '../lib/logger'
+import { Sentry } from '../lib/sentry'
 import {
+  HIGHEST_AUTO_LEVEL,
   P2P_SERVICES,
+  TOP_LEVEL,
   currencyOf,
   fromUnits,
   getClientLevelsConfig,
@@ -9,10 +13,13 @@ import {
   toUnits,
   type ClientLevelsConfig,
   type Level,
+  type PromotedLevel,
   type PromotionRule,
   type Service,
   type ServiceLimits,
 } from './config'
+
+const log = createLogger('tucopramp-limits:engine')
 
 // TuCOPRamp counts the day and the month on the Colombian calendar, and so do
 // we, or a client would see two different "today"s. Colombia has no DST.
@@ -99,6 +106,8 @@ export async function loadClient(db: Queryable, clientKey: string): Promise<Clie
   return rows[0] ?? null
 }
 
+// Only completed operations count toward a level: cancelled, expired and
+// rejected ones do not.
 export async function loadStats(db: Queryable, clientKey: string): Promise<ClientStats> {
   const { rows } = await db.query<{
     completed: string
@@ -152,6 +161,40 @@ export async function loadUsage(
   }
 }
 
+// What every client together, and the top-level clients alone, used of a
+// service this day and month.
+export interface ServiceTotals {
+  day: bigint
+  month: bigint
+  topDay: bigint
+  topMonth: bigint
+}
+
+export async function loadServiceTotals(db: Queryable, service: Service, now: Date): Promise<ServiceTotals> {
+  const { day, month } = periodStarts(now)
+  const staleBefore = new Date(now.getTime() - STALE_RESERVATION_MS)
+  const { rows } = await db.query<{ day: string; month: string; top_day: string; top_month: string }>(
+    `SELECT coalesce(sum(o.amount_units) FILTER (WHERE o.created_at >= $2), 0) AS day,
+            coalesce(sum(o.amount_units) FILTER (WHERE o.created_at >= $3), 0) AS month,
+            coalesce(sum(o.amount_units) FILTER (WHERE o.created_at >= $2 AND c.manual_level = $6), 0) AS top_day,
+            coalesce(sum(o.amount_units) FILTER (WHERE o.created_at >= $3 AND c.manual_level = $6), 0) AS top_month
+       FROM ramp_client_operations o
+       JOIN ramp_clients c ON c.client_key = o.client_key
+      WHERE o.service = $1
+        AND o.created_at >= least($2, $3)
+        AND NOT (o.status = ANY($4::text[]))
+        AND NOT (o.status = '${PENDING_STATUS}' AND o.created_at < $5)`,
+    [service, day, month, RELEASED_STATUSES, staleBefore, TOP_LEVEL],
+  )
+  const row = rows[0]
+  return {
+    day: BigInt(row?.day ?? 0),
+    month: BigInt(row?.month ?? 0),
+    topDay: BigInt(row?.top_day ?? 0),
+    topMonth: BigInt(row?.top_month ?? 0),
+  }
+}
+
 function daysBetween(from: Date | null, to: Date): number {
   if (!from) return 0
   return Math.floor((to.getTime() - from.getTime()) / DAY_MS)
@@ -169,9 +212,6 @@ function meetsRule(
   now: Date,
 ): boolean {
   if (!incidentFree(client, rule, now)) return false
-  if (rule.inactive_days !== null && daysBetween(stats.lastOperationAt, now) >= rule.inactive_days) {
-    return false
-  }
   if (rule.verified_shortcut && client?.verified) return true
   return (
     stats.completed >= rule.completed_operations &&
@@ -194,6 +234,8 @@ export interface LevelResult {
   level: Level
   name: string
   manual: boolean
+  // Dropped one level for having no completed operation in a long time.
+  inactive: boolean
   next: NextLevel | null
 }
 
@@ -205,17 +247,23 @@ export function evaluateLevel(
 ): LevelResult {
   if (client?.manual_level) {
     const level = client.manual_level as Level
-    return { level, name: cfg.levels[level].name, manual: true, next: null }
+    return { level, name: cfg.levels[level].name, manual: true, inactive: false, next: null }
   }
-  const r2 = cfg.promotion[2]
-  const r3 = cfg.promotion[3]
-  let level: Level = 1
-  if (meetsRule(client, stats, r2, now)) {
-    level = meetsRule(client, stats, r3, now) ? 3 : 2
+  let earned: Level = 1
+  while (earned < HIGHEST_AUTO_LEVEL) {
+    const target = (earned + 1) as PromotedLevel
+    if (!meetsRule(client, stats, cfg.promotion[target], now)) break
+    earned = target
   }
+  const inactive =
+    earned > 1 &&
+    cfg.inactive_days !== null &&
+    stats.lastOperationAt !== null &&
+    daysBetween(stats.lastOperationAt, now) >= cfg.inactive_days
+  const level = (inactive ? earned - 1 : earned) as Level
   let next: NextLevel | null = null
-  if (level < 3) {
-    const target = (level + 1) as 2 | 3
+  if (level < HIGHEST_AUTO_LEVEL) {
+    const target = (level + 1) as PromotedLevel
     const rule = cfg.promotion[target]
     const since = client?.last_incident_at ? daysBetween(client.last_incident_at, now) : null
     next = {
@@ -229,7 +277,7 @@ export function evaluateLevel(
       verified_shortcut: rule.verified_shortcut,
     }
   }
-  return { level, name: cfg.levels[level].name, manual: false, next }
+  return { level, name: cfg.levels[level].name, manual: false, inactive, next }
 }
 
 export function limitsFor(
@@ -246,11 +294,14 @@ export function limitsFor(
 export type LimitCheck =
   | 'blocked'
   | 'unavailable'
+  | 'identity_mismatch'
   | 'below_minimum'
   | 'above_maximum'
   | 'day'
   | 'month'
   | 'open_operations'
+  | 'service_paused'
+  | 'capacity_reached'
 
 export interface Violation {
   check: LimitCheck
@@ -314,6 +365,83 @@ export function findViolation(args: {
   return null
 }
 
+function shareOf(units: bigint, share: number): bigint {
+  return (units * BigInt(Math.round(share * 10_000))) / 10_000n
+}
+
+// Rules over all clients together, against what TuCOPRamp lets the whole
+// integrator move. `alert` asks the caller to warn the team; it never blocks.
+export function findAggregateViolation(args: {
+  service: Service
+  amount: bigint | null
+  level: Level
+  totals: ServiceTotals
+  now: Date
+  cfg?: ClientLevelsConfig
+}): { violation: Violation | null; alert: boolean } {
+  const { service, amount, level, totals, now } = args
+  const agg = (args.cfg ?? getClientLevelsConfig()).aggregate
+  const caps = agg?.integrator[service]
+  if (!agg || !caps) return { violation: null, alert: false }
+  const base = { service, currency: currencyOf(service), level }
+  const periods = periodStarts(now)
+  const dayCap = toUnits(caps.day, service)
+  const monthCap = toUnits(caps.month, service)
+  const wanted = amount ?? 0n
+  const monthAfter = totals.month + wanted
+  const alert = agg.alert_at !== null && monthAfter >= shareOf(monthCap, agg.alert_at)
+
+  if (agg.pause_low_levels_at !== null && level <= agg.pause_levels_up_to) {
+    const pauseAt = shareOf(monthCap, agg.pause_low_levels_at)
+    if (amount === null ? totals.month >= pauseAt : monthAfter > pauseAt) {
+      return {
+        violation: { ...base, check: 'service_paused', limit: null, remaining: '0', resets_at: periods.nextMonth.toISOString() },
+        alert,
+      }
+    }
+  }
+  if (agg.top_level_share !== null && level === TOP_LEVEL) {
+    const monthTop = shareOf(monthCap, agg.top_level_share)
+    const dayTop = shareOf(dayCap, agg.top_level_share)
+    const fmt = (u: bigint) => fromUnits(u, service)
+    if (amount === null ? totals.topMonth >= monthTop : totals.topMonth + wanted > monthTop) {
+      const left = monthTop > totals.topMonth ? monthTop - totals.topMonth : 0n
+      return {
+        violation: { ...base, check: 'capacity_reached', limit: null, remaining: fmt(left), resets_at: periods.nextMonth.toISOString() },
+        alert,
+      }
+    }
+    if (amount === null ? totals.topDay >= dayTop : totals.topDay + wanted > dayTop) {
+      const left = dayTop > totals.topDay ? dayTop - totals.topDay : 0n
+      return {
+        violation: { ...base, check: 'capacity_reached', limit: null, remaining: fmt(left), resets_at: periods.nextDay.toISOString() },
+        alert,
+      }
+    }
+  }
+  return { violation: null, alert }
+}
+
+const alerted = new Set<string>()
+
+function alertOnce(service: Service, totals: ServiceTotals, now: Date): void {
+  const key = `${service}:${periodStarts(now).month.toISOString()}`
+  if (alerted.has(key)) return
+  alerted.add(key)
+  const payload = {
+    event: 'ramp_integrator_capacity_alert',
+    service,
+    month_used: fromUnits(totals.month, service),
+    currency: currencyOf(service),
+  }
+  log.warn(JSON.stringify(payload))
+  Sentry.captureMessage('ramp integrator capacity alert', { level: 'warning', extra: payload })
+}
+
+export function _resetAlertsForTests(): void {
+  alerted.clear()
+}
+
 export interface ClientContext {
   client: ClientRow | null
   level: LevelResult
@@ -324,6 +452,23 @@ export async function loadContext(db: Queryable, clientKey: string, now: Date): 
   return { client, level: evaluateLevel(client, stats, now) }
 }
 
+// True when the wallet already belongs to another document, or the document
+// already used another wallet.
+export async function walletConflict(db: Queryable, clientKey: string, wallet: string): Promise<boolean> {
+  const { rows } = await db.query<{ owner: string | null; others: string }>(
+    `SELECT (SELECT client_key FROM ramp_client_wallets WHERE wallet_address = $2) AS owner,
+            (SELECT count(*) FROM ramp_client_wallets WHERE client_key = $1 AND wallet_address <> $2) AS others`,
+    [clientKey, wallet.toLowerCase()],
+  )
+  const row = rows[0]
+  return (row?.owner != null && row.owner !== clientKey) || Number(row?.others ?? 0) > 0
+}
+
+export interface CheckOptions {
+  // The signing wallet of a P2P request, for the one-wallet-per-document rule.
+  wallet?: string
+}
+
 // Check without writing: P2P quotes, Direct quotes, address creation.
 export async function check(
   db: Queryable,
@@ -331,20 +476,45 @@ export async function check(
   service: Service,
   amount: bigint | null,
   now: Date,
+  opts: CheckOptions = {},
 ): Promise<Violation | null> {
+  const cfg = getClientLevelsConfig()
   const [ctx, usage] = await Promise.all([
     loadContext(db, clientKey, now),
     loadUsage(db, clientKey, service, now),
   ])
-  return findViolation({
+  const level = ctx.level.level
+  const blocked = ctx.client?.blocked === true
+  if (
+    !blocked &&
+    opts.wallet &&
+    level <= cfg.one_wallet_per_document_up_to_level &&
+    (await walletConflict(db, clientKey, opts.wallet))
+  ) {
+    return {
+      check: 'identity_mismatch',
+      service,
+      currency: currencyOf(service),
+      level,
+      limit: null,
+      remaining: null,
+      resets_at: null,
+    }
+  }
+  const violation = findViolation({
     service,
     amount,
-    limits: limitsFor(ctx.client, ctx.level.level, service),
+    limits: limitsFor(ctx.client, level, service, cfg),
     usage,
-    level: ctx.level.level,
-    blocked: ctx.client?.blocked === true,
+    level,
+    blocked,
     now,
   })
+  if (violation || !cfg.aggregate?.integrator[service]) return violation
+  const totals = await loadServiceTotals(db, service, now)
+  const agg = findAggregateViolation({ service, amount, level, totals, now, cfg })
+  if (agg.alert) alertOnce(service, totals, now)
+  return agg.violation
 }
 
 // Check and hold the amount in one step, under a per-client lock, so two
@@ -357,13 +527,14 @@ export async function reserve(
   service: Service,
   amount: bigint,
   now: Date,
+  opts: CheckOptions = {},
 ): Promise<{ ok: true; reservationId: string } | { ok: false; violation: Violation }> {
   const conn: PoolClient = await pool.connect()
   try {
     await conn.query('BEGIN')
     await conn.query('SELECT pg_advisory_xact_lock(hashtext($1))', [clientKey])
     await ensureClient(conn, clientKey)
-    const violation = await check(conn, clientKey, service, amount, now)
+    const violation = await check(conn, clientKey, service, amount, now, opts)
     if (violation) {
       await conn.query('ROLLBACK')
       return { ok: false, violation }
@@ -495,10 +666,13 @@ export interface ClientSummary {
   level: Level
   level_name: string
   manual: boolean
+  inactive: boolean
   blocked: boolean
   next_level: NextLevel | null
   services: Partial<Record<Service, ServiceSummary>>
 }
+
+const NO_STATS: ClientStats = { completed: 0, firstOperationAt: null, lastOperationAt: null }
 
 export async function summarize(
   db: Queryable,
@@ -509,12 +683,12 @@ export async function summarize(
 ): Promise<ClientSummary> {
   const ctx: ClientContext = clientKey
     ? await loadContext(db, clientKey, now)
-    : { client: null, level: evaluateLevel(null, { completed: 0, firstOperationAt: null, lastOperationAt: null }, now) }
+    : { client: null, level: evaluateLevel(null, NO_STATS, now) }
   let level = ctx.level
   if (!ctx.client && opts.verified) {
     level = evaluateLevel(
       { client_key: '', manual_level: null, overrides: null, blocked: false, verified: true, last_incident_at: null },
-      { completed: 0, firstOperationAt: null, lastOperationAt: null },
+      NO_STATS,
       now,
     )
   }
@@ -544,6 +718,7 @@ export async function summarize(
     level: level.level,
     level_name: level.name,
     manual: level.manual,
+    inactive: level.inactive,
     blocked,
     next_level: blocked ? null : level.next,
     services: out,

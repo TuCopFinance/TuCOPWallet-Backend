@@ -97,13 +97,13 @@ function safeEqual(a: string, b: string): boolean {
 
 // POST /api/admin/ramp-clients
 //
-// Support: set a client's level by hand (4 = Comercio), block or unblock it,
+// Support: set a client's level by hand (5 = Comercio, only by hand), block or unblock it,
 // or give it amounts of its own. Same bearer token as the other admin routes.
 // The client is named by its document (hashed here, never stored), by its
 // party id, or by a wallet that already placed a P2P order.
 //
 // Body: { document_type?, document_number? | party_id? | wallet?,
-//         manual_level?: 1-4 | null, blocked?: boolean,
+//         manual_level?: 1-5 | null, blocked?: boolean,
 //         overrides?: { <service>: limits } | null }
 router.post(ADMIN_CLIENTS_PATH, express.json({ limit: '16kb' }), async (req: Request, res: Response) => {
   const expected = env.TX_ADMIN_TOKEN
@@ -132,8 +132,8 @@ router.post(ADMIN_CLIENTS_PATH, express.json({ limit: '16kb' }), async (req: Req
   const params: unknown[] = [key]
   if ('manual_level' in body) {
     const level = body.manual_level
-    if (level !== null && !(typeof level === 'number' && [1, 2, 3, 4].includes(level))) {
-      return res.status(400).json({ error: 'manual_level must be 1-4 or null' })
+    if (level !== null && !(typeof level === 'number' && [1, 2, 3, 4, 5].includes(level))) {
+      return res.status(400).json({ error: 'manual_level must be 1-5 or null' })
     }
     params.push(level)
     sets.push(`manual_level = $${params.length}`)

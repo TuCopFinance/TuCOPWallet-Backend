@@ -1,6 +1,7 @@
 import type { Pool } from 'pg'
 import { env } from '../lib/env'
 import { createLogger } from '../lib/logger'
+import { Sentry } from '../lib/sentry'
 import { ClientLevelsConfigError, toUnits, type Service } from './config'
 import {
   check,
@@ -127,13 +128,14 @@ async function p2pHook(req: HookRequest, route: { service: Service; create: bool
   const client = p2pClient(parseJson(req.body))
   // A body upstream will reject anyway: let it, its error is the useful one.
   if (!client) return {}
+  const header = req.header('X-Wallet-Address')?.trim()
+  const signer = header && /^0x[0-9a-fA-F]{40}$/.test(header) ? header : undefined
   if (!route.create) {
-    const violation = await check(req.db, client.key, route.service, client.amount, req.now)
+    const violation = await check(req.db, client.key, route.service, client.amount, req.now, { wallet: signer })
     return violation ? { reject: limitExceeded(violation) } : {}
   }
-  const held = await reserve(req.db, client.key, route.service, client.amount, req.now)
+  const held = await reserve(req.db, client.key, route.service, client.amount, req.now, { wallet: signer })
   if (!held.ok) return { reject: limitExceeded(held.violation) }
-  const signer = req.header('X-Wallet-Address')?.trim()
   return {
     after: async (up) => {
       const res = up.status >= 200 && up.status < 300 ? parseJson(up.body) : null
@@ -145,7 +147,7 @@ async function p2pHook(req: HookRequest, route: { service: Service; create: bool
       const gross = typeof res?.gross_amount_cop === 'number' ? BigInt(res.gross_amount_cop) : client.amount
       const status = typeof res?.status === 'string' ? res.status : 'CREATED'
       await confirm(req.db, held.reservationId, orderId, gross, status)
-      if (signer && /^0x[0-9a-fA-F]{40}$/.test(signer)) await linkWallet(req.db, signer, client.key)
+      if (signer) await linkWallet(req.db, signer, client.key)
       return null
     },
   }
@@ -250,8 +252,13 @@ export async function limitHookFor(req: HookRequest): Promise<LimitHook> {
     if (req.platformPath) return await directHook(req, req.platformPath)
     return {}
   } catch (err) {
+    // Every ramp order is refused while this lasts, so it must page, not just log.
+    Sentry.captureException(err, {
+      tags: { event: 'tucopramp_client_limits_unavailable', config_error: String(err instanceof ClientLevelsConfigError) },
+      extra: { method: req.method, p2p_path: req.p2pPath, platform_path: req.platformPath },
+    })
     log.warn(
-      `client limits unavailable: ${err instanceof ClientLevelsConfigError ? err.message : err instanceof Error ? err.message : String(err)}`,
+      `client limits unavailable: ${err instanceof Error ? err.message : String(err)}`,
     )
     return { reject: UNAVAILABLE }
   }
@@ -264,6 +271,12 @@ export async function runAfter(hook: LimitHook, upstream: ForwardResult): Promis
   try {
     return await hook.after(upstream)
   } catch (err) {
+    // The operation went through upstream but was not counted, so the client
+    // has more room than they should until support looks.
+    Sentry.captureException(err, {
+      tags: { event: 'tucopramp_client_limits_accounting_failed' },
+      extra: { upstream_status: upstream.status },
+    })
     log.warn(`client limits accounting failed: ${err instanceof Error ? err.message : String(err)}`)
     return null
   }
