@@ -32,6 +32,7 @@ import { startNeeruWarmup } from './hooks-api/neeru/warmup'
 import { getSharedNeeruRpc } from './neeru-indexer/rpc'
 import { startNeeruIndexer } from './neeru-indexer/worker'
 import { startTimelockIndexer } from './neeru-timelock/worker'
+import { startPauseSweep } from './tucopramp-limits/pauses'
 import { resumePendingBackfills } from './transactions-indexer/backfill'
 import { startIndexer } from './transactions-indexer/worker'
 
@@ -169,6 +170,14 @@ async function boot(): Promise<void> {
       rpc: getSharedNeeruRpc(),
       signal: indexerAbort.signal,
     })
+  }
+
+  // Lifts deposit and withdrawal pauses when their window resets (all of them
+  // with the limits flag off) and converts deposits stored in fiat. Only where
+  // this instance talks to TuCOPRamp.
+  const limitsDb = getDb()
+  if (limitsDb && env.TUCOPRAMP_UPSTREAM_URL) {
+    startPauseSweep({ db: limitsDb, enforce: env.RAMP_CLIENT_LIMITS_ENABLED, signal: indexerAbort.signal })
   }
 
   if (process.env.NEERU_TIMELOCK_ENABLED === 'true') {

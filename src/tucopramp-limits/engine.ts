@@ -324,6 +324,8 @@ export interface Violation {
   limit: string | null
   remaining: string | null
   resets_at: string | null
+  // Set when the refusal is a deposit or withdrawal pause.
+  paused_until?: string
 }
 
 export function findViolation(args: {
@@ -534,7 +536,7 @@ export async function check(
 // pg-pool only listens while the client sits idle: unheard, that event would
 // crash the process. The pending query rejects on its own, so the listener
 // only remembers the error, and release() then discards the broken client.
-async function checkout(
+export async function checkout(
   pool: Pick<Pool, 'connect'>,
 ): Promise<{ conn: PoolClient; done: (failed?: unknown) => void }> {
   const conn = await pool.connect()
@@ -825,8 +827,60 @@ export async function clientForResource(db: Queryable, resourceId: string): Prom
   return rows[0]?.client_key ?? null
 }
 
+export type LimitKind = 'hard' | 'soft'
+
+// Money sent to a deposit account or withdrawal address that is already open
+// still goes through upstream, so those limits are soft: they stop new and
+// re-enabled accounts and addresses, and what comes in anyway is counted.
+export function limitKindOf(service: Service): LimitKind {
+  return service === 'withdraw' || service === 'deposit' ? 'soft' : 'hard'
+}
+
+export type PausableService = 'deposit' | 'withdraw'
+
+export function isPausable(service: Service): service is PausableService {
+  return service === 'deposit' || service === 'withdraw'
+}
+
+export interface ActivePause {
+  period: 'day' | 'month'
+  pausedUntil: Date
+}
+
+export async function loadActivePause(
+  db: Queryable,
+  clientKey: string,
+  service: PausableService,
+  now: Date,
+): Promise<ActivePause | null> {
+  const { rows } = await db.query<{ period: 'day' | 'month'; paused_until: Date }>(
+    `SELECT period, paused_until FROM ramp_client_pauses
+      WHERE client_key = $1 AND service = $2 AND lifted_at IS NULL AND paused_until > $3`,
+    [clientKey, service, now],
+  )
+  const row = rows[0]
+  return row ? { period: row.period, pausedUntil: row.paused_until } : null
+}
+
+export function pauseViolation(service: PausableService, level: Level, pause: ActivePause): Violation {
+  const until = pause.pausedUntil.toISOString()
+  return {
+    check: pause.period,
+    service,
+    currency: currencyOf(service),
+    level,
+    limit: null,
+    remaining: '0',
+    resets_at: until,
+    paused_until: until,
+  }
+}
+
 export interface ServiceSummary {
   currency: 'COP' | 'USDC'
+  limit_kind: LimitKind
+  // Deposit and withdraw only: when the pause ends, null when not paused.
+  paused_until?: string | null
   available: boolean
   min_per_operation: string | null
   max_per_operation: string | null
@@ -874,8 +928,11 @@ export async function summarize(
       const l = toUnits(limit, service)
       return { limit, used: fromUnits(used, service), remaining: fromUnits(l > used ? l - used : 0n, service) }
     }
+    const pause = clientKey && isPausable(service) ? await loadActivePause(db, clientKey, service, now) : null
     out[service] = {
       currency: currencyOf(service),
+      limit_kind: limitKindOf(service),
+      ...(isPausable(service) ? { paused_until: pause ? pause.pausedUntil.toISOString() : null } : {}),
       available: limits !== null,
       min_per_operation: limits?.min_per_operation ?? null,
       max_per_operation: limits?.max_per_operation ?? null,

@@ -23,6 +23,7 @@ import { tucoprampWebhookEventsTotal } from '../lib/metrics'
 import { Sentry } from '../lib/sentry'
 import { toUnits } from '../tucopramp-limits/config'
 import { describeError, recordDeadLetter } from '../tucopramp-limits/dead-letters'
+import { schedulePause } from '../tucopramp-limits/pauses'
 import { accountBestEffort } from '../tucopramp-limits/report'
 import {
   convertPendingFiat,
@@ -52,6 +53,13 @@ const MAX_BODY_BYTES = 10 * 1024 * 1024
 type Db = Pick<Pool, 'query'>
 type Data = Record<string, unknown>
 
+// The client and service a notice charged, so a used-up limit can pause them
+// once the transaction committed.
+interface Charged {
+  clientKey: string
+  service: 'deposit' | 'withdraw'
+}
+
 function str(source: Data, key: string): string | null {
   const value = source[key]
   return typeof value === 'string' && value.trim().length > 0 ? value : null
@@ -75,7 +83,7 @@ function money(value: unknown): { amount: string; asset: string | null } | null 
   return null
 }
 
-async function onOperationUpdated(db: Db, data: Data): Promise<void> {
+async function onOperationUpdated(db: Db, data: Data): Promise<Charged | void> {
   const id = str(data, 'operation_id')
   const status = str(data, 'status')
   const at = date(str(data, 'updated_at'))
@@ -83,7 +91,7 @@ async function onOperationUpdated(db: Db, data: Data): Promise<void> {
   await updateOperationStatus(db, id, status, at)
 }
 
-async function onWithdrawDrained(db: Db, data: Data): Promise<void> {
+async function onWithdrawDrained(db: Db, data: Data): Promise<Charged | void> {
   const withdrawalId = str(data, 'withdrawal_id')
   const payoutId = str(data, 'payout_id')
   const status = str(data, 'status')
@@ -103,9 +111,10 @@ async function onWithdrawDrained(db: Db, data: Data): Promise<void> {
   // Already recorded by an earlier notice for the same payout: move its status.
   const updatedAt = date(str(data, 'updated_at')) ?? date(str(data, 'created_at'))
   if (updatedAt) await updateOperationStatus(db, payoutId, status, updatedAt)
+  return { clientKey, service: 'withdraw' }
 }
 
-async function onDepositReceived(db: Db, data: Data, pre: Prefetched): Promise<void> {
+async function onDepositReceived(db: Db, data: Data, pre: Prefetched): Promise<Charged | void> {
   const depositId = str(data, 'deposit_id')
   const eventId = str(data, 'event_id')
   if (!depositId || !eventId) return
@@ -123,7 +132,7 @@ async function onDepositReceived(db: Db, data: Data, pre: Prefetched): Promise<v
       at,
       statusAt: at,
     })
-    return
+    return { clientKey, service: 'deposit' }
   }
   if (amount && isFiat(amount.asset)) {
     // Limits are in USDC. Without a rate right now the fiat amount is kept
@@ -146,7 +155,7 @@ async function onDepositReceived(db: Db, data: Data, pre: Prefetched): Promise<v
         JSON.stringify({ event: 'tucopramp_client_limits_deposit_unconverted', event_id: eventId, currency }),
       )
     }
-    return
+    return { clientKey, service: 'deposit' }
   }
   log.warn(
     JSON.stringify({
@@ -160,7 +169,7 @@ async function onDepositReceived(db: Db, data: Data, pre: Prefetched): Promise<v
 
 const BAD_KYC = ['suspended', 'rejected']
 
-async function onPartyUpdated(db: Db, data: Data): Promise<void> {
+async function onPartyUpdated(db: Db, data: Data): Promise<Charged | void> {
   const partyId = str(data, 'party_id')
   if (!partyId) return
   const key = partyClientKey(partyId)
@@ -191,7 +200,7 @@ async function prefetch(type: string, data: Data): Promise<Prefetched> {
   return { rate: await fiatPerUsdc(amount.asset.toUpperCase()) }
 }
 
-const HANDLERS: Record<string, (db: Db, data: Data, pre: Prefetched) => Promise<void>> = {
+const HANDLERS: Record<string, (db: Db, data: Data, pre: Prefetched) => Promise<Charged | void>> = {
   'operation.updated': onOperationUpdated,
   'withdraw.drained': onWithdrawDrained,
   'deposit.received': onDepositReceived,
@@ -280,6 +289,7 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
   // the receipt.
   const pre = await prefetch(type, data as Data)
   let inserted: boolean
+  let charged = null as Charged | null
   try {
     const store = async (q: Db): Promise<boolean> => {
       const result = await q.query(
@@ -290,7 +300,7 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
       )
       const stored = (result.rowCount ?? 0) > 0
       if (stored) {
-        if (env.RAMP_CLIENT_LIMITS_ENABLED) await handler(q, data as Data, pre)
+        if (env.RAMP_CLIENT_LIMITS_ENABLED) charged = (await handler(q, data as Data, pre)) || null
         else await accountBestEffort(q, () => handler(q, data as Data, pre), { source: 'direct', type })
       }
       return stored
@@ -325,6 +335,9 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
     }),
   )
   tucoprampWebhookEventsTotal.inc({ type, outcome: inserted ? 'stored' : 'duplicate' })
+
+  // Pausing calls upstream: it runs after the receipt, never delays it.
+  if (charged) schedulePause(db, charged.clientKey, charged.service)
 
   return res.status(200).json({ received: true })
 })

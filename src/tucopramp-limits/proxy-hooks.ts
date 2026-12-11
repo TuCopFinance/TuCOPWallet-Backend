@@ -6,8 +6,12 @@ import { Sentry } from '../lib/sentry'
 import { ClientLevelsConfigError, toUnits, type Service } from './config'
 import {
   check,
+  clientForResource,
   confirm,
   ensureClient,
+  loadActivePause,
+  loadContext,
+  pauseViolation,
   linkResource,
   keepUnconfirmed,
   linkWallet,
@@ -82,6 +86,7 @@ export function limitExceeded(v: Violation): HookResponse {
       limit: v.limit,
       remaining: v.remaining,
       resets_at: v.resets_at,
+      ...(v.paused_until ? { paused_until: v.paused_until } : {}),
     },
   }
 }
@@ -200,7 +205,25 @@ async function partyKey(req: HookRequest): Promise<string | null | HookResponse>
   return key
 }
 
+const REACTIVATE = /^\/deposits\/([^/]+)\/reactivate$/
+
+// Turning a deposit account back on while its client is paused would undo the
+// pause. The account's owner is known from when it was made, so the session is
+// not looked up.
+async function reactivateHook(req: HookRequest, resourceId: string): Promise<LimitHook> {
+  const key = await clientForResource(req.db, resourceId)
+  if (!key) return {}
+  const pause = await loadActivePause(req.db, key, 'deposit', req.now)
+  if (pause) {
+    const ctx = await loadContext(req.db, key, req.now)
+    return { reject: limitExceeded(pauseViolation('deposit', ctx.level.level, pause)) }
+  }
+  return {}
+}
+
 async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
+  const reactivate = REACTIVATE.exec(path)
+  if (reactivate) return reactivateHook(req, decodeURIComponent(reactivate[1]!))
   const isQuote = path === '/quotes'
   const isPayment = path === '/payments'
   const isWithdrawal = path === '/withdrawals'
@@ -266,7 +289,12 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
   // Withdrawal and deposit addresses carry no amount: the money that moves
   // through them is charged from the webhooks. What we can stop is a new or
   // re-enabled address once the client has nothing left this day or month.
-  const service: Service = isWithdrawal ? 'withdraw' : 'deposit'
+  const service = isWithdrawal ? ('withdraw' as const) : ('deposit' as const)
+  const pause = await loadActivePause(req.db, key, service, req.now)
+  if (pause) {
+    const ctx = await loadContext(req.db, key, req.now)
+    return { reject: limitExceeded(pauseViolation(service, ctx.level.level, pause)) }
+  }
   const violation = await check(req.db, key, service, null, req.now)
   if (violation) return { reject: limitExceeded(violation) }
   return {

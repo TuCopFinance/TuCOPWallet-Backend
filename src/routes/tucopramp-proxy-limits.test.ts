@@ -21,6 +21,9 @@ const engine = {
   linkWallet: jest.fn(),
   linkResource: jest.fn(),
   summarize: jest.fn(),
+  loadActivePause: jest.fn(),
+  loadContext: jest.fn(),
+  clientForResource: jest.fn(),
 }
 jest.mock('../tucopramp-limits/engine', () => {
   const actual = jest.requireActual('../tucopramp-limits/engine')
@@ -35,6 +38,9 @@ jest.mock('../tucopramp-limits/engine', () => {
     linkWallet: (...a: unknown[]) => engine.linkWallet(...a),
     linkResource: (...a: unknown[]) => engine.linkResource(...a),
     summarize: (...a: unknown[]) => engine.summarize(...a),
+    loadActivePause: (...a: unknown[]) => engine.loadActivePause(...a),
+    loadContext: (...a: unknown[]) => engine.loadContext(...a),
+    clientForResource: (...a: unknown[]) => engine.clientForResource(...a),
   }
 })
 
@@ -117,6 +123,9 @@ beforeEach(() => {
   for (const fn of Object.values(engine)) fn.mockReset()
   engine.check.mockResolvedValue(null)
   engine.reserve.mockResolvedValue({ ok: true, reservationId: 'pending:1' })
+  engine.loadActivePause.mockResolvedValue(null)
+  engine.clientForResource.mockResolvedValue(null)
+  engine.loadContext.mockResolvedValue({ client: null, level: { level: 2 } })
   _resetPartyCacheForTests()
   _resetQuotesForTests()
   _resetReportsForTests()
@@ -427,6 +436,69 @@ describe('Direct addresses', () => {
     expect(res.status).toBe(201)
     expect(engine.linkResource).toHaveBeenCalledWith(expect.anything(), 'dep_1', 'party:pty_1', 'deposit')
     expect(calls.at(-1)?.url).toBe('https://api.ramp.tucop.xyz/direct/deposits')
+  })
+
+  const PAUSE = { period: 'month', pausedUntil: new Date('2027-01-01T05:00:00.000Z') }
+
+  it.each([
+    ['/api/tucopramp/deposits', 'deposit'],
+    ['/api/tucopramp/ramp/withdrawals', 'withdraw'],
+  ])('refuses %s while the client is paused, with paused_until', async (path, service) => {
+    engine.loadActivePause.mockResolvedValue(PAUSE)
+    const res = await request(app)
+      .post(path)
+      .set('X-TuCOPRamp-Party-Session', 'tps_1')
+      .set('Content-Type', 'application/json')
+      .send('{}')
+    expect(res.status).toBe(409)
+    expect(res.body).toMatchObject({
+      code: 'client_limit_exceeded',
+      check: 'month',
+      service,
+      currency: 'USDC',
+      level: 2,
+      remaining: '0',
+      resets_at: '2027-01-01T05:00:00.000Z',
+      paused_until: '2027-01-01T05:00:00.000Z',
+    })
+    expect(engine.loadActivePause.mock.calls[0].slice(1, 3)).toEqual(['party:pty_1', service])
+    expect(engine.check).not.toHaveBeenCalled()
+    expect(calls.some((c) => !c.url.endsWith('/direct/sessions/current'))).toBe(false)
+  })
+
+  it('refuses to turn a deposit account back on while its owner is paused', async () => {
+    engine.clientForResource.mockResolvedValue('party:pty_9')
+    engine.loadActivePause.mockResolvedValue(PAUSE)
+    const res = await request(app)
+      .post('/api/tucopramp/deposits/dep_9/reactivate')
+      .set('X-TuCOPRamp-Party-Session', 'tps_1')
+      .send()
+    expect(res.status).toBe(409)
+    expect(res.body).toMatchObject({ code: 'client_limit_exceeded', service: 'deposit', paused_until: '2027-01-01T05:00:00.000Z' })
+    expect(engine.clientForResource.mock.calls[0][1]).toBe('dep_9')
+    expect(calls).toHaveLength(0)
+  })
+
+  it('lets a reactivation through when not paused', async () => {
+    engine.clientForResource.mockResolvedValue('party:pty_9')
+    upstream = { status: 200, body: { id: 'dep_9', status: 'active' } }
+    const res = await request(app)
+      .post('/api/tucopramp/deposits/dep_9/reactivate')
+      .set('X-TuCOPRamp-Party-Session', 'tps_1')
+      .send()
+    expect(res.status).toBe(200)
+    expect(calls.at(-1)?.url).toBe('https://api.ramp.tucop.xyz/direct/deposits/dep_9/reactivate')
+    expect(engine.loadActivePause.mock.calls[0].slice(1, 3)).toEqual(['party:pty_9', 'deposit'])
+  })
+
+  it('leaves the reactivation of an account it does not know to upstream', async () => {
+    upstream = { status: 200, body: { id: 'dep_x', status: 'active' } }
+    const res = await request(app)
+      .post('/api/tucopramp/deposits/dep_x/reactivate')
+      .set('X-TuCOPRamp-Party-Session', 'tps_1')
+      .send()
+    expect(res.status).toBe(200)
+    expect(engine.loadActivePause).not.toHaveBeenCalled()
   })
 })
 
