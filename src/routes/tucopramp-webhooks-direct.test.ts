@@ -163,12 +163,11 @@ describe('POST /api/tucopramp/webhooks/direct accounting', () => {
     expect(mockEngine.updateOperationStatus).not.toHaveBeenCalled()
   })
 
-  it('does no accounting while client limits are off', async () => {
+  it('still accounts while client limits are off', async () => {
     setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
     const res = await post(envelope('operation.updated', OPERATION))
     expect(res.status).toBe(200)
-    expect(mockQuery).toHaveBeenCalledTimes(1)
-    expect(mockEngine.updateOperationStatus).not.toHaveBeenCalled()
+    expect(mockEngine.updateOperationStatus).toHaveBeenCalledTimes(1)
   })
 
   it('asks for a retry when accounting hits a transient database error', async () => {

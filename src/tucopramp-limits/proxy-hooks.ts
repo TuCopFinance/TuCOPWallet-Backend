@@ -278,6 +278,47 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
   }
 }
 
+function recordingFailed(err: unknown, service: Service): void {
+  Sentry.captureException(err, {
+    tags: { event: 'tucopramp_client_limits_recording_failed', service },
+  })
+  log.warn(`client limits recording failed (${service}): ${err instanceof Error ? err.message : String(err)}`)
+}
+
+// With the flag off nothing is refused, but who owns each new withdrawal or
+// deposit address is still recorded, so turning limits on later finds every
+// address made meanwhile. A failure here is reported and ignored: the call
+// always goes out and its answer is never changed.
+export async function recordHookFor(req: HookRequest): Promise<LimitHook> {
+  if (req.method !== 'POST') return {}
+  const path = req.platformPath
+  if (path !== '/withdrawals' && path !== '/deposits') return {}
+  const service: Service = path === '/withdrawals' ? 'withdraw' : 'deposit'
+  let key: string | null
+  try {
+    const found = await partyKey(req)
+    key = typeof found === 'string' ? found : null
+  } catch (err) {
+    recordingFailed(err, service)
+    return {}
+  }
+  if (!key) return {}
+  const owner = key
+  return {
+    after: async (up) => {
+      if (up.status !== 200 && up.status !== 201) return null
+      const res = parseJson(up.body)
+      if (typeof res?.id !== 'string') return null
+      try {
+        await linkResource(req.db, res.id, owner, service)
+      } catch (err) {
+        recordingFailed(err, service)
+      }
+      return null
+    },
+  }
+}
+
 // Fails closed: when the limits cannot be checked, the call does not go out.
 export async function limitHookFor(req: HookRequest): Promise<LimitHook> {
   if (req.method !== 'POST') return {}

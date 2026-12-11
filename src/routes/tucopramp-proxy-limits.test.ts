@@ -162,6 +162,43 @@ describe('limits off', () => {
     expect(engine.reserve).not.toHaveBeenCalled()
     expect(calls).toHaveLength(1)
   })
+
+  function newDeposit() {
+    return request(app)
+      .post('/api/tucopramp/deposits')
+      .set('X-TuCOPRamp-Party-Session', 'tps_1')
+      .set('Content-Type', 'application/json')
+      .send(JSON.stringify({ chain: 'celo', wallet_address: WALLET, currency: 'COP' }))
+  }
+
+  it('still records who owns a new deposit address, without checking limits', async () => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
+    upstream = { status: 201, body: { id: 'dep_9', status: 'active' } }
+    const res = await newDeposit()
+    expect(res.status).toBe(201)
+    expect(engine.check).not.toHaveBeenCalled()
+    expect(engine.linkResource).toHaveBeenCalledWith(expect.anything(), 'dep_9', 'party:pty_1', 'deposit')
+  })
+
+  it('forwards untouched when recording fails', async () => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
+    engine.ensureClient.mockRejectedValueOnce(new Error('db down'))
+    upstream = { status: 201, body: { id: 'dep_9', status: 'active' } }
+    const res = await newDeposit()
+    expect(res.status).toBe(201)
+    expect(res.body.id).toBe('dep_9')
+    expect(engine.linkResource).not.toHaveBeenCalled()
+  })
+
+  it('answers the upstream result when only the ownership write fails', async () => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
+    engine.linkResource.mockRejectedValueOnce(new Error('db down'))
+    upstream = { status: 201, body: { id: 'dep_9', status: 'active' } }
+    const res = await newDeposit()
+    expect(res.status).toBe(201)
+    expect(res.body.id).toBe('dep_9')
+    expect(mockCaptureException).toHaveBeenCalled()
+  })
 })
 
 describe('P2P orders', () => {

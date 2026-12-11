@@ -492,23 +492,16 @@ describe('POST /api/tucopramp/webhooks/p2p client limits accounting', () => {
     expect(mockUpdateOperationStatus.mock.calls[0]![0]).toEqual({ query: mockQuery })
   })
 
-  it('does not open a transaction while client limits are off', async () => {
+  it('still accounts in one transaction while client limits are off', async () => {
     setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
     const body = orderEnvelope({ status: 'COMPLETED' })
     await post(body, signedHeaders(body))
-    expect(mockWithTransaction).not.toHaveBeenCalled()
-    expect(mockQuery).toHaveBeenCalledTimes(1)
+    expect(mockWithTransaction).toHaveBeenCalledTimes(1)
+    expect(mockUpdateOperationStatus).toHaveBeenCalledTimes(1)
   })
 
   it('does nothing for a duplicate delivery', async () => {
     mockQuery.mockResolvedValueOnce({ rowCount: 0, rows: [] })
-    const body = orderEnvelope({ status: 'REJECTED' })
-    await post(body, signedHeaders(body))
-    expect(mockUpdateOperationStatus).not.toHaveBeenCalled()
-  })
-
-  it('does nothing while client limits are off', async () => {
-    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
     const body = orderEnvelope({ status: 'REJECTED' })
     await post(body, signedHeaders(body))
     expect(mockUpdateOperationStatus).not.toHaveBeenCalled()

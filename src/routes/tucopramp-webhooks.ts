@@ -60,7 +60,7 @@ import { env } from '../lib/env'
 import { createLogger } from '../lib/logger'
 import { tucoprampWebhookEventsTotal } from '../lib/metrics'
 import { Sentry } from '../lib/sentry'
-import { recordDeadLetter } from '../tucopramp-limits/dead-letters'
+import { describeError, recordDeadLetter } from '../tucopramp-limits/dead-letters'
 import { updateOperationStatus, withTransaction } from '../tucopramp-limits/engine'
 
 const log = createLogger('routes:tucopramp-webhooks')
@@ -210,10 +210,10 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
     return res.status(503).json({ code: 'webhook_storage_unavailable' })
   }
 
-  // With client limits on, the receipt and the accounting commit together: a
-  // receipt stored without its accounting would turn upstream's retry into a
-  // duplicate and lose the status for good.
-  const accounting = env.RAMP_CLIENT_LIMITS_ENABLED
+  // The receipt and the accounting commit together, flag on or off: a receipt
+  // stored without its accounting would turn upstream's retry into a
+  // duplicate and lose the status for good. With the flag off the accounting is
+  // still kept, so turning limits on finds the usage already counted.
   let inserted: boolean
   try {
     const store = async (q: Pick<typeof db, 'query'>): Promise<boolean> => {
@@ -225,12 +225,12 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
         [externalRef, update.orderId, update.kind, update.status, update.updatedAt],
       )
       const stored = (result.rowCount ?? 0) > 0
-      if (stored && accounting) {
+      if (stored) {
         await updateOperationStatus(q, update.orderId, update.status, new Date(update.updatedAt))
       }
       return stored
     }
-    inserted = accounting ? await withTransaction(db, store) : await store(db)
+    inserted = await withTransaction(db, store)
   } catch (err) {
     // Nothing was recorded. A retry helps only when the database itself
     // failed; any other error would fail the same way forever, so it is
@@ -242,7 +242,7 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
     })
     log.error(
       `webhook persist failed for ${update.orderId} (transient=${transient}): ${
-        err instanceof Error ? err.message : String(err)
+        describeError(err)
       }`,
     )
     if (transient) return res.status(503).json({ code: 'webhook_storage_unavailable' })

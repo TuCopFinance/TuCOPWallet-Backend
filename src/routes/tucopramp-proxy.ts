@@ -79,6 +79,7 @@ import { createLogger } from "../lib/logger";
 import { Sentry } from "../lib/sentry";
 import {
   limitHookFor,
+  recordHookFor,
   runAfter,
   type LimitHook,
 } from "../tucopramp-limits/proxy-hooks";
@@ -528,10 +529,27 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     forwardHeaders.set("X-TuCOPRamp-Client-IP", clientIp);
   }
 
-  // Per-client levels (src/tucopramp-limits). Off unless the flag is on; when
-  // on and the limits cannot be checked, the call does not go out.
+  // Per-client levels (src/tucopramp-limits). Enforced only with the flag on;
+  // when on and the limits cannot be checked, the call does not go out. With
+  // it off, address ownership is still recorded, best effort.
   let limitHook: LimitHook = {};
-  if (env.RAMP_CLIENT_LIMITS_ENABLED) {
+  if (!env.RAMP_CLIENT_LIMITS_ENABLED) {
+    const db = getDb();
+    if (db) {
+      limitHook = await recordHookFor({
+        method,
+        p2pPath: null,
+        platformPath: platformMatch,
+        rawPath: upstreamPath,
+        body: rawBody,
+        header: (name) => req.header(name),
+        upstream: cfg.upstream,
+        consumerKey: cfg.key,
+        db,
+        now: new Date(),
+      });
+    }
+  } else {
     const db = getDb();
     if (!db) {
       return res.status(503).json({ code: "client_limits_unavailable" });
