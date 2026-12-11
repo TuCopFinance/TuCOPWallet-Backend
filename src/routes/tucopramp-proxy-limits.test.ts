@@ -505,9 +505,35 @@ describe('Direct pay', () => {
       25_100_000n,
       'awaiting_funds',
       null,
+      null,
     )
     // One session lookup for both calls.
     expect(calls.filter((c) => c.url.endsWith('/sessions/current'))).toHaveLength(1)
+  })
+
+  it("keeps the payout's peso amount for the history, from the payment or else the quote", async () => {
+    upstream = {
+      status: 201,
+      body: {
+        id: 'qte_1',
+        total_amount: { amount: '25.10', asset: 'USDC' },
+        destination_amount: { amount: '100000.00', asset: 'COP' },
+      },
+    }
+    expect((await quote()).status).toBe(201)
+    upstream = { status: 201, body: { id: 'op_1', status: 'awaiting_funds', deposit: { amount: '25.10' } } }
+    expect((await pay()).status).toBe(201)
+    expect(engine.confirm.mock.calls[0][6]).toEqual({ amount: '100000.00', currency: 'COP' })
+
+    engine.confirm.mockClear()
+    upstream = { status: 201, body: { id: 'qte_2', total_amount: { amount: '5.00', asset: 'USDC' } } }
+    expect((await quote()).status).toBe(201)
+    upstream = {
+      status: 201,
+      body: { id: 'op_2', status: 'awaiting_funds', destination_amount: { amount: '20000', asset: 'COP' } },
+    }
+    expect((await pay('qte_2')).status).toBe(201)
+    expect(engine.confirm.mock.calls[0][6]).toEqual({ amount: '20000', currency: 'COP' })
   })
 
   it('refuses a payment on a quote this backend did not answer', async () => {
@@ -855,5 +881,110 @@ describe('POST /api/admin/ramp-clients', () => {
     expect(engine.ensureClient).toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/^doc:/), {
       verified: false,
     })
+  })
+})
+
+describe('GET /api/tucopramp/client-payments', () => {
+  const ROW = {
+    operation_id: 'op_2',
+    created_us: '1765466400000000',
+    created_at: new Date('2026-12-11T15:20:00.000Z'),
+    status: 'completed',
+    status_at: new Date('2026-12-11T15:25:00.000Z'),
+    amount_units: '12340000',
+    amount_cop: '50000.00',
+  }
+
+  function list(query = '', token: string | null = 'tps_1') {
+    const r = request(app).get(`/api/tucopramp/client-payments${query}`)
+    return token === null ? r : r.set('X-TuCOPRamp-Party-Session', token)
+  }
+
+  it("lists the party's payments without forwarding the call", async () => {
+    mockDbQuery.mockResolvedValue({ rows: [ROW, { ...ROW, operation_id: 'op_1', status_at: null, amount_cop: null }] })
+    const res = await list()
+    expect(res.status).toBe(200)
+    expect(res.headers['cache-control']).toBe('no-store')
+    expect(res.body).toEqual({
+      items: [
+        {
+          id: 'op_2',
+          created_at: '2026-12-11T15:20:00.000Z',
+          status: 'completed',
+          status_at: '2026-12-11T15:25:00.000Z',
+          amount_usdc: '12.34',
+          amount_cop: '50000.00',
+        },
+        {
+          id: 'op_1',
+          created_at: '2026-12-11T15:20:00.000Z',
+          status: 'completed',
+          status_at: null,
+          amount_usdc: '12.34',
+          amount_cop: null,
+        },
+      ],
+      next_cursor: null,
+    })
+    const [sql, params] = mockDbQuery.mock.calls[0] as [string, unknown[]]
+    expect(sql).toContain("service = 'pay'")
+    expect(params).toEqual(['party:pty_1', 21])
+    expect(calls.map((c) => c.url)).toEqual(['https://api.ramp.tucop.xyz/direct/sessions/current'])
+  })
+
+  it('pages with an opaque cursor', async () => {
+    mockDbQuery.mockResolvedValue({ rows: [ROW, { ...ROW, operation_id: 'op_1' }] })
+    const first = await list('?limit=1')
+    expect(first.body.items).toHaveLength(1)
+    expect(typeof first.body.next_cursor).toBe('string')
+    mockDbQuery.mockClear()
+    mockDbQuery.mockResolvedValue({ rows: [] })
+    const next = await list(`?limit=1&before=${first.body.next_cursor}`)
+    expect(next.status).toBe(200)
+    expect((mockDbQuery.mock.calls[0] as [string, unknown[]])[1]).toEqual(['party:pty_1', 2, ROW.created_us, 'op_2'])
+  })
+
+  it('answers with the limits flag off', async () => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
+    expect((await list()).status).toBe(200)
+  })
+
+  it('needs a party session, and a live one', async () => {
+    const none = await list('', null)
+    expect(none.status).toBe(401)
+    expect(none.body.code).toBe('party_session_required')
+    session = { status: 401, body: { code: 'session_invalid' } }
+    const dead = await list()
+    expect(dead.status).toBe(401)
+    expect(dead.body.code).toBe('party_session_invalid')
+    expect(mockDbQuery).not.toHaveBeenCalled()
+  })
+
+  it('is empty for a session without a party yet', async () => {
+    session = { status: 200, body: { party_id: null } }
+    const res = await list()
+    expect(res.body).toEqual({ items: [], next_cursor: null })
+    expect(mockDbQuery).not.toHaveBeenCalled()
+  })
+
+  it('refuses a bad limit or cursor', async () => {
+    for (const q of ['?limit=0', '?limit=51', '?limit=abc', '?limit=1&limit=2']) {
+      const res = await list(q)
+      expect(res.status).toBe(400)
+      expect(res.body.code).toBe('invalid_limit')
+    }
+    for (const c of ['x', Buffer.from('1:op;drop').toString('base64url'), '%2e%2e']) {
+      const res = await list(`?before=${c}`)
+      expect(res.status).toBe(400)
+      expect(res.body.code).toBe('invalid_cursor')
+    }
+    expect(calls).toHaveLength(0)
+  })
+
+  it('says unavailable with a request id when the database fails', async () => {
+    mockDbQuery.mockRejectedValue(new Error('connection lost'))
+    const res = await list()
+    expect(res.status).toBe(503)
+    expect(res.body).toMatchObject({ code: 'client_payments_unavailable', retryable: true })
   })
 })

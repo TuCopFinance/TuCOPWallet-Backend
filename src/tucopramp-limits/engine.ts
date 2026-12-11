@@ -694,6 +694,9 @@ export async function reserve(
 // statusAt is upstream's time for `status`, when the answer carries one. It
 // is never our clock: a webhook stamped a moment before we got here must
 // still be able to move the status.
+// fiat is what the payout delivers (a pay quote's destination amount), kept
+// for the payment history. fx_rate is filled from it so the fiat conversion
+// sweep, which only looks for a missing rate, never rewrites amount_units.
 export async function confirm(
   db: Queryable,
   reservationId: string,
@@ -701,12 +704,18 @@ export async function confirm(
   amount: bigint,
   status: string,
   statusAt: Date | null = null,
+  fiat: { amount: string; currency: string } | null = null,
 ): Promise<void> {
+  const withFiat = fiat !== null && amount > 0n
   await db.query(
     `UPDATE ramp_client_operations
         SET operation_id = $2, amount_units = $3, status = $4, status_at = $5
+            ${withFiat ? `, fiat_amount = $6::numeric, fiat_currency = $7,
+              fx_rate = $6::numeric * 1000000 / $8::numeric, fx_rate_at = now()` : ''}
       WHERE operation_id = $1`,
-    [reservationId, operationId, amount.toString(), status, statusAt],
+    withFiat
+      ? [reservationId, operationId, amount.toString(), status, statusAt, fiat.amount, fiat.currency, amount.toString()]
+      : [reservationId, operationId, amount.toString(), status, statusAt],
   )
   if (COMPLETED_STATUSES.includes(status)) await proveWallet(db, operationId, statusAt)
   await applyPendingStatus(db, operationId)
