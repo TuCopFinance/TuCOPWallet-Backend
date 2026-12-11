@@ -1,6 +1,9 @@
 import { createHash } from "crypto";
+import http from "http";
+import type { AddressInfo } from "net";
 import request from "supertest";
 import { _resetParsedEnvForTests } from "../lib/env";
+import { hasUnsafePathSegment } from "./tucopramp-proxy";
 
 const REAL_FETCH = global.fetch;
 
@@ -881,5 +884,113 @@ describe("GET /document-types", () => {
     expect(res.status).toBe(200);
     expect(res.headers["cache-control"]).toBe("public, max-age=3600");
     expect(res.headers["etag"]).toBe('W/"doctypes-1"');
+  });
+});
+
+describe("dot segments and encoded characters (path traversal)", () => {
+  const ID = "00000000-0000-0000-0000-000000000000";
+
+  // supertest resolves dot segments on its side before sending, so these go
+  // out through a bare http.request, which writes the path as given.
+  async function raw(
+    method: string,
+    path: string,
+    headers: Record<string, string> = {},
+  ): Promise<{ status: number; body: { code?: string } }> {
+    const server = app.listen(0);
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const { port } = server.address() as AddressInfo;
+    try {
+      return await new Promise((resolve, reject) => {
+        const body = method === "POST" ? "{}" : undefined;
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port,
+            method,
+            path,
+            headers: body
+              ? { ...headers, "Content-Type": "application/json" }
+              : headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () => {
+              let parsed: { code?: string } = {};
+              try {
+                parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+                  code?: string;
+                };
+              } catch {
+                parsed = {};
+              }
+              resolve({ status: res.statusCode ?? 0, body: parsed });
+            });
+          },
+        );
+        req.on("error", reject);
+        req.end(body);
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  it.each([
+    "/sessions/%2e%2e/parties/x",
+    "/sessions/%2E%2E/parties/x",
+    "/sessions/.%2e/parties/x",
+    "/sessions/../parties/x",
+    "/./parties/x",
+    "/sessions/a%2f..%2fparties",
+    "/sessions/a%5c..%5cparties",
+    "/sessions/a\\..\\parties",
+    "/p2p/onramp/%6frders",
+    "/sessions/p%61rties",
+    "/sessions/a b",
+  ])("flags %s", (path) => {
+    expect(hasUnsafePathSegment(path)).toBe(true);
+  });
+
+  it.each(["/parties/x", "/p2p/onramp/orders", "/withdrawals/wdr_1", "/quotes/x..y"])(
+    "leaves %s alone",
+    (path) => {
+      expect(hasUnsafePathSegment(path)).toBe(false);
+    },
+  );
+
+  it.each([
+    ["GET", `/sessions/%2e%2e/parties/${ID}`],
+    ["GET", `/sessions/%2E%2E/parties/${ID}`],
+    ["GET", `/sessions/../parties/${ID}`],
+    ["GET", `/sessions/a%2f..%2fparties/${ID}`],
+    ["GET", `/sessions/a%5c..%5cparties/${ID}`],
+    ["GET", `/sessions/a\\..\\parties/${ID}`],
+    ["GET", "/p2p/x/%2e%2e/onramp/orders"],
+    ["GET", "/p2p/onramp/%6frders"],
+    ["POST", "/p2p/onramp/%6frders"],
+    ["GET", `/sessions/p%61rties/${ID}`],
+  ])("%s %s is refused before upstream", async (method, path) => {
+    const res = await raw(method, `/api/tucopramp${path}`);
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("invalid_path");
+    expect(captured).toHaveLength(0);
+  });
+
+  it("forwards a wallet route with a query string byte-identically", async () => {
+    const res = await raw("GET", "/api/tucopramp/p2p/orders?type=onramp&limit=10");
+    expect(res.status).toBe(200);
+    expect(captured[0]!.url).toBe(
+      "https://api.ramp.tucop.xyz/p2p/orders?type=onramp&limit=10",
+    );
+  });
+
+  it("still forwards a party route with a session", async () => {
+    const res = await raw("GET", `/api/tucopramp/parties/${ID}`, {
+      "X-TuCOPRamp-Party-Session": "tps_1",
+    });
+    expect(res.status).toBe(200);
+    expect(captured[0]!.url).toBe(`https://api.ramp.tucop.xyz/parties/${ID}`);
   });
 });
