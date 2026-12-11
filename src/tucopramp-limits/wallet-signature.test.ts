@@ -74,3 +74,33 @@ describe('verifyWalletRequest', () => {
     expect(await verify(h)).toEqual({ ok: false, code: 'signature_invalid' })
   })
 })
+
+describe('verifyWalletRequest with a body', () => {
+  // The worked example of TuCOPRamp's P2P docs, computed with their throwaway key.
+  const headers: Record<string, string> = {
+    'X-Wallet-Address': '0xb1f73285afa3A32310C8942678583D4EE259Fa5B',
+    'X-Wallet-Timestamp': '1794841200',
+    'X-Wallet-Nonce': 'b3f1c2d4e5a60718293a4b5c6d7e8f90',
+    'X-Wallet-Signature':
+      '0x99afb602af157e6aa0fa908df25a9557b4528879adec63ff601393b893f2727708f8747507369a6013738e289dfe137b2e9f5238d2e5dfd06a5da8e1923030b91b',
+  }
+  const BODY_HASH = '7d31eff3d19f0e2ea9056ee70dedd618e4b39ba2bd2e9fa4b515df8dc87b1040'
+
+  function verifyPost(bodyHash: string) {
+    return verifyWalletRequest({
+      method: 'POST',
+      path: '/p2p/offramp/quote',
+      headers: (name) => headers[name],
+      bodyHash,
+      nowSec: 1794841200,
+    })
+  }
+
+  it('accepts the documented example', async () => {
+    expect(await verifyPost(BODY_HASH)).toEqual({ ok: true, wallet: '0xb1f73285afa3a32310c8942678583d4ee259fa5b' })
+  })
+
+  it('rejects it with another body hash', async () => {
+    expect(await verifyPost('0'.repeat(64))).toEqual({ ok: false, code: 'signature_invalid' })
+  })
+})

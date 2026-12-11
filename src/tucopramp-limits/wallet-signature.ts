@@ -29,6 +29,8 @@ export async function verifyWalletRequest(args: {
   method: string
   path: string
   headers: (name: string) => string | undefined
+  // Lower-case hex SHA-256 of the body for POST, PATCH and PUT; empty for GET.
+  bodyHash?: string
   nowSec?: number
 }): Promise<WalletAuthResult> {
   const nowSec = args.nowSec ?? Math.floor(Date.now() / 1000)
@@ -52,7 +54,7 @@ export async function verifyWalletRequest(args: {
   if (Math.abs(nowSec - timestamp) > TTL_SECONDS) return { ok: false, code: 'signature_expired' }
 
   const wallet = address.toLowerCase()
-  const message = `TuCOPRamp:${args.method.toUpperCase()}:${args.path}:${wallet}:${timestamp}::${nonce}`
+  const message = `TuCOPRamp:${args.method.toUpperCase()}:${args.path}:${wallet}:${timestamp}:${args.bodyHash ?? ''}:${nonce}`
   let valid = false
   try {
     valid = await verifyMessage({

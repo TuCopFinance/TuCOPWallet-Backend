@@ -1,3 +1,4 @@
+import { createHash } from 'crypto'
 import type { Pool } from 'pg'
 import { env } from '../lib/env'
 import { createLogger } from '../lib/logger'
@@ -16,6 +17,7 @@ import {
   type Violation,
 } from './engine'
 import { resolveParty } from './party'
+import { verifyWalletRequest } from './wallet-signature'
 
 const log = createLogger('tucopramp-limits:proxy')
 
@@ -41,6 +43,9 @@ export interface HookRequest {
   // /p2p/... as matched, or the platform path without /direct or /ramp.
   p2pPath: string | null
   platformPath: string | null
+  // The path after /api/tucopramp exactly as received, without the query
+  // string: what a P2P wallet signature covers.
+  rawPath: string
   body: Buffer | undefined
   header: (name: string) => string | undefined
   upstream: string
@@ -128,8 +133,19 @@ async function p2pHook(req: HookRequest, route: { service: Service; create: bool
   const client = p2pClient(parseJson(req.body))
   // A body upstream will reject anyway: let it, its error is the useful one.
   if (!client) return {}
-  const header = req.header('X-Wallet-Address')?.trim()
-  const signer = header && /^0x[0-9a-fA-F]{40}$/.test(header) ? header : undefined
+  // Upstream requires the wallet signature on these routes with our key, but
+  // only after this hook ran. Checking it here first keeps an unsigned caller
+  // from reading anyone's limits by cedula or holding part of them.
+  const auth = await verifyWalletRequest({
+    method: req.method,
+    path: req.rawPath,
+    headers: req.header,
+    bodyHash: createHash('sha256')
+      .update(req.body ?? Buffer.alloc(0))
+      .digest('hex'),
+  })
+  if (!auth.ok) return { reject: { status: 401, body: { code: auth.code } } }
+  const signer = auth.wallet
   if (!route.create) {
     const violation = await check(req.db, client.key, route.service, client.amount, req.now, { wallet: signer })
     return violation ? { reject: limitExceeded(violation) } : {}

@@ -1,4 +1,6 @@
+import { createHash } from 'crypto'
 import request from 'supertest'
+import { privateKeyToAccount } from 'viem/accounts'
 import { _resetParsedEnvForTests } from '../lib/env'
 import { ClientLevelsConfigError } from '../tucopramp-limits/config'
 import { _resetPartyCacheForTests } from '../tucopramp-limits/party'
@@ -95,7 +97,8 @@ const VIOLATION = {
   resets_at: '2026-12-11T05:00:00.000Z',
 }
 
-const WALLET = '0x81dcf9160237d0ef0d4db27cfb2ea9743547f882'
+const ACCOUNT = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d')
+const WALLET = ACCOUNT.address.toLowerCase()
 const order = JSON.stringify({
   wallet_address: WALLET,
   gross_amount_cop: 300000,
@@ -124,12 +127,28 @@ afterEach(() => {
 
 import { app } from '../app'
 
-function postOrder(path = '/api/tucopramp/p2p/onramp/orders', body = order) {
-  return request(app)
-    .post(path)
-    .set('Content-Type', 'application/json')
-    .set('X-Wallet-Address', WALLET)
-    .send(body)
+let nonceSeq = 0
+
+// The P2P signature as the wallet builds it, over the path after
+// /api/tucopramp and the SHA-256 of the exact body.
+async function walletHeaders(signedPath: string, body: string): Promise<Record<string, string>> {
+  const ts = String(Math.floor(Date.now() / 1000))
+  const nonce = `n${String(++nonceSeq).padStart(16, '0')}`
+  const hash = createHash('sha256').update(body).digest('hex')
+  const signature = await ACCOUNT.signMessage({
+    message: `TuCOPRamp:POST:${signedPath}:${WALLET}:${ts}:${hash}:${nonce}`,
+  })
+  return {
+    'X-Wallet-Address': ACCOUNT.address,
+    'X-Wallet-Timestamp': ts,
+    'X-Wallet-Nonce': nonce,
+    'X-Wallet-Signature': signature,
+  }
+}
+
+async function postOrder(path = '/api/tucopramp/p2p/onramp/orders', body = order, headers?: Record<string, string>) {
+  const signed = headers ?? (await walletHeaders(path.replace('/api/tucopramp', ''), body))
+  return request(app).post(path).set('Content-Type', 'application/json').set(signed).send(body)
 }
 
 describe('limits off', () => {
@@ -340,18 +359,48 @@ describe('P2P signing wallet', () => {
     expect(opts).toEqual({ wallet: WALLET })
   })
 
-  it('ignores a header that is not an address', async () => {
-    await request(app)
-      .post('/api/tucopramp/p2p/onramp/quote')
-      .set('Content-Type', 'application/json')
-      .set('X-Wallet-Address', 'not-a-wallet')
-      .send(order)
-    expect(engine.check.mock.calls[0][5]).toEqual({ wallet: undefined })
+  it('answers an unsigned quote 401 without reading any limit', async () => {
+    const res = await postOrder('/api/tucopramp/p2p/offramp/quote', order, {})
+    expect(res.status).toBe(401)
+    expect(res.body).toEqual({ code: 'signature_invalid' })
+    expect(engine.check).not.toHaveBeenCalled()
+    expect(calls).toHaveLength(0)
   })
 
-  it('sends no wallet when the header is missing', async () => {
-    await request(app).post('/api/tucopramp/p2p/offramp/quote').set('Content-Type', 'application/json').send(order)
-    expect(engine.check.mock.calls[0][5]).toEqual({ wallet: undefined })
+  it('answers an unsigned order 401 without holding anything', async () => {
+    const res = await postOrder('/api/tucopramp/p2p/onramp/orders', order, { 'X-Wallet-Address': ACCOUNT.address })
+    expect(res.status).toBe(401)
+    expect(res.body).toEqual({ code: 'signature_invalid' })
+    expect(engine.reserve).not.toHaveBeenCalled()
+    expect(calls).toHaveLength(0)
+  })
+
+  it('refuses a signature over another body', async () => {
+    const other = JSON.stringify({ ...JSON.parse(order), gross_amount_cop: 100000 })
+    const res = await postOrder('/api/tucopramp/p2p/offramp/quote', order, await walletHeaders('/p2p/offramp/quote', other))
+    expect(res.status).toBe(401)
+    expect(engine.check).not.toHaveBeenCalled()
+  })
+
+  it('refuses a signature over another path', async () => {
+    const res = await postOrder('/api/tucopramp/p2p/offramp/quote', order, await walletHeaders('/p2p/onramp/quote', order))
+    expect(res.status).toBe(401)
+    expect(engine.check).not.toHaveBeenCalled()
+  })
+
+  it('refuses a replayed nonce with signature_replayed', async () => {
+    const headers = await walletHeaders('/p2p/offramp/quote', order)
+    expect((await postOrder('/api/tucopramp/p2p/offramp/quote', order, headers)).status).toBe(200)
+    const again = await postOrder('/api/tucopramp/p2p/offramp/quote', order, headers)
+    expect(again.status).toBe(401)
+    expect(again.body).toEqual({ code: 'signature_replayed' })
+    expect(engine.check).toHaveBeenCalledTimes(1)
+  })
+
+  it('forwards the signed headers unchanged', async () => {
+    const headers = await walletHeaders('/p2p/offramp/quote', order)
+    await postOrder('/api/tucopramp/p2p/offramp/quote', order, headers)
+    expect(calls).toHaveLength(1)
   })
 })
 

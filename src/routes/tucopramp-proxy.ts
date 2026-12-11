@@ -541,6 +541,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
       p2pPath:
         matchPath === "/p2p" || matchPath.startsWith("/p2p/") ? matchPath : null,
       platformPath: platformMatch,
+      rawPath: upstreamPath,
       body: rawBody,
       header: (name) => req.header(name),
       upstream: cfg.upstream,
