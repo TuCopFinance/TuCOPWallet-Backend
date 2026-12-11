@@ -64,15 +64,29 @@ export interface HookRequest {
 // Pay quotes we answered, so the payment that uses one can be charged without
 // trusting the wallet for the amount. A pay quote lives 2 minutes upstream.
 const QUOTE_TTL_MS = 5 * 60 * 1000
-const quotes = new Map<string, { clientKey: string; units: bigint; expiresAt: number }>()
+interface FiatAmount {
+  amount: string
+  currency: string
+}
+
+const quotes = new Map<string, { clientKey: string; units: bigint; fiat: FiatAmount | null; expiresAt: number }>()
 
 export function _resetQuotesForTests(): void {
   quotes.clear()
 }
 
-function rememberQuote(id: string, clientKey: string, units: bigint, nowMs: number): void {
+function rememberQuote(id: string, clientKey: string, units: bigint, fiat: FiatAmount | null, nowMs: number): void {
   for (const [k, v] of quotes) if (v.expiresAt <= nowMs) quotes.delete(k)
-  quotes.set(id, { clientKey, units, expiresAt: nowMs + QUOTE_TTL_MS })
+  quotes.set(id, { clientKey, units, fiat, expiresAt: nowMs + QUOTE_TTL_MS })
+}
+
+// A pay destination amount (COP, BRL or MXN), as upstream's Money object.
+function fiatAmount(value: unknown): FiatAmount | null {
+  if (typeof value !== 'object' || value === null) return null
+  const { amount, asset } = value as { amount?: unknown; asset?: unknown }
+  if (typeof amount !== 'string' || !/^\d{1,15}(\.\d{1,6})?$/.test(amount)) return null
+  if (asset !== 'COP' && asset !== 'BRL' && asset !== 'MXN') return null
+  return { amount, currency: asset }
 }
 
 export function limitExceeded(v: Violation): HookResponse {
@@ -252,7 +266,7 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
         if (!id || units === null) return null
         const violation = await check(req.db, key, 'pay', units, req.now)
         if (violation) return limitExceeded(violation)
-        rememberQuote(id, key, units, req.now.getTime())
+        rememberQuote(id, key, units, fiatAmount(quote?.destination_amount), req.now.getTime())
         return null
       },
     }
@@ -281,7 +295,8 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
         const deposit = payment?.deposit as { amount?: unknown } | undefined
         const units = moneyUnits(deposit?.amount, 'pay') ?? quote.units
         const status = typeof payment?.status === 'string' ? payment.status : 'creating'
-        await confirm(req.db, held.reservationId, id, units, status, upstreamTime(payment))
+        const fiat = fiatAmount(payment?.destination_amount) ?? quote.fiat
+        await confirm(req.db, held.reservationId, id, units, status, upstreamTime(payment), fiat)
         return null
       },
     }

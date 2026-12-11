@@ -1,6 +1,8 @@
 import { createHash, timingSafeEqual } from 'crypto'
 import express, { Router, type Request, type Response } from 'express'
 import { getDb } from '../lib/db'
+import { setErrorTags } from '../lib/errorReporting'
+import { sendError } from '../lib/httpError'
 import { env } from '../lib/env'
 import { createLogger } from '../lib/logger'
 import { ClientLevelsConfigError, P2P_SERVICES, validateServiceOverrides, type Service } from './config'
@@ -16,6 +18,7 @@ import {
 } from './engine'
 import { resolveParty } from './party'
 import { clientKeyHash, refreshPauses } from './pauses'
+import { DEFAULT_PAGE, MAX_PAGE, decodeCursor, listPayments } from './payments'
 import { verifyWalletRequest } from './wallet-signature'
 
 const log = createLogger('tucopramp-limits:routes')
@@ -24,6 +27,7 @@ const router = Router()
 
 export const CLIENT_LIMITS_PATH = '/api/tucopramp/client-limits'
 export const ADMIN_CLIENTS_PATH = '/api/admin/ramp-clients'
+export const CLIENT_PAYMENTS_PATH = '/api/tucopramp/client-payments'
 const SIGNED_PATH = '/client-limits'
 const DIRECT_SERVICES: ReadonlyArray<Service> = ['pay', 'withdraw', 'deposit']
 
@@ -89,6 +93,49 @@ router.get(CLIENT_LIMITS_PATH, async (req: Request, res: Response) => {
       `client-limits failed: ${err instanceof ClientLevelsConfigError || err instanceof Error ? err.message : String(err)}`,
     )
     return res.status(503).json({ code: 'client_limits_unavailable' })
+  }
+})
+
+// GET /api/tucopramp/client-payments?limit=20&before=<cursor>
+//
+// The party's key payments, newest first, so the history survives a new
+// phone or a seed restore. Served from what the proxy recorded, never
+// forwarded upstream. Answers with the limits flag off too; payments are
+// only recorded while the proxy hooks run. No recipient data is kept.
+router.get(CLIENT_PAYMENTS_PATH, async (req: Request, res: Response) => {
+  setErrorTags(res, { action: 'client_payments' })
+  res.setHeader('Cache-Control', 'no-store')
+  const session = req.header('X-TuCOPRamp-Party-Session')?.trim()
+  if (!session) return sendError(res, 401, 'party_session_required')
+
+  const rawLimit = req.query.limit
+  let limit = DEFAULT_PAGE
+  if (rawLimit !== undefined) {
+    if (typeof rawLimit !== 'string' || !/^\d{1,3}$/.test(rawLimit) || +rawLimit < 1 || +rawLimit > MAX_PAGE) {
+      return sendError(res, 400, 'invalid_limit', { extra: { max: MAX_PAGE } })
+    }
+    limit = +rawLimit
+  }
+  const rawBefore = req.query.before
+  let before = null
+  if (rawBefore !== undefined) {
+    before = typeof rawBefore === 'string' ? decodeCursor(rawBefore) : null
+    if (!before) return sendError(res, 400, 'invalid_cursor')
+  }
+
+  const db = getDb()
+  const upstream = env.TUCOPRAMP_UPSTREAM_URL
+  const consumerKey = env.TUCOPRAMP_CONSUMER_KEY_PROD
+  if (!db || !upstream || !consumerKey) return sendError(res, 503, 'client_payments_unavailable')
+
+  try {
+    const party = await resolveParty(session, upstream, consumerKey)
+    if (party.kind === 'invalid_session') return sendError(res, 401, 'party_session_invalid')
+    if (party.kind === 'no_party') return res.json({ items: [], next_cursor: null })
+    return res.json(await listPayments(db, partyClientKey(party.partyId), limit, before))
+  } catch (err) {
+    log.warn(`client-payments failed: ${err instanceof Error ? err.message : String(err)}`)
+    return sendError(res, 503, 'client_payments_unavailable')
   }
 })
 
