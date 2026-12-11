@@ -3,7 +3,15 @@ import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { Pool } from 'pg'
 import { _resetParsedEnvForTests } from '../lib/env'
-import { confirm, keepUnconfirmed, loadUsage, reserve, summarize, updateOperationStatus } from './engine'
+import {
+  confirm,
+  keepUnconfirmed,
+  loadUsage,
+  reserve,
+  summarize,
+  updateOperationStatus,
+  withTransaction,
+} from './engine'
 
 const TEST_DB = process.env.TEST_DATABASE_URL
 const suite = TEST_DB ? describe : describe.skip
@@ -139,5 +147,30 @@ suite('H3 parked statuses', () => {
     await confirm(pool, held.reservationId, 'ord_f', 400_000n, 'CREATED', at(1))
     await keepUnconfirmed(pool, 'ord_f')
     expect(await rowOf('ord_f')).toBe('CREATED')
+  })
+})
+
+suite('connection lost inside a limits transaction', () => {
+  let small: Pool
+  beforeAll(() => {
+    small = new Pool({ connectionString: TEST_DB, max: 1 })
+    small.on('error', () => undefined)
+  })
+  afterAll(async () => {
+    await small.end()
+  })
+
+  it('fails the transaction without an unhandled error and the pool keeps working', async () => {
+    const killer = new Pool({ connectionString: TEST_DB, max: 1 })
+    const done = withTransaction(small, async (q) => {
+      const pid = (await q.query('SELECT pg_backend_pid() AS pid')).rows[0].pid
+      await killer.query('SELECT pg_terminate_backend($1)', [pid])
+      await new Promise((r) => setTimeout(r, 200))
+      await q.query('SELECT 1')
+    })
+    await expect(done).rejects.toBeDefined()
+    await killer.end()
+    const { rows } = await small.query('SELECT 1 AS ok')
+    expect(rows[0].ok).toBe(1)
   })
 })

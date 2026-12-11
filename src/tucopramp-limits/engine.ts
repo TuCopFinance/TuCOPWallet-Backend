@@ -530,21 +530,55 @@ export async function check(
   return agg.violation
 }
 
+// A connection that drops while checked out emits 'error' on the client, and
+// pg-pool only listens while the client sits idle: unheard, that event would
+// crash the process. The pending query rejects on its own, so the listener
+// only remembers the error, and release() then discards the broken client.
+async function checkout(
+  pool: Pick<Pool, 'connect'>,
+): Promise<{ conn: PoolClient; done: (failed?: unknown) => void }> {
+  const conn = await pool.connect()
+  let broken: Error | undefined
+  const onError = (err: Error): void => {
+    broken = err
+    log.warn(`database connection lost during a limits transaction: ${err.message}`)
+  }
+  conn.on('error', onError)
+  return {
+    conn,
+    done: (failed) => {
+      conn.off('error', onError)
+      const discard = broken ?? (failed instanceof Error ? failed : failed ? new Error(String(failed)) : undefined)
+      conn.release(discard)
+    },
+  }
+}
+
+async function rollback(conn: PoolClient): Promise<unknown> {
+  try {
+    await conn.query('ROLLBACK')
+    return undefined
+  } catch (err) {
+    return err
+  }
+}
+
 export async function withTransaction<T>(
   pool: Pick<Pool, 'connect'>,
   fn: (tx: PoolClient) => Promise<T>,
 ): Promise<T> {
-  const conn = await pool.connect()
+  const { conn, done } = await checkout(pool)
+  let failed: unknown
   try {
     await conn.query('BEGIN')
     const out = await fn(conn)
     await conn.query('COMMIT')
     return out
   } catch (err) {
-    await conn.query('ROLLBACK').catch(() => undefined)
+    failed = await rollback(conn)
     throw err
   } finally {
-    conn.release()
+    done(failed)
   }
 }
 
@@ -560,7 +594,8 @@ export async function reserve(
   now: Date,
   opts: CheckOptions = {},
 ): Promise<{ ok: true; reservationId: string } | { ok: false; violation: Violation }> {
-  const conn: PoolClient = await pool.connect()
+  const { conn, done } = await checkout(pool)
+  let failed: unknown
   try {
     await conn.query('BEGIN')
     await conn.query('SELECT pg_advisory_xact_lock(hashtext($1))', [clientKey])
@@ -579,10 +614,10 @@ export async function reserve(
     await conn.query('COMMIT')
     return { ok: true, reservationId }
   } catch (err) {
-    await conn.query('ROLLBACK').catch(() => undefined)
+    failed = await rollback(conn)
     throw err
   } finally {
-    conn.release()
+    done(failed)
   }
 }
 

@@ -5,15 +5,17 @@ import { createLogger } from '../lib/logger'
 
 const log = createLogger('tucopramp-limits:rates')
 
-// A deposit is converted while its webhook is being stored, inside a
-// transaction, so the wait is kept short; with no rate the deposit is stored
-// in fiat and converted later.
+// The rate is fetched before the webhook transaction opens, and the wait is
+// kept short; with no rate the deposit is stored in fiat and converted later.
+// Upstream allows 120 requests a minute per consumer, so a minute of cache.
 const TIMEOUT_MS = 3_000
-const TTL_MS = 5 * 60 * 1000
+const TTL_MS = 60 * 1000
 const FIAT = new Set(['COP', 'BRL', 'MXN'])
 
 export interface FxRate {
-  // Units of the fiat currency per 1 USDC, as a decimal string.
+  // Units of the fiat currency per 1 USDC, as a decimal string. It is the
+  // provider's sell rate (the one pay uses), not the deposit rate, so the
+  // converted amount is an approximation, good enough for limits only.
   value: string
   observedAt: Date
 }

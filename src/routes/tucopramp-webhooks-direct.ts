@@ -23,7 +23,13 @@ import { Sentry } from '../lib/sentry'
 import { toUnits } from '../tucopramp-limits/config'
 import { describeError, recordDeadLetter } from '../tucopramp-limits/dead-letters'
 import { accountBestEffort } from '../tucopramp-limits/report'
-import { convertPendingFiat, fiatPerUsdc, fiatToUnits, isFiat } from '../tucopramp-limits/rates'
+import {
+  convertPendingFiat,
+  fiatPerUsdc,
+  fiatToUnits,
+  isFiat,
+  type FxRate,
+} from '../tucopramp-limits/rates'
 import {
   clientForResource,
   ensureClient,
@@ -98,7 +104,7 @@ async function onWithdrawDrained(db: Db, data: Data): Promise<void> {
   if (updatedAt) await updateOperationStatus(db, payoutId, status, updatedAt)
 }
 
-async function onDepositReceived(db: Db, data: Data): Promise<void> {
+async function onDepositReceived(db: Db, data: Data, pre: Prefetched): Promise<void> {
   const depositId = str(data, 'deposit_id')
   const eventId = str(data, 'event_id')
   if (!depositId || !eventId) return
@@ -122,7 +128,7 @@ async function onDepositReceived(db: Db, data: Data): Promise<void> {
     // Limits are in USDC. Without a rate right now the fiat amount is kept
     // and converted later, never dropped.
     const currency = amount.asset.toUpperCase()
-    const rate = await fiatPerUsdc(currency)
+    const rate = pre.rate ?? null
     if (rate) await convertPendingFiat(db, currency, rate)
     await recordOperation(db, {
       operationId: eventId,
@@ -171,7 +177,20 @@ async function onPartyUpdated(db: Db, data: Data): Promise<void> {
   }
 }
 
-const HANDLERS: Record<string, (db: Db, data: Data) => Promise<void>> = {
+interface Prefetched {
+  rate?: FxRate | null
+}
+
+// Anything that waits on the network is fetched before the transaction opens,
+// so a slow upstream never holds a database connection and its locks.
+async function prefetch(type: string, data: Data): Promise<Prefetched> {
+  if (type !== 'deposit.received') return {}
+  const amount = money(data.amount)
+  if (!amount || !isFiat(amount.asset)) return {}
+  return { rate: await fiatPerUsdc(amount.asset.toUpperCase()) }
+}
+
+const HANDLERS: Record<string, (db: Db, data: Data, pre: Prefetched) => Promise<void>> = {
   'operation.updated': onOperationUpdated,
   'withdraw.drained': onWithdrawDrained,
   'deposit.received': onDepositReceived,
@@ -255,6 +274,7 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
   // event for good. With the flag off the accounting is still kept, so turning
   // limits on finds the usage already counted, but its failure never costs
   // the receipt.
+  const pre = await prefetch(type, data as Data)
   let inserted: boolean
   try {
     const store = async (q: Db): Promise<boolean> => {
@@ -266,8 +286,8 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
       )
       const stored = (result.rowCount ?? 0) > 0
       if (stored) {
-        if (env.RAMP_CLIENT_LIMITS_ENABLED) await handler(q, data as Data)
-        else await accountBestEffort(q, () => handler(q, data as Data), { source: 'direct', type })
+        if (env.RAMP_CLIENT_LIMITS_ENABLED) await handler(q, data as Data, pre)
+        else await accountBestEffort(q, () => handler(q, data as Data, pre), { source: 'direct', type })
       }
       return stored
     }

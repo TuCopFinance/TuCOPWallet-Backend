@@ -51,14 +51,14 @@ describe('isFiat', () => {
 describe('fiatPerUsdc', () => {
   const RATE = { rate: { value: '4012.55', base: 'USDC', quote: 'COP', observed_at: '2026-10-13T15:03:00.000Z' } }
 
-  it('reads the provider rate and caches it for five minutes', async () => {
+  it('reads the provider rate and caches it for a minute', async () => {
     mockFetch.mockResolvedValue(answer(200, RATE))
     const first = await fiatPerUsdc('COP', 0)
     expect(first).toEqual({ value: '4012.55', observedAt: new Date('2026-10-13T15:03:00.000Z') })
     expect(mockFetch.mock.calls[0][0]).toBe('https://api.ramp.tucop.xyz/direct/rates')
-    await fiatPerUsdc('COP', 60_000)
+    await fiatPerUsdc('COP', 59_000)
     expect(mockFetch).toHaveBeenCalledTimes(1)
-    await fiatPerUsdc('COP', 6 * 60_000)
+    await fiatPerUsdc('COP', 61_000)
     expect(mockFetch).toHaveBeenCalledTimes(2)
   })
 
