@@ -15,6 +15,7 @@ const engine = {
   reserve: jest.fn(),
   confirm: jest.fn(),
   release: jest.fn(),
+  keepUnconfirmed: jest.fn(),
   ensureClient: jest.fn(),
   linkWallet: jest.fn(),
   linkResource: jest.fn(),
@@ -28,6 +29,7 @@ jest.mock('../tucopramp-limits/engine', () => {
     reserve: (...a: unknown[]) => engine.reserve(...a),
     confirm: (...a: unknown[]) => engine.confirm(...a),
     release: (...a: unknown[]) => engine.release(...a),
+    keepUnconfirmed: (...a: unknown[]) => engine.keepUnconfirmed(...a),
     ensureClient: (...a: unknown[]) => engine.ensureClient(...a),
     linkWallet: (...a: unknown[]) => engine.linkWallet(...a),
     linkResource: (...a: unknown[]) => engine.linkResource(...a),
@@ -202,6 +204,7 @@ describe('P2P orders', () => {
     expect(res.body.code).toBe('integrator_limit_exceeded')
     expect(engine.release).toHaveBeenCalledWith(expect.anything(), 'pending:1')
     expect(engine.confirm).not.toHaveBeenCalled()
+    expect(engine.keepUnconfirmed).not.toHaveBeenCalled()
   })
 
   it('keeps the hold when upstream is unreachable, since the order may exist', async () => {
@@ -212,6 +215,7 @@ describe('P2P orders', () => {
     expect(res.status).toBe(502)
     expect(engine.release).not.toHaveBeenCalled()
     expect(engine.confirm).not.toHaveBeenCalled()
+    expect(engine.keepUnconfirmed).toHaveBeenCalledWith(expect.anything(), 'pending:1')
   })
 
   it('keeps the hold when upstream answers 5xx', async () => {
@@ -220,6 +224,7 @@ describe('P2P orders', () => {
     expect(res.status).toBe(503)
     expect(engine.release).not.toHaveBeenCalled()
     expect(engine.confirm).not.toHaveBeenCalled()
+    expect(engine.keepUnconfirmed).toHaveBeenCalledWith(expect.anything(), 'pending:1')
   })
 
   it('confirms with the status time upstream reported', async () => {

@@ -514,10 +514,18 @@ describe('POST /api/tucopramp/webhooks/p2p client limits accounting', () => {
     expect(mockUpdateOperationStatus).not.toHaveBeenCalled()
   })
 
-  it('asks for a retry when accounting fails, so the event is not lost', async () => {
-    mockUpdateOperationStatus.mockRejectedValueOnce(new Error('boom'))
+  it('asks for a retry when accounting hits a transient database error', async () => {
+    mockUpdateOperationStatus.mockRejectedValueOnce(Object.assign(new Error('terminating connection'), { code: '57P01' }))
     const body = orderEnvelope({ status: 'COMPLETED' })
     const res = await post(body, signedHeaders(body))
     expect(res.status).toBe(503)
+  })
+
+  it('acknowledges an event that fails for good, so it is not retried forever', async () => {
+    mockUpdateOperationStatus.mockRejectedValueOnce(Object.assign(new Error('new row violates check constraint'), { code: '23514' }))
+    const body = orderEnvelope({ status: 'COMPLETED' })
+    const res = await post(body, signedHeaders(body))
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ received: false })
   })
 })

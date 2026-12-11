@@ -15,6 +15,7 @@ import { Router, type Request, type Response } from 'express'
 import type { Pool } from 'pg'
 import { Webhook } from 'standardwebhooks'
 import { getDb } from '../lib/db'
+import { isTransientDbError } from '../lib/db-errors'
 import { env } from '../lib/env'
 import { createLogger } from '../lib/logger'
 import { tucoprampWebhookEventsTotal } from '../lib/metrics'
@@ -242,14 +243,21 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
     }
     inserted = accounting ? await withTransaction(db, store) : await store(db)
   } catch (err) {
+    // Nothing was recorded. A retry helps only when the database itself
+    // failed; any other error would fail the same way forever, so it is
+    // acknowledged and left to Sentry.
+    const transient = isTransientDbError(err)
     Sentry.captureException(err, {
-      tags: { event: 'tucopramp_direct_webhook_persist_failed' },
+      tags: { event: 'tucopramp_direct_webhook_persist_failed', transient: String(transient) },
       extra: { event_id: eventId, type },
     })
     log.error(
-      `webhook persist failed for ${eventId}: ${err instanceof Error ? err.message : String(err)}`,
+      `webhook persist failed for ${eventId} (transient=${transient}): ${
+        err instanceof Error ? err.message : String(err)
+      }`,
     )
-    return res.status(503).json({ code: 'webhook_storage_unavailable' })
+    if (transient) return res.status(503).json({ code: 'webhook_storage_unavailable' })
+    return res.status(200).json({ received: false })
   }
 
   log.warn(

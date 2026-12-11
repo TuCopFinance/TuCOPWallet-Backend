@@ -125,7 +125,7 @@ describe('POST /api/tucopramp/webhooks/direct verification', () => {
   })
 
   it('asks for a retry when the receipt cannot be written', async () => {
-    mockQuery.mockRejectedValueOnce(new Error('db down'))
+    mockQuery.mockRejectedValueOnce(Object.assign(new Error('db down'), { code: 'ECONNREFUSED' }))
     const res = await post(envelope('operation.updated', OPERATION))
     expect(res.status).toBe(503)
     expect(mockEngine.updateOperationStatus).not.toHaveBeenCalled()
@@ -171,10 +171,17 @@ describe('POST /api/tucopramp/webhooks/direct accounting', () => {
     expect(mockEngine.updateOperationStatus).not.toHaveBeenCalled()
   })
 
-  it('asks for a retry when accounting fails, so the event is not lost', async () => {
-    mockEngine.updateOperationStatus.mockRejectedValueOnce(new Error('boom'))
+  it('asks for a retry when accounting hits a transient database error', async () => {
+    mockEngine.updateOperationStatus.mockRejectedValueOnce(Object.assign(new Error('terminating connection'), { code: '57P01' }))
     const res = await post(envelope('operation.updated', OPERATION))
     expect(res.status).toBe(503)
+  })
+
+  it('acknowledges an event that fails for good, so it is not retried forever', async () => {
+    mockEngine.updateOperationStatus.mockRejectedValueOnce(Object.assign(new Error('new row violates check constraint'), { code: '23514' }))
+    const res = await post(envelope('operation.updated', OPERATION))
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ received: false })
   })
 
   it.each([

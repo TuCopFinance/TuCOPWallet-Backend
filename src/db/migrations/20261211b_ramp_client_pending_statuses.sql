@@ -7,3 +7,6 @@ CREATE TABLE IF NOT EXISTS ramp_client_pending_statuses (
   status_at    TIMESTAMPTZ NOT NULL,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE INDEX IF NOT EXISTS ramp_client_pending_statuses_created_at_idx
+  ON ramp_client_pending_statuses (created_at);

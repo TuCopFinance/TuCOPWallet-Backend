@@ -9,6 +9,7 @@ import {
   confirm,
   ensureClient,
   linkResource,
+  keepUnconfirmed,
   linkWallet,
   p2pClientKey,
   partyClientKey,
@@ -173,6 +174,7 @@ async function p2pHook(req: HookRequest, route: { service: Service; create: bool
       const orderId = typeof res?.order_id === 'string' ? res.order_id : null
       if (!orderId) {
         if (refused(up.status)) await release(req.db, held.reservationId)
+        else await keepUnconfirmed(req.db, held.reservationId)
         return null
       }
       const gross = typeof res?.gross_amount_cop === 'number' ? BigInt(res.gross_amount_cop) : client.amount
@@ -247,6 +249,7 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
         const id = typeof payment?.id === 'string' ? payment.id : null
         if (!id) {
           if (refused(up.status)) await release(req.db, held.reservationId)
+          else await keepUnconfirmed(req.db, held.reservationId)
           return null
         }
         quotes.delete(quoteId)

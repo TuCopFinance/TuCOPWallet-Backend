@@ -55,6 +55,12 @@ export const COMPLETED_STATUSES: ReadonlyArray<string> = ['COMPLETED', 'complete
 // finished (process restart mid-call) and stops counting.
 const STALE_RESERVATION_MS = 10 * 60 * 1000
 export const PENDING_STATUS = 'PENDING'
+// A hold whose order upstream may or may not have created (timeout, 5xx). It
+// keeps counting for a day, the safe side, then stops. Its webhooks cannot be
+// tied back to it, because the hold never learned the order id.
+export const UNCONFIRMED_STATUS = 'UNCONFIRMED'
+const UNCONFIRMED_TTL_MS = 24 * 60 * 60 * 1000
+const PENDING_STATUS_TTL_DAYS = 30
 
 export function p2pClientKey(secret: string, documentType: string, documentNumber: string): string {
   const normalized = `${documentType.trim().toUpperCase()}:${documentNumber.replace(/[\s.-]/g, '')}`
@@ -142,6 +148,7 @@ export async function loadUsage(
 ): Promise<Usage> {
   const { day, month } = periodStarts(now)
   const staleBefore = new Date(now.getTime() - STALE_RESERVATION_MS)
+  const unconfirmedBefore = new Date(now.getTime() - UNCONFIRMED_TTL_MS)
   const { rows } = await db.query<{ day: string | null; month: string | null; open: string }>(
     `SELECT coalesce(sum(amount_units) FILTER (WHERE created_at >= $3), 0) AS day,
             coalesce(sum(amount_units) FILTER (WHERE created_at >= $4), 0) AS month,
@@ -150,8 +157,9 @@ export async function loadUsage(
       WHERE client_key = $1 AND service = $2
         AND created_at >= least($3, $4)
         AND NOT (status = ANY($5::text[]))
-        AND NOT (status = '${PENDING_STATUS}' AND created_at < $7)`,
-    [clientKey, service, day, month, RELEASED_STATUSES, COMPLETED_STATUSES, staleBefore],
+        AND NOT (status = '${PENDING_STATUS}' AND created_at < $7)
+        AND NOT (status = '${UNCONFIRMED_STATUS}' AND created_at < $8)`,
+    [clientKey, service, day, month, RELEASED_STATUSES, COMPLETED_STATUSES, staleBefore, unconfirmedBefore],
   )
   const row = rows[0]
   return {
@@ -173,6 +181,7 @@ export interface ServiceTotals {
 export async function loadServiceTotals(db: Queryable, service: Service, now: Date): Promise<ServiceTotals> {
   const { day, month } = periodStarts(now)
   const staleBefore = new Date(now.getTime() - STALE_RESERVATION_MS)
+  const unconfirmedBefore = new Date(now.getTime() - UNCONFIRMED_TTL_MS)
   const { rows } = await db.query<{ day: string; month: string; top_day: string; top_month: string }>(
     `SELECT coalesce(sum(o.amount_units) FILTER (WHERE o.created_at >= $2), 0) AS day,
             coalesce(sum(o.amount_units) FILTER (WHERE o.created_at >= $3), 0) AS month,
@@ -183,8 +192,9 @@ export async function loadServiceTotals(db: Queryable, service: Service, now: Da
       WHERE o.service = $1
         AND o.created_at >= least($2, $3)
         AND NOT (o.status = ANY($4::text[]))
-        AND NOT (o.status = '${PENDING_STATUS}' AND o.created_at < $5)`,
-    [service, day, month, RELEASED_STATUSES, staleBefore, TOP_LEVEL],
+        AND NOT (o.status = '${PENDING_STATUS}' AND o.created_at < $5)
+        AND NOT (o.status = '${UNCONFIRMED_STATUS}' AND o.created_at < $7)`,
+    [service, day, month, RELEASED_STATUSES, staleBefore, TOP_LEVEL, unconfirmedBefore],
   )
   const row = rows[0]
   return {
@@ -448,7 +458,9 @@ export interface ClientContext {
 }
 
 export async function loadContext(db: Queryable, clientKey: string, now: Date): Promise<ClientContext> {
-  const [client, stats] = await Promise.all([loadClient(db, clientKey), loadStats(db, clientKey)])
+  // One after the other: db may be a single client inside a transaction.
+  const client = await loadClient(db, clientKey)
+  const stats = await loadStats(db, clientKey)
   return { client, level: evaluateLevel(client, stats, now) }
 }
 
@@ -479,10 +491,8 @@ export async function check(
   opts: CheckOptions = {},
 ): Promise<Violation | null> {
   const cfg = getClientLevelsConfig()
-  const [ctx, usage] = await Promise.all([
-    loadContext(db, clientKey, now),
-    loadUsage(db, clientKey, service, now),
-  ])
+  const ctx = await loadContext(db, clientKey, now)
+  const usage = await loadUsage(db, clientKey, service, now)
   const level = ctx.level.level
   const blocked = ctx.client?.blocked === true
   if (
@@ -597,6 +607,14 @@ export async function release(db: Queryable, reservationId: string): Promise<voi
   await db.query('DELETE FROM ramp_client_operations WHERE operation_id = $1', [reservationId])
 }
 
+export async function keepUnconfirmed(db: Queryable, reservationId: string): Promise<void> {
+  await db.query(
+    `UPDATE ramp_client_operations SET status = '${UNCONFIRMED_STATUS}'
+      WHERE operation_id = $1 AND status = '${PENDING_STATUS}'`,
+    [reservationId],
+  )
+}
+
 export async function recordOperation(
   db: Queryable,
   args: {
@@ -646,12 +664,23 @@ async function parkStatus(db: Queryable, operationId: string, status: string, at
        WHERE ramp_client_pending_statuses.status_at <= EXCLUDED.status_at`,
     [operationId, status, at],
   )
+  // Statuses of orders never made through this proxy would park forever.
+  const purged = await db.query(
+    `DELETE FROM ramp_client_pending_statuses
+      WHERE created_at < now() - make_interval(days => $1)`,
+    [PENDING_STATUS_TTL_DAYS],
+  )
+  if ((purged.rowCount ?? 0) > 0) {
+    log.warn(JSON.stringify({ event: 'ramp_client_pending_statuses_purged', count: purged.rowCount }))
+  }
 }
 
 export async function applyPendingStatus(db: Queryable, operationId: string): Promise<StatusChange | null> {
   const { rows } = await db.query<{ client_key: string; service: Service; status: string; status_at: Date }>(
     `WITH p AS (
-       DELETE FROM ramp_client_pending_statuses WHERE operation_id = $1
+       DELETE FROM ramp_client_pending_statuses
+        WHERE operation_id = $1
+          AND EXISTS (SELECT 1 FROM ramp_client_operations WHERE operation_id = $1)
        RETURNING status, status_at
      )
      UPDATE ramp_client_operations o SET status = p.status, status_at = p.status_at
