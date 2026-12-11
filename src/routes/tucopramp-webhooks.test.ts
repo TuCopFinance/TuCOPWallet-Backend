@@ -532,7 +532,7 @@ describe('POST /api/tucopramp/webhooks/p2p client limits accounting', () => {
       'p2p',
       expect.stringContaining('8f14e45f-ceea-467a-9f0b-6c3a1f2d4e55'),
       expect.any(String),
-      '23514 new row violates check constraint',
+      '23514 integrity_violation',
     ])
   })
 

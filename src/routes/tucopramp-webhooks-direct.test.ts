@@ -183,7 +183,7 @@ describe('POST /api/tucopramp/webhooks/direct accounting', () => {
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ received: false })
     const dead = mockQuery.mock.calls.find(([sql]) => String(sql).includes('tucopramp_webhook_dead_letters'))
-    expect(dead![1]).toEqual(['direct', expect.any(String), 'operation.updated', expect.stringMatching(/^23514 /)])
+    expect(dead![1]).toEqual(['direct', expect.any(String), 'operation.updated', '23514 integrity_violation'])
   })
 
   it('still acknowledges when the dead letter cannot be stored', async () => {
