@@ -451,6 +451,7 @@ const envSchema = z.object({
   NEERU_MANAGE_URL: z.string().optional().default(''),
   NEERU_TERMS_URL: z.string().optional().default(''),
   NEERU_CONTRACT_CREATED_AT_ISO: z.string().datetime().optional(),
+  NEERU_FREE_WINDOW_SECS: zPositiveInt.optional(),
   // Topic0 surfaced by GET /api/meta/contracts/neeru so the wallet
   // stops hardcoding it locally. Distinct from the four indexer
   // NEERU_EVENT_*_TOPIC0 vars. Optional: endpoint returns events: {}

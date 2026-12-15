@@ -18,6 +18,8 @@ export const NEERU_TERMS_URL = env.NEERU_TERMS_URL
 export const NEERU_CONTRACT_CREATED_AT_ISO =
   env.NEERU_CONTRACT_CREATED_AT_ISO ?? null
 
+export const NEERU_FREE_WINDOW_SECS = env.NEERU_FREE_WINDOW_SECS ?? null
+
 export function hooksApiConfigured(): boolean {
   return NEERU_DEPOSIT_TOKEN_ADDRESS !== ZERO_ADDRESS
 }

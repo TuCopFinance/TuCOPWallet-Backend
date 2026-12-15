@@ -14,7 +14,7 @@ import {
   PREVIEW_ACCRUED_INTEREST_FN_ABI,
   CATEGORY_READ_FN_ABI,
 } from '../neeru-abi'
-import { NEERU_DEPOSIT_TOKEN_ADDRESS } from '../config'
+import { NEERU_DEPOSIT_TOKEN_ADDRESS, NEERU_FREE_WINDOW_SECS } from '../config'
 import { annualEffectivePercent, monthlyYieldPercent } from './positions'
 
 const log = createLogger('hooks-api:neeru:detail')
@@ -42,7 +42,11 @@ interface OpenRow {
   end_ts: string
   deposit_block: string
   deposit_tx_hash: string
+  renewed_from_id: string | null
+  previous_amount: string | null
 }
+
+export type NeeruTermStatus = 'active' | 'claimable' | 'pending'
 
 export interface CurrentPayoutIfClosed {
   amount: string
@@ -67,6 +71,10 @@ export interface NeeruPositionDetail {
   depositTxHash: string
   renewedFromPositionId: string | null
   currentPayoutIfClosed: CurrentPayoutIfClosed
+  status?: NeeruTermStatus
+  freeUntilTs?: number
+  previousAmount?: string
+  renewalInterestAdded?: string
 }
 
 export interface NeeruDetailResponse {
@@ -115,6 +123,20 @@ export interface GetNeeruPositionDetailArgs {
   rpc: NeeruIndexerRpcClient
   now?: () => number
   nowSeconds?: () => number
+  freeWindowSecs?: number | null
+}
+
+export function termStatus(
+  endTs: number,
+  flexible: boolean,
+  nowTs: number,
+  freeWindowSecs: number,
+): { status: NeeruTermStatus; freeUntilTs?: number } {
+  if (flexible) return { status: 'active' }
+  const freeUntilTs = endTs + freeWindowSecs
+  if (nowTs < endTs) return { status: 'active', freeUntilTs }
+  if (nowTs < freeUntilTs) return { status: 'claimable', freeUntilTs }
+  return { status: 'pending', freeUntilTs }
 }
 
 export async function getNeeruPositionDetail(
@@ -126,17 +148,20 @@ export async function getNeeruPositionDetail(
   const address = args.address.toLowerCase()
 
   const { rows } = await args.db.query<OpenRow>(
-    `SELECT position_id::text AS position_id,
-            category,
-            amount::text,
-            start_ts::text AS start_ts,
-            end_ts::text AS end_ts,
-            deposit_block::text AS deposit_block,
-            deposit_tx_hash
-       FROM neeru_positions
-      WHERE user_address = $1
-        AND closed = FALSE
-      ORDER BY position_id ASC`,
+    `SELECT p.position_id::text AS position_id,
+            p.category,
+            p.amount::text AS amount,
+            p.start_ts::text AS start_ts,
+            p.end_ts::text AS end_ts,
+            p.deposit_block::text AS deposit_block,
+            p.deposit_tx_hash,
+            p.renewed_from_id::text AS renewed_from_id,
+            prev.amount::text AS previous_amount
+       FROM neeru_positions p
+       LEFT JOIN neeru_positions prev ON prev.position_id = p.renewed_from_id
+      WHERE p.user_address = $1
+        AND p.closed = FALSE
+      ORDER BY p.position_id ASC`,
     [address],
   )
 
@@ -313,6 +338,8 @@ export async function getNeeruPositionDetail(
 
   const positions: NeeruPositionDetail[] = []
   const tsNow = nowSeconds()
+  const freeWindowSecs =
+    args.freeWindowSecs !== undefined ? args.freeWindowSecs : NEERU_FREE_WINDOW_SECS
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!
@@ -351,6 +378,11 @@ export async function getNeeruPositionDetail(
     const totalWei = amountWei + interestAfterPenaltyWei
 
     const monthlyPct = monthlyYieldPercent(rateRaw)
+    const term =
+      freeWindowSecs != null
+        ? termStatus(endTs, row.category === 0 || endTs === 0, tsNow, freeWindowSecs)
+        : {}
+    const previousWei = row.previous_amount != null ? BigInt(row.previous_amount) : null
 
     positions.push({
       positionId: row.position_id,
@@ -364,7 +396,17 @@ export async function getNeeruPositionDetail(
       endTs,
       depositBlock: Number(row.deposit_block),
       depositTxHash: row.deposit_tx_hash,
-      renewedFromPositionId: null,
+      renewedFromPositionId: row.renewed_from_id ?? null,
+      ...term,
+      ...(previousWei !== null
+        ? {
+            previousAmount: decimalString(previousWei, decimals),
+            renewalInterestAdded: decimalString(
+              amountWei > previousWei ? amountWei - previousWei : 0n,
+              decimals,
+            ),
+          }
+        : {}),
       currentPayoutIfClosed: {
         amount: amountStr,
         interest: accruedStr,
