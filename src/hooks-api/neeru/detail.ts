@@ -46,7 +46,7 @@ interface OpenRow {
   previous_amount: string | null
 }
 
-export type NeeruTermStatus = 'running' | 'free_window' | 'renewing'
+export type NeeruTermStatus = 'active' | 'claimable' | 'pending'
 
 export interface CurrentPayoutIfClosed {
   amount: string
@@ -123,7 +123,7 @@ export interface GetNeeruPositionDetailArgs {
   rpc: NeeruIndexerRpcClient
   now?: () => number
   nowSeconds?: () => number
-  freeWindowSecs?: number
+  freeWindowSecs?: number | null
 }
 
 export function termStatus(
@@ -132,11 +132,11 @@ export function termStatus(
   nowTs: number,
   freeWindowSecs: number,
 ): { status: NeeruTermStatus; freeUntilTs?: number } {
-  if (flexible) return { status: 'running' }
+  if (flexible) return { status: 'active' }
   const freeUntilTs = endTs + freeWindowSecs
-  if (nowTs < endTs) return { status: 'running', freeUntilTs }
-  if (nowTs < freeUntilTs) return { status: 'free_window', freeUntilTs }
-  return { status: 'renewing', freeUntilTs }
+  if (nowTs < endTs) return { status: 'active', freeUntilTs }
+  if (nowTs < freeUntilTs) return { status: 'claimable', freeUntilTs }
+  return { status: 'pending', freeUntilTs }
 }
 
 export async function getNeeruPositionDetail(
@@ -338,7 +338,8 @@ export async function getNeeruPositionDetail(
 
   const positions: NeeruPositionDetail[] = []
   const tsNow = nowSeconds()
-  const freeWindowSecs = args.freeWindowSecs ?? NEERU_FREE_WINDOW_SECS
+  const freeWindowSecs =
+    args.freeWindowSecs !== undefined ? args.freeWindowSecs : NEERU_FREE_WINDOW_SECS
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!
@@ -377,7 +378,10 @@ export async function getNeeruPositionDetail(
     const totalWei = amountWei + interestAfterPenaltyWei
 
     const monthlyPct = monthlyYieldPercent(rateRaw)
-    const term = termStatus(endTs, row.category === 0 || endTs === 0, tsNow, freeWindowSecs)
+    const term =
+      freeWindowSecs != null
+        ? termStatus(endTs, row.category === 0 || endTs === 0, tsNow, freeWindowSecs)
+        : {}
     const previousWei = row.previous_amount != null ? BigInt(row.previous_amount) : null
 
     positions.push({
