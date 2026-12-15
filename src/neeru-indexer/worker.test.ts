@@ -410,6 +410,7 @@ describe('runTick', () => {
       endTs.toString(),
       '1234568',
       txHash,
+      null,
     ])
   })
 })
@@ -569,6 +570,7 @@ describe('handleKindA', () => {
       '1707776000',
       '1234568',
       '0x' + 'aa'.repeat(32),
+      null,
     ])
   })
 })
@@ -682,6 +684,7 @@ describe('handleKindD', () => {
       endTs.toString(),
       '1350000',
       txHash,
+      oldId.toString(),
     ])
   })
 

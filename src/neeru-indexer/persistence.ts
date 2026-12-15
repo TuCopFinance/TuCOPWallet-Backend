@@ -155,6 +155,7 @@ async function insertRow(
     endTs: bigint
     blockNumber: bigint
     txHash: string
+    renewedFrom?: bigint
   },
   onConflictDoNothing: boolean,
 ): Promise<void> {
@@ -171,8 +172,9 @@ async function insertRow(
        end_ts,
        deposit_block,
        deposit_tx_hash,
-       closed
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE)
+       closed,
+       renewed_from_id
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, $9)
      ${conflictClause}`,
     [
       row.id.toString(),
@@ -183,6 +185,7 @@ async function insertRow(
       row.endTs.toString(),
       row.blockNumber.toString(),
       row.txHash,
+      row.renewedFrom?.toString() ?? null,
     ],
   )
 }
@@ -318,6 +321,7 @@ export async function handleKindD(
       endTs: args.endTs,
       blockNumber: args.blockNumber,
       txHash: args.txHash,
+      renewedFrom: args.oldId,
     },
     false,
   )

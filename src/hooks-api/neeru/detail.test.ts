@@ -2,6 +2,7 @@ import type { NeeruIndexerRpcClient } from '../../neeru-indexer/rpc'
 import {
   _resetHooksApiNeeruDetailCacheForTests,
   getNeeruPositionDetail,
+  termStatus,
 } from './detail'
 
 const USER = '0x1111111111111111111111111111111111111111'
@@ -121,6 +122,8 @@ interface FakeRow {
   end_ts: string
   deposit_block: string
   deposit_tx_hash: string
+  renewed_from_id?: string | null
+  previous_amount?: string | null
 }
 
 function buildFakeDb(opts: {
@@ -518,5 +521,106 @@ describe('getNeeruPositionDetail', () => {
     })
     // Past TTL: cat read + penalty + decimals re-fetched -> 5 again.
     expect(callsLog[2]!.contracts).toHaveLength(5)
+  })
+
+  describe('term status and renewals', () => {
+    const END = 1_800_000_000
+    const WEEK = 604_800
+    const PRINCIPAL = 20_000n * 10n ** 18n
+    const ACCRUED = 200n * 10n ** 18n
+
+    function termRow(over: Partial<FakeRow> = {}): FakeRow {
+      return {
+        position_id: '61',
+        category: 1,
+        amount: PRINCIPAL.toString(),
+        start_ts: String(END - 2_592_000),
+        end_ts: String(END),
+        deposit_block: '1000',
+        deposit_tx_hash: TX_HASH_1,
+        ...over,
+      }
+    }
+
+    async function detailAt(nowTs: number, row: FakeRow, freeWindowSecs?: number) {
+      const { rpc } = buildFakeRpc({
+        penaltyBps: 2000n,
+        secsByCategory: new Map([[1, 2_592_000n]]),
+        accruedByPositionId: new Map([[row.position_id, ACCRUED]]),
+      })
+      const { db, queries } = buildFakeDb({ rows: [row], lastScannedBlock: '1' })
+      const res = await getNeeruPositionDetail({
+        address: USER,
+        db: db as never,
+        rpc,
+        now: () => nowTs * 1000,
+        nowSeconds: () => nowTs,
+        freeWindowSecs,
+      })
+      return { p: res.positions[0]!, queries }
+    }
+
+    it('maps time to running, free_window and renewing', () => {
+      expect(termStatus(END, false, END - 1, WEEK)).toEqual({ status: 'running', freeUntilTs: END + WEEK })
+      expect(termStatus(END, false, END, WEEK)).toEqual({ status: 'free_window', freeUntilTs: END + WEEK })
+      expect(termStatus(END, false, END + WEEK - 1, WEEK)).toEqual({ status: 'free_window', freeUntilTs: END + WEEK })
+      expect(termStatus(END, false, END + WEEK, WEEK)).toEqual({ status: 'renewing', freeUntilTs: END + WEEK })
+      expect(termStatus(0, true, END, WEEK)).toEqual({ status: 'running' })
+    })
+
+    it('charges the penalty only before endTs', async () => {
+      const { p } = await detailAt(END - 3 * 86_400, termRow())
+      expect(p.status).toBe('running')
+      expect(p.freeUntilTs).toBe(END + WEEK)
+      expect(p.currentPayoutIfClosed.isEarly).toBe(true)
+      expect(p.currentPayoutIfClosed.interestAfterPenalty).toBe('160')
+    })
+
+    it('pays full interest in the free window', async () => {
+      const { p } = await detailAt(END + 3 * 86_400, termRow())
+      expect(p.status).toBe('free_window')
+      expect(p.currentPayoutIfClosed.isEarly).toBe(false)
+      expect(p.currentPayoutIfClosed.penaltyBps).toBe(2000)
+      expect(p.currentPayoutIfClosed.interestAfterPenalty).toBe('200')
+      expect(p.currentPayoutIfClosed.total).toBe('20200')
+    })
+
+    it('pays full interest after the free window while the renewal is not indexed yet', async () => {
+      const { p } = await detailAt(END + WEEK + 3_600, termRow())
+      expect(p.status).toBe('renewing')
+      expect(p.currentPayoutIfClosed.isEarly).toBe(false)
+      expect(p.currentPayoutIfClosed.interestAfterPenalty).toBe('200')
+      expect(p.currentPayoutIfClosed.total).toBe('20200')
+    })
+
+    it('honours a configured free window', async () => {
+      const { p } = await detailAt(END + 3_600, termRow(), 1_800)
+      expect(p.status).toBe('renewing')
+      expect(p.freeUntilTs).toBe(END + 1_800)
+    })
+
+    it('flexible positions are always running and carry no freeUntilTs', async () => {
+      const { p } = await detailAt(END + 10 * WEEK, termRow({ category: 0, end_ts: '0' }))
+      expect(p.status).toBe('running')
+      expect(p).not.toHaveProperty('freeUntilTs')
+    })
+
+    it('links a renewed position to the one it came from', async () => {
+      const { p, queries } = await detailAt(
+        END - 86_400,
+        termRow({ renewed_from_id: '17', previous_amount: (19_800n * 10n ** 18n).toString() }),
+      )
+      expect(queries[0]!.sql).toMatch(/LEFT JOIN neeru_positions prev ON prev.position_id = p.renewed_from_id/)
+      expect(p.renewedFromPositionId).toBe('17')
+      expect(p.previousAmount).toBe('19800')
+      expect(p.renewalInterestAdded).toBe('200')
+    })
+
+    it('leaves renewal fields out for a position that was not renewed', async () => {
+      const { p } = await detailAt(END - 86_400, termRow({ renewed_from_id: null, previous_amount: null }))
+      expect(p.renewedFromPositionId).toBeNull()
+      expect(p).not.toHaveProperty('previousAmount')
+      expect(p).not.toHaveProperty('renewalInterestAdded')
+    })
   })
 })
