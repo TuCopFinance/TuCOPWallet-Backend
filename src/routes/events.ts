@@ -83,7 +83,9 @@ class EtherscanFailure extends Error {
 const EMPTY_RE = /no (?:records|transactions|logs) found/i
 
 function truncate(text: string): string {
-  return redactUpstreamString(text).slice(0, DETAIL_MAX)
+  const key = process.env.ETHERSCAN_API_KEY
+  const unkeyed = key ? text.split(key).join('<redacted>') : text
+  return redactUpstreamString(unkeyed).slice(0, DETAIL_MAX)
 }
 
 export function classifyNotOk(message: string, result: unknown): EtherscanFailureReason {
@@ -209,7 +211,7 @@ router.get('/events', async (req: Request, res: Response) => {
     failure = err instanceof EtherscanFailure ? err : new EtherscanFailure('network', truncate(String(err)))
   }
 
-  const detail = failure.detail.split(apiKey).join('<redacted>')
+  const detail = failure.detail
   log.warn(
     JSON.stringify({
       event: 'etherscan_failure',

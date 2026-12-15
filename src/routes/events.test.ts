@@ -203,6 +203,21 @@ describe('GET /events', () => {
       expect(captureSpy.mock.calls.filter(([m]) => String(m).startsWith('http_'))).toHaveLength(0)
     })
 
+    it('redacts a bare key even when it straddles the detail cut', async () => {
+      process.env.ETHERSCAN_API_KEY = 'K'.repeat(32)
+      const prefix = 'Error: '.padEnd(190, 'y')
+      fetchSpy.mockResolvedValue(
+        etherscan({ status: '0', message: 'NOTOK', result: prefix + 'K'.repeat(32) + ' tail' }),
+      )
+
+      const res = await request(app).get(path)
+
+      expect(res.status).toBe(502)
+      const detail = lastCapture().ctx.extra?.detail ?? ''
+      expect(detail).not.toContain('KKKK')
+      expect(detail.length).toBeLessThanOrEqual(200)
+    })
+
     it('gives up after one retry and answers 502 when nothing is cached', async () => {
       fetchSpy.mockResolvedValueOnce(RATE()).mockResolvedValueOnce(RATE())
 
