@@ -93,7 +93,7 @@ export function classifyNotOk(message: string, result: unknown): EtherscanFailur
   if (/rate limit|too many/i.test(text)) return 'rate_limit'
   if (/time ?out|timed out/i.test(text)) return 'timeout'
   if (/api ?key/i.test(text)) return 'invalid_key'
-  if (/not supported|upgrade|plan/i.test(text)) return 'plan_unsupported'
+  if (/not supported|upgrade|\bplan\b/i.test(text)) return 'plan_unsupported'
   if (result === undefined || result === null || result === '') return 'notok_empty'
   if (Array.isArray(result) && result.length === 0) return 'notok_empty'
   return 'notok_other'
@@ -182,7 +182,7 @@ router.get('/events', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'invalid block range' })
   }
 
-  const cacheKey = [address, topic0 ?? '', topic1 ?? '', fromBlock, toBlock].join('|')
+  const cacheKey = [address, topic0?.toLowerCase() ?? '', topic1?.toLowerCase() ?? '', fromBlock, toBlock].join('|')
   const cached = cache.get(cacheKey)
   const now = Date.now()
   if (cached && now - cached.at < FRESH_MS) {

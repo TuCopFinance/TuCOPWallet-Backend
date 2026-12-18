@@ -158,6 +158,7 @@ describe('GET /events', () => {
       expect(classifyNotOk('NOTOK', '')).toBe('notok_empty')
       expect(classifyNotOk('NOTOK', null)).toBe('notok_empty')
       expect(classifyNotOk('NOTOK', 'Error! Something else')).toBe('notok_other')
+      expect(classifyNotOk('NOTOK', 'No explanation given')).toBe('notok_other')
     })
 
     it('retries once on a transient reason and serves the second answer', async () => {
@@ -250,6 +251,17 @@ describe('GET /events', () => {
         expect(fetchSpy).toHaveBeenCalledTimes(calls)
         expect(lastCapture().ctx.tags.status).toBe(reason)
       }
+    })
+
+    it('treats topics case-insensitively in the cache', async () => {
+      fetchSpy.mockResolvedValueOnce(OK([{ topics: ['0x1'] }]))
+      await request(app).get(path)
+
+      const upper = `/events?address=${WHITELISTED}&topic0=0x${'A'.repeat(64)}&topic1=0x${'0'.repeat(24)}${'B'.repeat(40)}`
+      const res = await request(app).get(upper)
+
+      expect(res.body).toEqual({ events: [{ topics: ['0x1'] }] })
+      expect(fetchSpy).toHaveBeenCalledTimes(1)
     })
 
     it('serves the cached answer for a minute without calling Etherscan', async () => {
