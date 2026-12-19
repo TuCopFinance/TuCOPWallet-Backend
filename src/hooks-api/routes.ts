@@ -6,7 +6,7 @@
 import { Router, type Request, type Response } from 'express'
 import { getDb } from '../lib/db'
 import { HEX_ADDRESS_RE } from '../lib/hex'
-import { reportUpstreamFailure } from '../lib/errorReporting'
+import { reportUpstreamFailure, setErrorTags } from '../lib/errorReporting'
 import { createLogger } from '../lib/logger'
 import {
   getPositions as getAllbridgePositions,
@@ -19,6 +19,7 @@ import {
   type NeeruIndexerRpcClient,
 } from '../neeru-indexer/rpc'
 import { hooksApiConfigured } from './config'
+import { recallLastGood, rememberLastGood, upstreamReason } from './lastGood'
 import { mountNeeruDetailRoute } from './neeru/detail-route'
 import {
   getNeeruEarnPositions,
@@ -68,6 +69,30 @@ function parseNetworkIds(raw: unknown): NetworkId[] | null {
   return out
 }
 
+function upstreamFailed<T>(
+  res: Response,
+  provider: 'allbridge' | 'neeru',
+  action: 'positions' | 'earn_positions',
+  key: string,
+  err: unknown,
+): T[] | undefined {
+  const reason = upstreamReason(err)
+  const cached = recallLastGood<T[]>(key)
+  log.warn(
+    JSON.stringify({
+      event: 'positions_upstream_failure',
+      provider,
+      action,
+      reason,
+      served_last_good: cached !== undefined,
+      detail: (err instanceof Error ? err.message : String(err)).slice(0, 200),
+    }),
+  )
+  setErrorTags(res, { provider, reason })
+  reportUpstreamFailure({ feature: 'hooks_api', provider, action, status: reason, err })
+  return cached
+}
+
 function validateAddress(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
   if (!HEX_ADDRESS_RE.test(raw)) return null
@@ -105,12 +130,11 @@ router.get('/hooks-api/getPositions', async (req: Request, res: Response) => {
         networkId: 'celo-mainnet',
         address,
       })
+      rememberLastGood(`positions|allbridge|${address}`, allbridge)
       out.push(...allbridge)
     } catch (err) {
-      log.warn(
-        `allbridge getPositions failed: ${err instanceof Error ? err.message : String(err)}`,
-      )
-      reportUpstreamFailure({ feature: 'hooks_api', provider: 'allbridge', action: 'positions', err })
+      const cached = upstreamFailed<Position>(res, 'allbridge', 'positions', `positions|allbridge|${address}`, err)
+      if (cached) out.push(...cached)
       partialFailure.allbridge = true
     }
   }
@@ -122,19 +146,24 @@ router.get('/hooks-api/getPositions', async (req: Request, res: Response) => {
         db,
         rpc: getSharedNeeruRpc(),
       })
+      rememberLastGood(`positions|neeru|${address}`, neeru)
       out.push(...neeru)
     } catch (err) {
-      log.warn(
-        `neeru getHeldPositions failed: ${err instanceof Error ? err.message : String(err)}`,
-      )
+      const cached = upstreamFailed<Position>(res, 'neeru', 'positions', `positions|neeru|${address}`, err)
+      if (cached) out.push(...cached)
       partialFailure.neeru = true
     }
   }
 
-  const body: { data: Position[]; meta?: { partialFailure: typeof partialFailure } } = {
+  const body: {
+    data: Position[]
+    degraded?: true
+    meta?: { partialFailure: typeof partialFailure }
+  } = {
     data: out,
   }
   if (partialFailure.allbridge || partialFailure.neeru) {
+    body.degraded = true
     body.meta = { partialFailure }
   }
   res.json(body)
@@ -183,19 +212,18 @@ router.get(
         })
         // Allbridge returns AppTokenPosition + ContractPosition; the
         // EarnPositions surface only emits the app-token entries.
-        for (const p of allbridge) {
-          if (p.type === 'app-token') out.push(p as EarnPosition)
-        }
+        const earn = allbridge.filter((p) => p.type === 'app-token') as EarnPosition[]
+        rememberLastGood(`earn|allbridge|${address ?? ''}`, earn)
+        out.push(...earn)
       } catch (err) {
-        log.warn(
-          `allbridge getPositions (earn) failed: ${err instanceof Error ? err.message : String(err)}`,
-        )
-        reportUpstreamFailure({
-          feature: 'hooks_api',
-          provider: 'allbridge',
-          action: 'earn_positions',
+        const cached = upstreamFailed<EarnPosition>(
+          res,
+          'allbridge',
+          'earn_positions',
+          `earn|allbridge|${address ?? ''}`,
           err,
-        })
+        )
+        if (cached) out.push(...cached)
         partialFailure.allbridge = true
       }
     }
@@ -214,11 +242,17 @@ router.get(
             db,
             rpc: getSharedNeeruRpc(),
           })
+          rememberLastGood(`earn|neeru|${address ?? ''}`, neeru)
           out.push(...neeru)
         } catch (err) {
-          log.warn(
-            `neeru getEarnPositions failed: ${err instanceof Error ? err.message : String(err)}`,
+          const cached = upstreamFailed<EarnPosition>(
+            res,
+            'neeru',
+            'earn_positions',
+            `earn|neeru|${address ?? ''}`,
+            err,
           )
+          if (cached) out.push(...cached)
           partialFailure.neeru = true
         }
       }
@@ -231,9 +265,11 @@ router.get(
 
     const body: {
       data: EarnPosition[]
+      degraded?: true
       meta?: { partialFailure: typeof partialFailure }
     } = { data: filtered }
     if (partialFailure.allbridge || partialFailure.neeru) {
+      body.degraded = true
       body.meta = { partialFailure }
     }
     res.json(body)
