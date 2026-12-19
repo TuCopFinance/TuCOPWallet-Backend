@@ -255,4 +255,31 @@ describe('GET /metrics', () => {
     // pg pool gauges (set to 0 since db is mocked)
     expect(body).toMatch(/pg_pool_total/)
   })
+
+  describe('with METRICS_TOKEN set', () => {
+    beforeEach(() => {
+      process.env.METRICS_TOKEN = 'scrape-secret'
+      mockGetBalance.mockResolvedValue(1n)
+    })
+    afterEach(() => {
+      delete process.env.METRICS_TOKEN
+    })
+
+    it('answers 401 without a token', async () => {
+      const res = await request(app).get('/metrics')
+      expect(res.status).toBe(401)
+      expect(res.text).not.toMatch(/process_cpu_user_seconds_total/)
+    })
+
+    it('answers 401 with a wrong token or scheme', async () => {
+      expect((await request(app).get('/metrics').set('Authorization', 'Bearer nope')).status).toBe(401)
+      expect((await request(app).get('/metrics').set('Authorization', 'scrape-secret')).status).toBe(401)
+    })
+
+    it('serves metrics with the right bearer token', async () => {
+      const res = await request(app).get('/metrics').set('Authorization', 'Bearer scrape-secret')
+      expect(res.status).toBe(200)
+      expect(res.text).toMatch(/process_cpu_user_seconds_total/)
+    })
+  })
 })
