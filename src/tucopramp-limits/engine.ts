@@ -603,10 +603,30 @@ export async function check(
 // pg-pool only listens while the client sits idle: unheard, that event would
 // crash the process. The pending query rejects on its own, so the listener
 // only remembers the error, and release() then discards the broken client.
+const CHECKOUT_TIMEOUT_RE = /connection timeout|timeout exceeded when trying to connect/i
+const CHECKOUT_RETRY_DELAY_MS = 200
+
+export function isCheckoutTimeout(err: unknown): boolean {
+  return err instanceof Error && CHECKOUT_TIMEOUT_RE.test(err.message)
+}
+
+// Only the checkout is retried: nothing has been sent on the connection yet,
+// so a second attempt cannot repeat a write.
+async function connectWithRetry(pool: Pick<Pool, 'connect'>): Promise<PoolClient> {
+  try {
+    return await pool.connect()
+  } catch (err) {
+    if (!isCheckoutTimeout(err)) throw err
+    log.warn(`database checkout timed out, retrying once: ${(err as Error).message}`)
+    await new Promise((resolve) => setTimeout(resolve, CHECKOUT_RETRY_DELAY_MS))
+    return pool.connect()
+  }
+}
+
 export async function checkout(
   pool: Pick<Pool, 'connect'>,
 ): Promise<{ conn: PoolClient; done: (failed?: unknown) => void }> {
-  const conn = await pool.connect()
+  const conn = await connectWithRetry(pool)
   let broken: Error | undefined
   const onError = (err: Error): void => {
     broken = err
