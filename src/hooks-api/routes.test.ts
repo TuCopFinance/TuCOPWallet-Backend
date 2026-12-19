@@ -38,10 +38,21 @@ jest.mock('./neeru/trigger', () => ({
     neeruBuildWithdrawPrincipalOnlyTxsMock(args),
 }))
 
+const reportUpstreamFailureMock = jest.fn()
+jest.mock('../lib/errorReporting', () => {
+  const actual = jest.requireActual('../lib/errorReporting')
+  return {
+    ...actual,
+    reportUpstreamFailure: (args: unknown) => reportUpstreamFailureMock(args),
+  }
+})
+
 // app must be imported AFTER the mocks above so the router pulls the
 // mocked modules.
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { app } = require('../app') as typeof import('../app')
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { _resetLastGoodForTests } = require('./lastGood') as typeof import('./lastGood')
 
 function buildAllbridgeApp(positionId: string) {
   return {
@@ -112,6 +123,8 @@ beforeEach(() => {
   neeruBuildWithdrawTxsMock.mockReset()
   neeruBuildWithdrawPrincipalOnlyTxsMock.mockReset()
   dbStub = { query: jest.fn(async () => ({ rows: [], rowCount: 0 })) }
+  reportUpstreamFailureMock.mockReset()
+  _resetLastGoodForTests()
 })
 
 describe('GET /hooks-api/getPositions', () => {
@@ -164,6 +177,96 @@ describe('GET /hooks-api/getPositions', () => {
     expect(res.body.data).toHaveLength(1)
     expect(res.body.data[0].appId).toBe('allbridge')
     expect(neeruGetHeldPositionsMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('positions when an upstream fails', () => {
+  const ALLBRIDGE_ID = 'celo-mainnet:0xfb2c7c10e731ebe96dabdf4a96d656bfe8e2b5af'
+
+  it('carries no degraded flag when every upstream answers', async () => {
+    allbridgeGetPositionsMock.mockResolvedValueOnce([buildAllbridgeApp(ALLBRIDGE_ID)])
+    neeruGetHeldPositionsMock.mockResolvedValueOnce([])
+
+    const res = await request(app).get(`/hooks-api/getPositions?address=${USER}`)
+
+    expect(res.body).not.toHaveProperty('degraded')
+    expect(res.body).not.toHaveProperty('meta')
+    expect(reportUpstreamFailureMock).not.toHaveBeenCalled()
+  })
+
+  it('flags degraded and reports the reason when there is no last good answer', async () => {
+    allbridgeGetPositionsMock.mockRejectedValueOnce(Object.assign(new Error('x'), { reason: 'token_info' }))
+    neeruGetHeldPositionsMock.mockResolvedValueOnce([buildNeeruApp(0, '10')])
+
+    const res = await request(app).get(`/hooks-api/getPositions?address=${USER}`)
+
+    expect(res.status).toBe(200)
+    expect(res.body.degraded).toBe(true)
+    expect(res.body.meta).toEqual({ partialFailure: { allbridge: true } })
+    expect(res.body.data.map((p: { appId: string }) => p.appId)).toEqual(['neeru-vaults'])
+    expect(reportUpstreamFailureMock).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'allbridge', action: 'positions', status: 'token_info' }),
+    )
+  })
+
+  it('serves the last good answer for that address, marked degraded', async () => {
+    allbridgeGetPositionsMock.mockResolvedValueOnce([buildAllbridgeApp(ALLBRIDGE_ID)])
+    neeruGetHeldPositionsMock.mockResolvedValueOnce([buildNeeruApp(1, '50')])
+    await request(app).get(`/hooks-api/getPositions?address=${USER}`)
+
+    allbridgeGetPositionsMock.mockRejectedValueOnce(new Error('request timed out'))
+    neeruGetHeldPositionsMock.mockResolvedValueOnce([buildNeeruApp(1, '60')])
+    const res = await request(app).get(`/hooks-api/getPositions?address=${USER}`)
+
+    expect(res.body.degraded).toBe(true)
+    expect(res.body.data.map((p: { appId: string }) => p.appId)).toEqual(['allbridge', 'neeru-vaults'])
+    expect(res.body.data[1].balance).toBe('60')
+    expect(reportUpstreamFailureMock).toHaveBeenCalledWith(expect.objectContaining({ status: 'timeout' }))
+  })
+
+  it('never serves another address its cached answer', async () => {
+    allbridgeGetPositionsMock.mockResolvedValueOnce([buildAllbridgeApp(ALLBRIDGE_ID)])
+    neeruGetHeldPositionsMock.mockResolvedValue([])
+    await request(app).get(`/hooks-api/getPositions?address=${USER}`)
+
+    const other = '0x2222222222222222222222222222222222222222'
+    allbridgeGetPositionsMock.mockRejectedValueOnce(new Error('boom'))
+    const res = await request(app).get(`/hooks-api/getPositions?address=${other}`)
+
+    expect(res.body.degraded).toBe(true)
+    expect(res.body.data).toEqual([])
+  })
+
+  it('reports a Neeru failure too and serves its last good answer', async () => {
+    allbridgeGetPositionsMock.mockResolvedValue([])
+    neeruGetHeldPositionsMock.mockResolvedValueOnce([buildNeeruApp(2, '5')])
+    await request(app).get(`/hooks-api/getPositions?address=${USER}`)
+
+    neeruGetHeldPositionsMock.mockRejectedValueOnce(new Error('fetch failed'))
+    const res = await request(app).get(`/hooks-api/getPositions?address=${USER}`)
+
+    expect(res.body.degraded).toBe(true)
+    expect(res.body.meta).toEqual({ partialFailure: { neeru: true } })
+    expect(res.body.data).toHaveLength(1)
+    expect(reportUpstreamFailureMock).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'neeru', action: 'positions', status: 'network' }),
+    )
+  })
+
+  it('does the same for getEarnPositions', async () => {
+    allbridgeGetPositionsMock.mockResolvedValueOnce([buildAllbridgeApp(ALLBRIDGE_ID)])
+    neeruGetEarnPositionsMock.mockResolvedValue([])
+    const ok = await request(app).get('/hooks-api/getEarnPositions')
+    expect(ok.body).not.toHaveProperty('degraded')
+
+    allbridgeGetPositionsMock.mockRejectedValueOnce(new Error('boom'))
+    const res = await request(app).get('/hooks-api/getEarnPositions')
+
+    expect(res.body.degraded).toBe(true)
+    expect(res.body.data.map((p: { appId: string }) => p.appId)).toEqual(['allbridge'])
+    expect(reportUpstreamFailureMock).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'allbridge', action: 'earn_positions', status: 'error' }),
+    )
   })
 })
 

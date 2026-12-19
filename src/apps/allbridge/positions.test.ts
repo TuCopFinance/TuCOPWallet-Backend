@@ -7,7 +7,7 @@
 // the `getAllbridgeTokenInfo` boundary so no network is required.
 
 import type { Address } from 'viem'
-import { clearAllbridgeApiCache } from './api'
+import { clearAllbridgeApiCache, getAllbridgeTokenInfo } from './api'
 import { getPositions, getTokenId, getRewardPositionId } from './positions'
 import { __setCeloPublicClientForTests } from './rpc'
 import type { AppTokenPosition, ContractPosition } from './types'
@@ -269,5 +269,22 @@ describe('allbridge positions', () => {
         poolAddress: POOL_ADDRESS_CHECKSUM,
       }),
     ).toBe(`celo-mainnet:${POOL_ADDRESS_LOWER}:supply-incentives`)
+  })
+
+  it('throws instead of answering empty when token info is unavailable', async () => {
+    jest.mocked(getAllbridgeTokenInfo).mockResolvedValueOnce(undefined)
+    await expect(getPositions({ networkId: 'celo-mainnet', address: FIXTURE_WALLET })).rejects.toMatchObject({
+      reason: 'token_info',
+    })
+  })
+
+  it('throws when every pool read fails', async () => {
+    const mockClient = buildMockClient(() => {
+      throw new Error('rpc down')
+    })
+    __setCeloPublicClientForTests(mockClient as unknown as Parameters<typeof __setCeloPublicClientForTests>[0])
+    await expect(getPositions({ networkId: 'celo-mainnet', address: FIXTURE_WALLET })).rejects.toMatchObject({
+      reason: 'pool_reads',
+    })
   })
 })

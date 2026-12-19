@@ -295,6 +295,13 @@ function buildLpPosition(
   }
 }
 
+export class AllbridgeUnavailableError extends Error {
+  constructor(readonly reason: 'token_info' | 'pool_reads') {
+    super(`allbridge ${reason} unavailable`)
+    this.name = 'AllbridgeUnavailableError'
+  }
+}
+
 export interface GetPositionsArgs {
   networkId: NetworkId
   address?: string
@@ -305,7 +312,7 @@ export async function getPositions({
   address,
 }: GetPositionsArgs): Promise<Position[]> {
   const tokenInfos = (await getAllbridgeTokenInfo({ networkId }))?.tokens
-  if (!tokenInfos) return []
+  if (!tokenInfos) throw new AllbridgeUnavailableError('token_info')
 
   const metricsList = await Promise.all(
     tokenInfos.map(async (tokenInfo) => {
@@ -321,6 +328,10 @@ export async function getPositions({
       }
     }),
   )
+
+  if (tokenInfos.length > 0 && metricsList.every((m) => m === null)) {
+    throw new AllbridgeUnavailableError('pool_reads')
+  }
 
   const out: Position[] = []
   for (let i = 0; i < tokenInfos.length; i++) {
