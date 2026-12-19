@@ -436,6 +436,7 @@ const envSchema = z.object({
   // Sent as `Authorization: Bearer <TX_ADMIN_TOKEN>` in the request
   // header. Constant-time compared so timing does not leak the value.
   TX_ADMIN_TOKEN: z.string().optional(),
+  METRICS_TOKEN: z.string().optional(),
 
   // Neeru contract (REQUIRED if NEERU_INDEXER_ENABLED=true; refined below)
   NEERU_INDEXER_GENESIS_BLOCK: z.coerce.bigint().optional(),

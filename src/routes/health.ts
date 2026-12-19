@@ -2,6 +2,7 @@
 // Public docs: `docs/api.md` sections "/health", "/ready", "/health/relay",
 // "/metrics". Any change to `/ready` field shape or warmup gate behavior
 // must update both.
+import { createHash, timingSafeEqual } from 'crypto'
 import { Router, Request, Response } from 'express'
 import { isNeeruWarmupReady } from '../hooks-api/neeru/warmup'
 import { getSharedCeloClient } from '../lib/celoClient'
@@ -163,7 +164,21 @@ router.get('/health/relay', async (_req: Request, res: Response) => {
 
 // Prometheus scrape endpoint. Refreshes the relay balance gauge before
 // emitting so the value is current when the scrape lands.
-router.get('/metrics', async (_req: Request, res: Response) => {
+function bearerMatches(header: string | undefined, token: string): boolean {
+  const match = /^Bearer (.+)$/.exec(header ?? '')
+  if (!match) return false
+  const a = createHash('sha256').update(match[1]!).digest()
+  const b = createHash('sha256').update(token).digest()
+  return timingSafeEqual(a, b)
+}
+
+// Read per request so the token can be set or rotated without a code change.
+router.get('/metrics', async (req: Request, res: Response) => {
+  const token = process.env.METRICS_TOKEN
+  if (token && !bearerMatches(req.headers.authorization, token)) {
+    res.setHeader('www-authenticate', 'Bearer')
+    return res.status(401).json({ error: 'unauthorized' })
+  }
   await refreshRelayBalanceMetric()
   res.setHeader('content-type', metricsRegistry.contentType)
   res.send(await metricsRegistry.metrics())
