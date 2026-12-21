@@ -429,6 +429,32 @@ const envSchema = z.object({
   // Validated at first use; an invalid value fails closed with 503.
   RAMP_CLIENT_LEVELS_JSON: z.string().optional(),
 
+  // Device check in front of the ramp proxy (src/device-attestation).
+  // off: nothing changes. monitor: sessions are issued and what would be
+  // refused is counted, nothing is refused. enforce: no device session, no
+  // call to the ramp. Store builds without attestation stop working on
+  // enforce, so it waits for the release that has it.
+  DEVICE_ATTESTATION_MODE: z.enum(['off', 'monitor', 'enforce']).optional().default('off'),
+  // Signs challenges and sessions and hashes device ids. Rotating it ends
+  // every session and starts the per-device and per-address counts over.
+  DEVICE_SESSION_SECRET: z.string().min(32).optional(),
+  // JSON key of the Google Cloud service account that decodes Play Integrity
+  // tokens. Never logged.
+  PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON: z.string().optional(),
+  DEVICE_ATTESTATION_ANDROID_PACKAGE: z.string().min(1).optional().default('org.tucop'),
+  // Apple team id, a period, bundle id.
+  DEVICE_ATTESTATION_APPLE_APP_ID: z.string().min(1).optional().default('QZUQHFSF4H.org.tucop'),
+  // Accepts builds run from Xcode. Never in production.
+  DEVICE_ATTESTATION_APPLE_DEVELOPMENT: z
+    .string()
+    .optional()
+    .default('false')
+    .transform((v) => v === 'true'),
+  P2P_ORDERS_PER_WALLET_DAY: zPositiveInt.optional().default(3),
+  P2P_ORDERS_PER_DEVICE_DAY: zPositiveInt.optional().default(3),
+  P2P_ORDERS_PER_IP_HOUR: zPositiveInt.optional().default(10),
+  P2P_OPEN_ORDERS_MAX: zPositiveInt.optional().default(1),
+
   // Shared secret gating the admin endpoints (currently just
   // POST /api/admin/reset-backfill). REQUIRED for those routes to
   // respond; leaving it unset gates the route to 503 so a leaked
@@ -576,6 +602,19 @@ export function parseEnv(): Env {
     if (missing.length > 0) {
       throw new Error(
         `RAMP_CLIENT_LIMITS_ENABLED=true but these required vars are missing: ${missing.join(', ')}`,
+      )
+    }
+  }
+  if (e.DEVICE_ATTESTATION_MODE !== 'off') {
+    const missing: string[] = []
+    if (!e.DATABASE_URL || e.DATABASE_URL === 'disabled') missing.push('DATABASE_URL')
+    if (!e.DEVICE_SESSION_SECRET) missing.push('DEVICE_SESSION_SECRET')
+    if (e.DEVICE_ATTESTATION_MODE === 'enforce' && !e.PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON) {
+      missing.push('PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON')
+    }
+    if (missing.length > 0) {
+      throw new Error(
+        `DEVICE_ATTESTATION_MODE=${e.DEVICE_ATTESTATION_MODE} but these required vars are missing: ${missing.join(', ')}`,
       )
     }
   }

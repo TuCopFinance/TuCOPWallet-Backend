@@ -128,6 +128,15 @@ function inV6Block(addr: Uint8Array, block: string, prefixLength: number): boole
   return (addr[fullBytes]! & mask) === (base[fullBytes]! & mask)
 }
 
+// What to count one user's requests by. An IPv6 customer owns a whole /64 and
+// can use a new address for every call, so the /64 is the unit there.
+export function clientIpBucket(raw: string | undefined | null): string | null {
+  const ip = publicClientIp(raw)
+  if (ip === null || isIP(ip) !== 6) return ip
+  const bytes = v6ToBytes(ip)
+  return bytes ? `${Buffer.from(bytes.subarray(0, 8)).toString('hex')}/64` : null
+}
+
 // The single public address to advertise upstream, or null when there is
 // nothing we would be honest sending. Accepts whatever Express put in
 // `req.ip`, including the IPv4-mapped IPv6 form.

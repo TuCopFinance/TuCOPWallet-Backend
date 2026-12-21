@@ -216,3 +216,12 @@ export const tucoprampWebhookEventsTotal = new Counter({
   labelNames: ['type', 'outcome'],
   registers: [metricsRegistry],
 })
+
+// Device check in front of the ramp proxy. outcome: session_issued, passed,
+// rejected, would_reject (watching only).
+export const deviceGateTotal = new Counter({
+  name: 'tucopramp_device_gate_total',
+  help: 'Ramp proxy device checks by outcome and reason',
+  labelNames: ['outcome', 'reason'],
+  registers: [metricsRegistry],
+})

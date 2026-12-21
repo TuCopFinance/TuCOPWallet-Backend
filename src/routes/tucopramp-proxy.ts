@@ -55,10 +55,11 @@
 //
 // Not implemented (intentional):
 //
-// - Rate limiting: TuCOPRamp enforces per-consumer (1000 req/min) and
-//   per-wallet (60 req/min) upstream. 429 pass-through preserves
-//   `Retry-After`. Duplicating limits proxy-side would add masking
-//   without any real defense.
+// - Request rate limiting: TuCOPRamp enforces per-consumer and per-wallet
+//   rates upstream and its 429 passes through with `Retry-After`. What is
+//   limited here is who may call at all and how many orders one wallet,
+//   device or address may open (src/device-attestation): a wallet costs
+//   nothing to make, so upstream's per-wallet rate stops nobody.
 // - Response streaming: bodies buffer to memory before send. Max
 //   observed multipart proof upload is a few MB (a photo of a bank
 //   receipt); buffering is simpler + testable, and Railway's request
@@ -71,6 +72,8 @@ import {
   type Response as ExpressResponse,
 } from "express";
 import express from "express";
+import { deviceGateFor } from "../device-attestation/gate";
+import deviceRouter from "../device-attestation/routes";
 import { publicClientIp } from "../lib/clientIp";
 import { getDb } from "../lib/db";
 import { env } from "../lib/env";
@@ -221,6 +224,7 @@ const UPSTREAM_TIMEOUT_MS = 30_000;
 // photos) empirically fit under 5 MB; 10 leaves headroom for future
 // endpoints. Sits well below Railway's 32 MB request cap.
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
+const MAX_USER_AGENT_LENGTH = 300;
 
 // Wallet-signed headers pass through unchanged. Case is normalised to
 // the canonical form the wallet spec lists so the upstream sees the
@@ -348,6 +352,9 @@ router.use(
 
 // GET /api/tucopramp/client-limits and the support endpoint for levels.
 router.use(clientLimitsRouter);
+
+// POST /api/tucopramp/device/challenge and /device/session.
+router.use(deviceRouter);
 
 // ALL /api/tucopramp/v1/<...>
 //
@@ -548,6 +555,38 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   if (clientIp) {
     forwardHeaders.set("X-TuCOPRamp-Client-IP", clientIp);
   }
+  // Same relay rule as the address: upstream records which app and system the
+  // person used, instead of this server's own agent.
+  const userAgent = req
+    .header("User-Agent")
+    ?.replace(/[^\x20-\x7e]/g, "")
+    .trim()
+    .slice(0, MAX_USER_AGENT_LENGTH);
+  if (userAgent) {
+    forwardHeaders.set("X-TuCOPRamp-Client-User-Agent", userAgent);
+  }
+
+  const p2pPath =
+    matchPath === "/p2p" || matchPath.startsWith("/p2p/") ? matchPath : null;
+  const gate = await deviceGateFor({
+    method,
+    p2pPath,
+    platformPath: platformMatch,
+    header: (name) => req.header(name),
+    ip: clientIp,
+    db: getDb(),
+    now: new Date(),
+  });
+  if (gate.reject) {
+    const { status, code, extra, retryAfterSeconds } = gate.reject;
+    setErrorTags(res, { action: "device_gate" });
+    if (retryAfterSeconds) res.setHeader("Retry-After", String(retryAfterSeconds));
+    return sendError(res, status, code, {
+      ...(extra ? { extra } : {}),
+      // Trying again right away cannot help with an order limit.
+      ...(status === 429 ? { category: "limit" as const, retryable: false } : {}),
+    });
+  }
 
   // Per-client levels (src/tucopramp-limits). Enforced only with the flag on;
   // when on and the limits cannot be checked, the call does not go out. With
@@ -572,6 +611,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   } else {
     const db = getDb();
     if (!db) {
+      await gate.settle(null);
       setErrorTags(res, { action: "client_limits" });
       return sendError(res, 503, "client_limits_unavailable", {
         message: "client limits unavailable",
@@ -579,8 +619,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     }
     limitHook = await limitHookFor({
       method,
-      p2pPath:
-        matchPath === "/p2p" || matchPath.startsWith("/p2p/") ? matchPath : null,
+      p2pPath,
       platformPath: platformMatch,
       rawPath: upstreamPath,
       body: rawBody,
@@ -591,6 +630,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
       now: new Date(),
     });
     if (limitHook.reject) {
+      await gate.settle(null);
       return sendHookResponse(res, limitHook.reject);
     }
   }
@@ -610,6 +650,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     const msg = err instanceof Error ? err.message : String(err);
     log.warn(`upstream request failed: ${msg}`);
     await runAfter(limitHook, { status: 502, body: Buffer.alloc(0) });
+    await gate.settle({ status: 502, body: Buffer.alloc(0) });
     setErrorTags(res, { action: "proxy_fetch" });
     return sendError(res, 502, "upstream_unavailable", {
       message: "upstream unavailable",
@@ -622,6 +663,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   // identically.
   const responseBuffer = Buffer.from(await upstreamRes.arrayBuffer());
 
+  await gate.settle({ status: upstreamRes.status, body: responseBuffer });
   const limitOverride = await runAfter(limitHook, {
     status: upstreamRes.status,
     body: responseBuffer,

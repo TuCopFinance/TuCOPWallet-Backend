@@ -58,12 +58,13 @@ import { getDb } from '../lib/db'
 import { isTransientDbError } from '../lib/db-errors'
 import { env } from '../lib/env'
 import { markCaptured } from '../lib/errorReporting'
+import { closeOrders } from '../device-attestation/orders'
 import { createLogger } from '../lib/logger'
 import { tucoprampWebhookEventsTotal } from '../lib/metrics'
 import { Sentry } from '../lib/sentry'
 import { describeError, recordDeadLetter } from '../tucopramp-limits/dead-letters'
 import { updateOperationStatus, withTransaction } from '../tucopramp-limits/engine'
-import { accountBestEffort } from '../tucopramp-limits/report'
+import { accountBestEffort, reportLimitsFailure } from '../tucopramp-limits/report'
 
 const log = createLogger('routes:tucopramp-webhooks')
 
@@ -258,6 +259,14 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
     if (transient) return res.status(503).json({ code: 'webhook_storage_unavailable' })
     await recordDeadLetter(db, { source: 'p2p', eventId: externalRef, type, err })
     return res.status(200).json({ received: false })
+  }
+
+  // Frees the wallet's and the device's place for a new order. The app reading
+  // the order frees it too, so a failure here never costs the receipt.
+  if (env.DEVICE_ATTESTATION_MODE !== 'off') {
+    await closeOrders(db, [{ orderId: update.orderId, status: update.status }]).catch((err) =>
+      reportLimitsFailure('tucopramp_device_orders_failed', err),
+    )
   }
 
   // Audit trail, at warn so it survives the production log level. No personal
