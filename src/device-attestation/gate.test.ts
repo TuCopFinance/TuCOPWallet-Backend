@@ -55,6 +55,13 @@ const ENV: Record<string, string | undefined> = {
     client_email: 'svc@example.iam.gserviceaccount.com',
     private_key: rsa.export({ format: 'pem', type: 'pkcs8' }),
   }),
+  P2P_ORDERS_PER_WALLET_DAY: '50',
+  P2P_ORDERS_PER_DEVICE_DAY: '50',
+  P2P_ORDERS_PER_IP_HOUR: '50',
+  P2P_OPEN_ORDERS_MAX: '50',
+  DEVICE_REQUESTS_PER_IP_MINUTE: '1000',
+  RAMP_LISTS_PER_IP_MINUTE: '1000',
+  DEVICE_REJECTIONS_ALERT_AT: '2',
 }
 
 function setEnv(vars: Record<string, string | undefined>): void {
@@ -285,5 +292,13 @@ describe('the proxy without enforcement', () => {
     setEnv({ PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON: undefined, DEVICE_SESSION_SECRET: undefined })
     const { parseEnv } = jest.requireActual('../lib/env') as typeof import('../lib/env')
     expect(() => parseEnv()).toThrow(/DEVICE_SESSION_SECRET, PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON/)
+  })
+
+  it('does not boot with a limit missing or at zero, unless it is off', () => {
+    const { parseEnv } = jest.requireActual('../lib/env') as typeof import('../lib/env')
+    setEnv({ P2P_ORDERS_PER_WALLET_DAY: undefined, DEVICE_REJECTIONS_ALERT_AT: '0' })
+    expect(() => parseEnv()).toThrow(/P2P_ORDERS_PER_WALLET_DAY, DEVICE_REJECTIONS_ALERT_AT/)
+    setEnv({ DEVICE_ATTESTATION_MODE: 'off' })
+    expect(() => parseEnv()).not.toThrow()
   })
 })

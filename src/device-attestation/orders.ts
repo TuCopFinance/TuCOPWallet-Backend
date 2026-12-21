@@ -3,9 +3,7 @@ import { COMPLETED_STATUSES, RELEASED_STATUSES, withTransaction } from '../tucop
 
 const HOUR_MS = 60 * 60 * 1000
 const DAY_MS = 24 * HOUR_MS
-// A hold with no order id: the ramp never said whether it created one.
 const UNCONFIRMED_OPEN_MS = 10 * 60 * 1000
-// Nothing told us the order ended (a lost notice). It stops blocking then.
 const OPEN_ORDER_MAX_MS = 3 * DAY_MS
 const isClosed = (status: string): boolean => [...RELEASED_STATUSES, ...COMPLETED_STATUSES].includes(status)
 const PENDING = 'PENDING'

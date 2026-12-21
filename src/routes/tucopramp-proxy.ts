@@ -56,10 +56,8 @@
 // Not implemented (intentional):
 //
 // - Request rate limiting: TuCOPRamp enforces per-consumer and per-wallet
-//   rates upstream and its 429 passes through with `Retry-After`. What is
-//   limited here is who may call at all and how many orders one wallet,
-//   device or address may open (src/device-attestation): a wallet costs
-//   nothing to make, so upstream's per-wallet rate stops nobody.
+//   rates upstream and its 429 passes through with `Retry-After`. The
+//   device check in front of it lives in src/device-attestation.
 // - Response streaming: bodies buffer to memory before send. Max
 //   observed multipart proof upload is a few MB (a photo of a bank
 //   receipt); buffering is simpler + testable, and Railway's request

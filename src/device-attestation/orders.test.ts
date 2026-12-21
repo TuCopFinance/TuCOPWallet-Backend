@@ -10,7 +10,7 @@ const suite = TEST_DB ? describe : describe.skip
 
 suite('order limits', () => {
   const db = new Pool({ connectionString: TEST_DB, max: 8 })
-  const LIMITS = { perWalletDay: 3, perDeviceDay: 3, perIpHour: 5, open: 1 }
+  const LIMITS = { perWalletDay: 2, perDeviceDay: 2, perIpHour: 4, open: 1 }
   const T0 = Date.now()
   const at = (minutes: number) => new Date(T0 + minutes * 60_000)
   const who = (wallet: string, deviceRef: string | null, ipRef: string | null): OrderOwner => ({ wallet, deviceRef, ipRef })
@@ -30,17 +30,17 @@ suite('order limits', () => {
     return refusal(hold)
   }
 
-  it('allows three a day per wallet, whatever the device, and says when the next fits', async () => {
-    for (let i = 0; i < 3; i++) expect(await completed(who('w1', `d${i}`, `ip${i}`), i)).toBe('ok')
-    const fourth = await holdOrder(db, who('w1', 'd9', 'ip9'), LIMITS, null, at(60))
-    expect(fourth).toEqual({ ok: false, check: 'wallet_day', retryAfterSeconds: 23 * 3600 })
+  it('stops a wallet at its daily limit, whatever the device, and says when the next fits', async () => {
+    for (let i = 0; i < 2; i++) expect(await completed(who('w1', `d${i}`, `ip${i}`), i)).toBe('ok')
+    const over = await holdOrder(db, who('w1', 'd9', 'ip9'), LIMITS, null, at(60))
+    expect(over).toEqual({ ok: false, check: 'wallet_day', retryAfterSeconds: 23 * 3600 })
     expect(await completed(who('w1', 'd9', 'ip9'), 24 * 60 + 1)).toBe('ok')
   })
 
   it('counts a device across new wallets, and an address across devices', async () => {
-    for (let i = 0; i < 3; i++) expect(await completed(who(`a${i}`, 'phone', `ip${i}`), i)).toBe('ok')
+    for (let i = 0; i < 2; i++) expect(await completed(who(`a${i}`, 'phone', `ip${i}`), i)).toBe('ok')
     expect(await completed(who('a9', 'phone', 'ip9'), 5)).toBe('device_day')
-    for (let i = 0; i < 5; i++) expect(await completed(who(`b${i}`, `p${i}`, 'same'), i)).toBe('ok')
+    for (let i = 0; i < 4; i++) expect(await completed(who(`b${i}`, `p${i}`, 'same'), i)).toBe('ok')
     expect(await completed(who('b9', 'p9', 'same'), 6)).toBe('ip_hour')
     expect(await completed(who('b9', 'p9', 'same'), 66)).toBe('ok')
   })

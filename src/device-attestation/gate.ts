@@ -8,12 +8,9 @@ import { recordRejection } from './rejections'
 import { pseudonym, readSession, type DeviceSession } from './tokens'
 
 export const DEVICE_SESSION_HEADER = 'X-TuCOP-Device-Session'
-// Creating an order needs a session this recent, so the phone is checked again
-// at the moment that matters and not only when the app was opened.
 export const FRESH_SESSION_SECONDS = 10 * 60
 
-// Lists that are the same for everybody and that the app shows before the
-// person unlocks it, when it cannot sign for a session yet.
+// The same for everybody.
 export const PUBLIC_CATALOGUE: ReadonlyArray<string> = ['/p2p/limits', '/p2p/banks', '/document-types']
 const CREATE_ORDER: ReadonlyArray<string> = ['/p2p/onramp/orders', '/p2p/offramp/orders']
 
@@ -93,7 +90,7 @@ export async function deviceGateFor(req: GateRequest): Promise<DeviceGate> {
   const ipRef = ipBucket ? pseudonym(secret, 'ip', ipBucket) : null
 
   const refuse = (rejection: GateRejection): DeviceGate => {
-    // An hour passing is not an attack; the app renews and carries on.
+    // The app renews these on its own.
     if (rejection.code !== 'device_session_expired' && rejection.code !== 'device_session_stale') {
       recordRejection({ reason: rejection.code, enforced, wallet, deviceRef, ipRef })
     }
@@ -130,10 +127,11 @@ export async function deviceGateFor(req: GateRequest): Promise<DeviceGate> {
       db,
       { wallet, deviceRef, ipRef },
       {
-        perWalletDay: env.P2P_ORDERS_PER_WALLET_DAY,
-        perDeviceDay: env.P2P_ORDERS_PER_DEVICE_DAY,
-        perIpHour: env.P2P_ORDERS_PER_IP_HOUR,
-        open: env.P2P_OPEN_ORDERS_MAX,
+        // parseEnv does not boot without these.
+        perWalletDay: env.P2P_ORDERS_PER_WALLET_DAY ?? 0,
+        perDeviceDay: env.P2P_ORDERS_PER_DEVICE_DAY ?? 0,
+        perIpHour: env.P2P_ORDERS_PER_IP_HOUR ?? 0,
+        open: env.P2P_OPEN_ORDERS_MAX ?? 0,
       },
       req.header('Idempotency-Key')?.trim() || null,
       req.now,
@@ -153,8 +151,6 @@ export async function deviceGateFor(req: GateRequest): Promise<DeviceGate> {
     return quietly(async (upstream) => {
       const order = upstream && upstream.status >= 200 && upstream.status < 300 ? ordersIn(parse(upstream.body))[0] : undefined
       if (order) return confirmOrder(db, hold.id, order.orderId, order.status)
-      // Only a clear refusal frees the place. After a timeout or a 5xx the
-      // ramp may have created the order anyway.
       const refused = !upstream || (upstream.status >= 400 && upstream.status < 500 && upstream.status !== 408)
       if (refused && !hold.replay) await releaseOrder(db, hold.id)
     })

@@ -29,15 +29,12 @@ export const CHALLENGE_PATH = `${PREFIX}/device/challenge`
 export const SESSION_PATH = `${PREFIX}/device/session`
 const SIGNED_SESSION_PATH = '/device/session'
 const SESSION_SECONDS = 60 * 60
-// Mobile carriers put many people behind one address.
 const MINUTE_MS = 60 * 1000
-const PER_IP_MINUTE = 30
-const CATALOGUE_PER_IP_MINUTE = 120
 
-function perIp(limit: number, skip: () => boolean): RateLimitRequestHandler {
+function perIp(limit: () => number | undefined, skip: () => boolean): RateLimitRequestHandler {
   return rateLimit({
     windowMs: MINUTE_MS,
-    limit,
+    limit: () => limit() ?? 0,
     standardHeaders: true,
     legacyHeaders: false,
     skip,
@@ -48,13 +45,12 @@ function perIp(limit: number, skip: () => boolean): RateLimitRequestHandler {
 
 const router = Router()
 
-router.use([CHALLENGE_PATH, SESSION_PATH], perIp(PER_IP_MINUTE, () => env.DEVICE_ATTESTATION_MODE === 'off'))
-// These need no session, so they get a ceiling of their own instead.
+router.use([CHALLENGE_PATH, SESSION_PATH], perIp(() => env.DEVICE_REQUESTS_PER_IP_MINUTE, () => env.DEVICE_ATTESTATION_MODE === 'off'))
 router.use(
   PUBLIC_CATALOGUE.flatMap((path) => (path.startsWith('/p2p') ? [path] : [path, `/direct${path}`, `/ramp${path}`])).map(
     (path) => `${PREFIX}${path}`,
   ),
-  perIp(CATALOGUE_PER_IP_MINUTE, () => env.DEVICE_ATTESTATION_MODE !== 'enforce'),
+  perIp(() => env.RAMP_LISTS_PER_IP_MINUTE, () => env.DEVICE_ATTESTATION_MODE !== 'enforce'),
 )
 
 router.post(CHALLENGE_PATH, (_req: Request, res: Response) => {
