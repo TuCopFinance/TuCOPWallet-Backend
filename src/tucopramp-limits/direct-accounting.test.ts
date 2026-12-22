@@ -4,7 +4,7 @@ import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { Pool } from 'pg'
 import { _resetParsedEnvForTests } from '../lib/env'
-import { chargeEvent, recordOwnership } from './direct-accounting'
+import { applyDepositStage, chargeEvent, recordOwnership } from './direct-accounting'
 import { ensureClient, linkResource } from './engine'
 
 const TEST_DB = process.env.TEST_DATABASE_URL
@@ -144,6 +144,58 @@ suite('direct notices: charge, park and apply on ownership', () => {
     await expect(recordOwnership(pool, 'dep_5', 'party:missing', 'deposit')).rejects.toThrow()
     expect(await parked()).toHaveLength(1)
     expect(await operation('ev_5')).toBeNull()
+  })
+
+  const payment = (eventId: string, amount: unknown) => ({
+    event_id: eventId,
+    provider_payment_id: 'pp_db',
+    deposit_id: 'dep_pay',
+    amount,
+    received_at: '2026-12-22T10:00:00.000Z',
+  })
+  const usage = async () =>
+    (
+      await pool.query(
+        `SELECT operation_id, amount_units::text AS units, status FROM ramp_client_operations
+          WHERE operation_id LIKE 'payment:%' ORDER BY operation_id`,
+      )
+    ).rows
+
+  it('counts a payment once even when two notices name it', async () => {
+    await ensureClient(pool, 'party:pty_pay')
+    await linkResource(pool, 'dep_pay', 'party:pty_pay', 'deposit')
+    await chargeEvent(pool, 'deposit.received', 'ev_line_1', payment('ev_line_1', { amount: '25', asset: 'USDC' }), null)
+    await chargeEvent(pool, 'deposit.received', 'ev_line_2', payment('ev_line_2', { amount: '25', asset: 'USDC' }), null)
+    expect(await usage()).toEqual([{ operation_id: 'payment:pp_db', units: '25000000', status: 'received' }])
+  })
+
+  it('a returned payment is refunded, once, and a repeat changes nothing', async () => {
+    await ensureClient(pool, 'party:pty_pay')
+    await linkResource(pool, 'dep_pay', 'party:pty_pay', 'deposit')
+    await chargeEvent(pool, 'deposit.received', 'ev_r1', payment('ev_r1', { amount: '25', asset: 'USDC' }), null)
+    const returned = { provider_payment_id: 'pp_db', returned_at: '2026-12-22T12:00:00.000Z' }
+    const first = await applyDepositStage(pool, 'deposit.returned', returned)
+    expect(first).toMatchObject({ clientKey: 'party:pty_pay', service: 'deposit', status: 'refunded' })
+    await applyDepositStage(pool, 'deposit.returned', returned)
+    // An older stage arriving late does not undo the refund.
+    await applyDepositStage(pool, 'deposit.completed', {
+      provider_payment_id: 'pp_db',
+      completed_at: '2026-12-22T10:05:00.000Z',
+    })
+    expect(await usage()).toEqual([{ operation_id: 'payment:pp_db', units: '25000000', status: 'refunded' }])
+  })
+
+  it('a refund that arrives before its payment applies once the payment is charged', async () => {
+    await ensureClient(pool, 'party:pty_pay')
+    await linkResource(pool, 'dep_pay', 'party:pty_pay', 'deposit')
+    expect(
+      await applyDepositStage(pool, 'deposit.returned', {
+        provider_payment_id: 'pp_db',
+        returned_at: '2026-12-22T12:00:00.000Z',
+      }),
+    ).toBeNull()
+    await chargeEvent(pool, 'deposit.received', 'ev_r2', payment('ev_r2', { amount: '25', asset: 'USDC' }), null)
+    expect(await usage()).toEqual([{ operation_id: 'payment:pp_db', units: '25000000', status: 'refunded' }])
   })
 
   it('keeps only what charging needs while a notice waits', async () => {
