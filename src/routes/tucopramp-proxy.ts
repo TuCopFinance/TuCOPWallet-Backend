@@ -74,11 +74,23 @@ import express from "express";
 import { publicClientIp } from "../lib/clientIp";
 import { getDb } from "../lib/db";
 import { env } from "../lib/env";
-import { markCaptured, setErrorTags } from "../lib/errorReporting";
+import {
+  markCaptured,
+  reportUpstreamFailure,
+  setErrorTags,
+} from "../lib/errorReporting";
 import { sendError } from "../lib/httpError";
 import { fetchWithTimeout } from "../lib/http";
 import { createLogger } from "../lib/logger";
+import { tucoprampUpstreamSignalsTotal } from "../lib/metrics";
 import { Sentry } from "../lib/sentry";
+import {
+  clientUserAgent,
+  INTEGRATOR_WIDE_CODES,
+  isServicePaused,
+  upstreamErrorCode,
+  warnsClientIpMissing,
+} from "../lib/tucoprampUpstream";
 import {
   limitHookFor,
   recordHookFor,
@@ -548,6 +560,12 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   if (clientIp) {
     forwardHeaders.set("X-TuCOPRamp-Client-IP", clientIp);
   }
+  // Same rule as the IP: built here from the request, never copied from a
+  // caller-supplied X-TuCOPRamp-* header (those are not in the allowlist).
+  const userAgent = clientUserAgent(req.header("User-Agent"));
+  if (userAgent) {
+    forwardHeaders.set("X-TuCOPRamp-Client-User-Agent", userAgent);
+  }
 
   // Per-client levels (src/tucopramp-limits). Enforced only with the flag on;
   // when on and the limits cannot be checked, the call does not go out. With
@@ -673,11 +691,40 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     `proxy ${req.method} ${pathAfterPrefix} -> ${upstreamRes.status}` +
       (requestId ? ` request_id=${requestId}` : ""),
   );
-  if (upstreamRes.status >= 500) {
-    setErrorTags(res, {
-      action: "proxy_passthrough",
-      ...(requestId ? { upstream_request_id: requestId } : {}),
-    });
+  if (warnsClientIpMissing(upstreamRes.headers.get("TuCOPRamp-Warning"))) {
+    tucoprampUpstreamSignalsTotal.inc({ signal: "client_ip_missing" });
+    log.warn(
+      JSON.stringify({
+        event: "tucopramp_client_ip_missing",
+        method: req.method,
+        sent_ip: forwardHeaders.has("X-TuCOPRamp-Client-IP"),
+      }),
+    );
+  }
+  const upstreamCode = upstreamErrorCode(upstreamRes.status, responseBuffer);
+  if (isServicePaused(upstreamRes.status, upstreamCode)) {
+    // A pause TuCOP chose: answered as is, counted, never an error event.
+    tucoprampUpstreamSignalsTotal.inc({ signal: "service_paused" });
+    setErrorTags(res, { action: "service_paused" });
+    markCaptured(res);
+  } else {
+    if (upstreamCode && INTEGRATOR_WIDE_CODES.has(upstreamCode)) {
+      tucoprampUpstreamSignalsTotal.inc({ signal: upstreamCode });
+      reportUpstreamFailure({
+        feature: "ramp",
+        provider: "ramp",
+        action: "integrator",
+        status: upstreamCode,
+        requestId,
+        level: "warning",
+      });
+    }
+    if (upstreamRes.status >= 500) {
+      setErrorTags(res, {
+        action: "proxy_passthrough",
+        ...(requestId ? { upstream_request_id: requestId } : {}),
+      });
+    }
   }
 
   // `res.end(buffer)` instead of `res.send(buffer)`: `res.send()`
