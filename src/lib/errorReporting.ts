@@ -135,6 +135,7 @@ export interface UpstreamFailure {
   err?: unknown
   requestId?: string
   level?: 'warning' | 'error'
+  tags?: Record<string, string>
 }
 
 // Upstream failures that the route absorbs (fallback served, partial
@@ -153,6 +154,7 @@ export function reportUpstreamFailure(f: UpstreamFailure): void {
       action: f.action,
       status,
       ...(f.requestId ? { request_id: f.requestId } : {}),
+      ...f.tags,
     },
     fingerprint: ['upstream', f.provider, f.action, status],
     ...(detail ? { extra: { detail } } : {}),

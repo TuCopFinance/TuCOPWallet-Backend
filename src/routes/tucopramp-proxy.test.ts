@@ -1346,6 +1346,23 @@ describe("upstream answers that concern the whole relay", () => {
     expect(ctx.tags).toMatchObject({ provider: "ramp", action: "integrator", status: code });
   });
 
+  it("names the missing scope when our key cannot write", async () => {
+    answer(403, "api_key_scope_missing");
+    const res = await request(app)
+      .post("/api/tucopramp/p2p/offramp/orders")
+      .set("Content-Type", "application/json")
+      .send("{}");
+    await settle();
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe("api_key_scope_missing");
+    expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+    expect(mockCaptureMessage.mock.calls[0]![1].tags).toMatchObject({
+      action: "integrator",
+      status: "api_key_scope_missing",
+      missing_scope: "wallet.write",
+    });
+  });
+
   it("reports a code that concerns one user as that money call, not the integrator", async () => {
     answer(403, "origin_blocked");
     const res = await request(app)
