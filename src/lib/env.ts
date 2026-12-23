@@ -104,6 +104,7 @@ const envSchema = z.object({
   // Network / port
   PORT: zPositiveInt.optional().default(8080),
   NODE_ENV: z.string().optional().default('development'),
+  PII_HASH_SALT: z.string().optional(),
 
   // DB pool (optional with defaults; production reads these)
   DATABASE_URL: z.string().optional(),
@@ -611,6 +612,9 @@ export function parseEnv(): Env {
     if (missing.length > 0) {
       throw new Error(`DEVICE_ATTESTATION_MODE=enforce but these required vars are missing: ${missing.join(', ')}`)
     }
+  }
+  if (e.NODE_ENV === 'production' && !e.PII_HASH_SALT) {
+    throw new Error('PII_HASH_SALT is required when NODE_ENV=production')
   }
   cachedEnv = e
   return e
