@@ -14,6 +14,7 @@ import {
 } from '../../neeru-indexer/rpc'
 import { hooksApiConfigured } from '../config'
 import { getNeeruPositionDetail } from './detail'
+import { hashWalletAddress } from '../../lib/pii'
 
 const log = createLogger('routes:hooks-api:neeru-detail')
 
@@ -69,7 +70,7 @@ export function mountNeeruDetailRoute(router: Router): void {
         return res.json({ data })
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
-        log.warn(`detail fetch failed address=${address}: ${message}`)
+        log.warn(`detail fetch failed address=${hashWalletAddress(address)}: ${message}`)
         return res.status(502).json({ error: 'detail fetch failed' })
       }
     },

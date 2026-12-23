@@ -3,6 +3,7 @@ import { ZERO_ADDRESS } from '../lib/env'
 import { createLogger } from '../lib/logger'
 import { CONTRACT_ADDRESS, READ_ABI } from './abi'
 import type { NeeruIndexerRpcClient } from './rpc'
+import { hashWalletAddress } from '../lib/pii'
 
 const log = createLogger('neeru-indexer:reorg')
 
@@ -101,7 +102,7 @@ export async function runReorgReconciliation(
             shouldDelete = true
             onchainStatus = 'owner=0x0000000000000000000000000000000000000000'
           } else {
-            onchainStatus = `owner=${ownerStr} - on-chain row present (recovered)`
+            onchainStatus = `owner=${hashWalletAddress(ownerStr)} - on-chain row present (recovered)`
           }
         }
       } else {
@@ -112,7 +113,7 @@ export async function runReorgReconciliation(
           shouldDelete = true
           onchainStatus = 'owner=0x0000000000000000000000000000000000000000'
         } else {
-          onchainStatus = `owner=${ownerStr} - on-chain row present`
+          onchainStatus = `owner=${hashWalletAddress(ownerStr)} - on-chain row present`
         }
       }
 

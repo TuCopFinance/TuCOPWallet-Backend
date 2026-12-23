@@ -20,6 +20,7 @@ import type {
   RawTxRow,
   TokenTransaction,
 } from './types'
+import { hashWalletAddress } from '../lib/pii'
 
 const router = Router()
 const log = createLogger('routes:transactions')
@@ -234,7 +235,7 @@ router.post('/api/transactions/watch', async (req: Request, res: Response) => {
         }
       } catch (err) {
         log.warn(
-          `reopen check failed for ${address}: ${err instanceof Error ? err.message : String(err)}`,
+          `reopen check failed for ${hashWalletAddress(address)}: ${err instanceof Error ? err.message : String(err)}`,
         )
       }
     })()
@@ -599,7 +600,7 @@ router.post('/api/admin/reset-backfill', async (req: Request, res: Response) => 
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'address not watched' })
     }
-    log.warn(`admin reset-backfill for ${address} (state cleared)`)
+    log.warn(`admin reset-backfill for ${hashWalletAddress(address)} (state cleared)`)
     return res.json({ ok: true, address, message: 'backfill state cleared - next /watch will re-init' })
   } catch (err) {
     log.error('admin reset-backfill failed:', err instanceof Error ? err.message : err)
