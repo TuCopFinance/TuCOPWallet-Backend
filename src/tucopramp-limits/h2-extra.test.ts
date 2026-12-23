@@ -112,7 +112,26 @@ suite('tester H2 extra', () => {
         reserve(pool, DOC, 'p2p_onramp', 100000n, at(2), { wallet: OWNER }),
       ])
       expect(res[5]!.ok).toBe(true)
-      expect(res.slice(0, 5).filter((r) => r.ok)).toHaveLength(1)
+      // Who takes the client lock first decides the squatters' share: a
+      // squatter ahead of the owner gets the one unproven slot, while the
+      // owner's open order also fills the document's single open slot, which
+      // still applies to unproven wallets. So one squatter at most, never more.
+      expect(res.slice(0, 5).filter((r) => r.ok).length).toBeLessThanOrEqual(1)
+    })
+
+    it('a squatter ahead of the owner takes the unproven slot and the owner still gets through', async () => {
+      await provenOwnerOnLevel3()
+      expect((await reserve(pool, DOC, 'p2p_onramp', 100000n, at(2), { wallet: w(210) })).ok).toBe(true)
+      expect((await reserve(pool, DOC, 'p2p_onramp', 100000n, at(2), { wallet: OWNER })).ok).toBe(true)
+      expect((await reserve(pool, DOC, 'p2p_onramp', 100000n, at(2), { wallet: w(211) })).ok).toBe(false)
+    })
+
+    it("the owner's open order fills the document's open slot for squatters too", async () => {
+      await provenOwnerOnLevel3()
+      expect((await reserve(pool, DOC, 'p2p_onramp', 100000n, at(2), { wallet: OWNER })).ok).toBe(true)
+      const late = await reserve(pool, DOC, 'p2p_onramp', 100000n, at(2), { wallet: w(212) })
+      expect(late.ok).toBe(false)
+      expect((late as { ok: false; violation: { check: string } }).violation.check).toBe('open_operations')
     })
 
     it('a COMPLETED status parked before the order exists proves the wallet on confirm', async () => {
