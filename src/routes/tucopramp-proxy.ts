@@ -355,6 +355,19 @@ router.get("/health/tucopramp-proxy", (_req: Request, res: ExpressResponse) => {
   });
 });
 
+// Express matches routes case-insensitively, while the checks in this file
+// compare exact lower-case strings. Every path the wallet and the ramp use is
+// lower case, ids included, so only that spelling is accepted.
+router.use(PROXY_PATH_PREFIX, (req: Request, res: ExpressResponse, next) => {
+  // Escapes are left to the path checks further down, which refuse any.
+  const path = (req.originalUrl.split("?")[0] ?? "").replace(/%[0-9A-F]{2}/gi, "");
+  if (path !== path.toLowerCase()) {
+    log.warn(`non-lower-case path rejected: ${req.method}`);
+    return res.status(404).json({ code: "not_found" });
+  }
+  return next();
+});
+
 // Body capture middleware. Mounted here (not app-wide) so only this
 // prefix bypasses the app's `express.json({ limit: '16kb' })`. Using
 // `type: '*/*'` catches multipart / octet-stream / json equally.
@@ -382,6 +395,16 @@ router.get(
     }
     if (!cfg.upstream || !cfg.key) {
       return res.status(503).json({ code: "proxy_misconfigured" });
+    }
+    const deviceReject = deviceGateFor({
+      method: "GET",
+      path: `/p2p/orders/${req.params.id ?? ""}/proof-file`,
+      header: (name) => req.header(name),
+      now: new Date(),
+    });
+    if (deviceReject) {
+      setErrorTags(res, { action: "device_gate" });
+      return sendError(res, deviceReject.status, deviceReject.code);
     }
     return proofFileHandler(req, res, { upstream: cfg.upstream, key: cfg.key });
   },

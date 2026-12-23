@@ -18,7 +18,9 @@ import { clientUserAgent, upstreamErrorCode } from '../lib/tucoprampUpstream'
 const log = createLogger('routes:tucopramp-proof-file')
 
 export const PROOF_KINDS: ReadonlySet<string> = new Set(['user_incoming', 'operator_outgoing', 'operator_refund'])
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+// Lower case only, like every path the proxy accepts (an escape can smuggle
+// capitals into a decoded param).
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const PROOF_PATH_RE = /^\/p2p\/proofs\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 export const PROOF_MAX_BYTES = 10 * 1024 * 1024
 export const PROOF_FETCH_TIMEOUT_MS = 15_000
