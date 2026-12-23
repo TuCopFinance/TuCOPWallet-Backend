@@ -515,7 +515,8 @@ describe('Direct pay', () => {
       25_100_000n,
       'awaiting_funds',
       null,
-      null,
+      // Neither answer named the amount: the one the app asked for is kept.
+      { amount: '100000', currency: 'COP' },
     )
     // One session lookup for both calls.
     expect(calls.filter((c) => c.url.endsWith('/sessions/current'))).toHaveLength(1)
@@ -544,6 +545,27 @@ describe('Direct pay', () => {
     }
     expect((await pay('qte_2')).status).toBe(201)
     expect(engine.confirm.mock.calls[0][6]).toEqual({ amount: '20000', currency: 'COP' })
+  })
+
+  it('reads the amount from amount_cop when an answer still names it so', async () => {
+    upstream = {
+      status: 201,
+      body: { id: 'qte_1', total_amount: { amount: '25.10', asset: 'USDC' }, amount_cop: { amount: '99000.00', asset: 'COP' } },
+    }
+    expect((await quote()).status).toBe(201)
+    upstream = { status: 201, body: { id: 'op_1', status: 'awaiting_funds', deposit: { amount: '25.10' } } }
+    expect((await pay()).status).toBe(201)
+    expect(engine.confirm.mock.calls[0][6]).toEqual({ amount: '99000.00', currency: 'COP' })
+
+    engine.confirm.mockClear()
+    upstream = { status: 201, body: { id: 'qte_2', total_amount: { amount: '5.00', asset: 'USDC' } } }
+    expect((await quote()).status).toBe(201)
+    upstream = {
+      status: 201,
+      body: { id: 'op_2', status: 'awaiting_funds', amount_cop: { amount: '21000.00', asset: 'COP' } },
+    }
+    expect((await pay('qte_2')).status).toBe(201)
+    expect(engine.confirm.mock.calls[0][6]).toEqual({ amount: '21000.00', currency: 'COP' })
   })
 
   it('refuses a payment on a quote this backend did not answer', async () => {
@@ -903,6 +925,8 @@ describe('GET /api/tucopramp/client-payments', () => {
     status_at: new Date('2026-12-11T15:25:00.000Z'),
     amount_units: '12340000',
     amount_cop: '50000.00',
+    fiat_amount: '50000.00',
+    fiat_currency: 'COP',
   }
 
   function list(query = '', token: string | null = 'tps_1') {
@@ -911,7 +935,9 @@ describe('GET /api/tucopramp/client-payments', () => {
   }
 
   it("lists the party's payments without forwarding the call", async () => {
-    mockDbQuery.mockResolvedValue({ rows: [ROW, { ...ROW, operation_id: 'op_1', status_at: null, amount_cop: null }] })
+    mockDbQuery.mockResolvedValue({
+      rows: [ROW, { ...ROW, operation_id: 'op_1', status_at: null, amount_cop: null, fiat_amount: null, fiat_currency: null }],
+    })
     const res = await list()
     expect(res.status).toBe(200)
     expect(res.headers['cache-control']).toBe('no-store')
@@ -924,6 +950,7 @@ describe('GET /api/tucopramp/client-payments', () => {
           status_at: '2026-12-11T15:25:00.000Z',
           amount_usdc: '12.34',
           amount_cop: '50000.00',
+          destination_amount: { amount: '50000.00', asset: 'COP' },
         },
         {
           id: 'op_1',
@@ -932,6 +959,7 @@ describe('GET /api/tucopramp/client-payments', () => {
           status_at: null,
           amount_usdc: '12.34',
           amount_cop: null,
+          destination_amount: null,
         },
       ],
       next_cursor: null,
