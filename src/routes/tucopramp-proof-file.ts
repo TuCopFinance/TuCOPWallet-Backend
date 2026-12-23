@@ -210,6 +210,7 @@ export async function proofFileHandler(
     res.setHeader('Content-Disposition', 'inline')
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
     log.warn(JSON.stringify({ event: 'tucopramp_proof_file_served', type, bytes: file.length }))
     return res.end(file)
   } finally {

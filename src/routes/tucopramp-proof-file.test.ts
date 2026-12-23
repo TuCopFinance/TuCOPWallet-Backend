@@ -83,6 +83,7 @@ describe('GET proof-file', () => {
     expect(res.headers['content-disposition']).toBe('inline')
     expect(res.headers['cache-control']).toBe('no-store')
     expect(res.headers['x-content-type-options']).toBe('nosniff')
+    expect(res.headers['content-security-policy']).toBe("default-src 'none'; sandbox")
     expect(Buffer.from(res.body as Buffer)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]))
 
     expect(calls).toHaveLength(2)
