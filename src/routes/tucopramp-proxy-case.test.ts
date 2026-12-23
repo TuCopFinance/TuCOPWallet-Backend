@@ -96,6 +96,15 @@ describe('the proof file route', () => {
     expect(forwarded).toHaveLength(0)
   })
 
+  it('refuses an order id with capitals smuggled in through an escape', async () => {
+    setEnv({ DEVICE_ATTESTATION_MODE: 'monitor' })
+    const res = await request(app)
+      .get('/api/tucopramp/p2p/orders/%41bcdef00-0000-4000-8000-000000000000/proof-file?kind=user_incoming')
+      .set('X-Wallet-Address', WALLET)
+    expect([res.status, res.body.code]).toEqual([400, 'invalid_query'])
+    expect(forwarded).toHaveLength(0)
+  })
+
   it('is unchanged when the check is not enforced', async () => {
     setEnv({ DEVICE_ATTESTATION_MODE: 'monitor' })
     const res = await request(app).get('/api/tucopramp/p2p/orders/9f1c/proof-file').set('X-Wallet-Address', WALLET)
