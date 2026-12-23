@@ -70,6 +70,18 @@ describe('paths that are not all lower case', () => {
     expect(forwarded).toHaveLength(0)
   })
 
+  it.each([
+    '/api/tucopramp/p2p/%4fnramp/orders',
+    '/api/tucopramp/p2p/%4Fnramp/orders',
+    '/api/tucopramp/%50%32%50/onramp/orders',
+    '/api/tucopramp/p2p/orders/9f1c/proof-%66ile',
+    '/api/tucopramp/%64evice/session',
+  ])('refuses escaped letters in %s before anything leaves', async (path) => {
+    const res = await request(app).get(path).set('X-Wallet-Address', WALLET)
+    expect([400, 404]).toContain(res.status)
+    expect(forwarded).toHaveLength(0)
+  })
+
   it('still lets lower-case paths through, whatever the case of the query', async () => {
     setEnv({ DEVICE_ATTESTATION_MODE: 'off' })
     await request(app).get('/api/tucopramp/p2p/orders?status=OPEN').set('X-Wallet-Address', WALLET)

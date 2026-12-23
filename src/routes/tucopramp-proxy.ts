@@ -358,7 +358,8 @@ router.get("/health/tucopramp-proxy", (_req: Request, res: ExpressResponse) => {
 // compare exact lower-case strings. Every path the wallet and the ramp use is
 // lower case, ids included, so only that spelling is accepted.
 router.use(PROXY_PATH_PREFIX, (req: Request, res: ExpressResponse, next) => {
-  const path = req.originalUrl.split("?")[0] ?? "";
+  // Escapes are left to the path checks further down, which refuse any.
+  const path = (req.originalUrl.split("?")[0] ?? "").replace(/%[0-9A-F]{2}/gi, "");
   if (path !== path.toLowerCase()) {
     log.warn(`non-lower-case path rejected: ${req.method}`);
     return res.status(404).json({ code: "not_found" });
