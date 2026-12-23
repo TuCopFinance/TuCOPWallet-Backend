@@ -47,3 +47,22 @@ export function clientUserAgent(raw: string | undefined | null): string | null {
     .trim()
   return clean.length > 0 ? clean : null
 }
+
+export type MoneyOperation = 'quote' | 'payment' | 'withdrawal' | 'deposit' | 'p2p_quote' | 'p2p_order' | 'p2p_order_action'
+
+// The calls that move or price money, from the platform path (without
+// /direct or /ramp) or the /p2p path. Reads and everything else are null.
+export function moneyOperation(method: string, platformPath: string | null, path: string): MoneyOperation | null {
+  if (method !== 'POST') return null
+  if (platformPath !== null) {
+    if (platformPath === '/quotes') return 'quote'
+    if (platformPath === '/payments') return 'payment'
+    if (platformPath === '/withdrawals') return 'withdrawal'
+    if (platformPath === '/deposits' || /^\/deposits\/[^/]+\/reactivate$/.test(platformPath)) return 'deposit'
+    return null
+  }
+  if (/^\/p2p\/(onramp|offramp)\/quote$/.test(path)) return 'p2p_quote'
+  if (/^\/p2p\/(onramp|offramp)\/orders$/.test(path)) return 'p2p_order'
+  if (/^\/p2p\/orders\/[^/]+\/[a-z_-]+$/.test(path)) return 'p2p_order_action'
+  return null
+}

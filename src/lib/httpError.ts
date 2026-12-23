@@ -91,5 +91,8 @@ export function sendError(
   code: string,
   options: HttpErrorOptions = {},
 ): Response {
+  // Same merge as setErrorTags (errorReporting imports this module, so it is
+  // done here directly): the generic 5xx capture tags the event with it.
+  res.locals.errorTags = { ...(res.locals.errorTags as Record<string, string> | undefined), error_code: code }
   return res.status(status).json(errorEnvelope(res, status, code, options))
 }

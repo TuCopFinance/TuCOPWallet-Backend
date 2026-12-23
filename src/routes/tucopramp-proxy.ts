@@ -88,6 +88,7 @@ import {
   clientUserAgent,
   INTEGRATOR_WIDE_CODES,
   isServicePaused,
+  moneyOperation,
   upstreamErrorCode,
   warnsClientIpMissing,
 } from "../lib/tucoprampUpstream";
@@ -436,6 +437,8 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   }
 
   const platformMatch = platformPath(matchPath);
+  const operation = moneyOperation(method, platformMatch, matchPath);
+  if (operation) setErrorTags(res, { operation });
   const needsPartySession =
     platformMatch !== null &&
     PLATFORM_PARTY_PREFIXES.some(
@@ -708,6 +711,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     setErrorTags(res, { action: "service_paused" });
     markCaptured(res);
   } else {
+    if (upstreamCode) setErrorTags(res, { error_code: upstreamCode });
     if (upstreamCode && INTEGRATOR_WIDE_CODES.has(upstreamCode)) {
       tucoprampUpstreamSignalsTotal.inc({ signal: upstreamCode });
       reportUpstreamFailure({
@@ -715,6 +719,17 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
         provider: "ramp",
         action: "integrator",
         status: upstreamCode,
+        requestId,
+        level: "warning",
+      });
+    } else if (operation && upstreamRes.status >= 400 && upstreamRes.status < 500) {
+      // A refused money call. One warning per operation and code (throttled),
+      // with nothing from the body but its code.
+      reportUpstreamFailure({
+        feature: "ramp",
+        provider: "ramp",
+        action: operation,
+        status: upstreamCode ?? String(upstreamRes.status),
         requestId,
         level: "warning",
       });

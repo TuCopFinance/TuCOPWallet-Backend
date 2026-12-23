@@ -162,6 +162,13 @@ describe('5xx capture', () => {
     })
   })
 
+  it('tags a 5xx sent through sendError with its error code', async () => {
+    await request(buildApp()).get('/helper')
+    await new Promise((r) => setImmediate(r))
+    expect(captureMessage).toHaveBeenCalledTimes(1)
+    expect(captureMessage.mock.calls[0][1].tags).toMatchObject({ error_code: 'proxy_disabled' })
+  })
+
   it('throttles repeats of the same route and status', async () => {
     const app = buildApp()
     await request(app).get('/upstream-502')
