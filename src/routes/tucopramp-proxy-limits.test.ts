@@ -437,6 +437,23 @@ describe('P2P orders', () => {
     expect(engine.keepUnconfirmed).not.toHaveBeenCalled()
   })
 
+  it('releases the hold on 502 provider_unavailable, so a retry does not hold it twice', async () => {
+    upstream = { status: 502, body: { code: 'provider_unavailable', retry_after_seconds: 30 } }
+    const res = await postOrder()
+    expect(res.status).toBe(502)
+    expect(res.body.code).toBe('provider_unavailable')
+    expect(engine.release).toHaveBeenCalledWith(expect.anything(), 'pending:1')
+    expect(engine.keepUnconfirmed).not.toHaveBeenCalled()
+  })
+
+  it('keeps the hold on any other 502, which may still have created the order', async () => {
+    upstream = { status: 502, body: { code: 'provider_error' } }
+    const res = await postOrder()
+    expect(res.status).toBe(502)
+    expect(engine.release).not.toHaveBeenCalled()
+    expect(engine.keepUnconfirmed).toHaveBeenCalledWith(expect.anything(), 'pending:1')
+  })
+
   it('keeps the hold on an upstream 408, which may still have created the order', async () => {
     upstream = { status: 408, body: { code: 'request_timeout' } }
     const res = await postOrder()
@@ -584,6 +601,20 @@ describe('Direct pay', () => {
     }
     expect((await pay('qte_2')).status).toBe(201)
     expect(engine.confirm.mock.calls[0][6]).toEqual({ amount: '21000.00', currency: 'COP' })
+  })
+
+  it('frees the payment hold on 502 provider_unavailable and holds it once on the retry', async () => {
+    upstream = { status: 201, body: { id: 'qte_1', total_amount: { amount: '25.10', asset: 'USDC' } } }
+    expect((await quote()).status).toBe(201)
+    upstream = { status: 502, body: { code: 'provider_unavailable' } }
+    expect((await pay()).status).toBe(502)
+    expect(engine.release).toHaveBeenCalledTimes(1)
+    expect(engine.keepUnconfirmed).not.toHaveBeenCalled()
+    upstream = { status: 201, body: { id: 'op_1', status: 'awaiting_funds', deposit: { amount: '25.10' } } }
+    expect((await pay()).status).toBe(201)
+    expect(engine.reserve).toHaveBeenCalledTimes(2)
+    expect(engine.release).toHaveBeenCalledTimes(1)
+    expect(engine.confirm).toHaveBeenCalledTimes(1)
   })
 
   it('still charges the payment when removing the used quote fails', async () => {
