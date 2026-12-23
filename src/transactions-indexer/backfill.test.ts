@@ -10,6 +10,14 @@ import {
 } from './backfill'
 
 const ADDR = '0x1111111111111111111111111111111111111111'
+
+async function waitFor(check: () => boolean, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('waitFor timed out')
+    await new Promise((r) => setTimeout(r, 5))
+  }
+}
 const OTHER = '0x2222222222222222222222222222222222222222'
 
 interface DbRow {
@@ -357,8 +365,10 @@ describe('runBackfillLoopForAddress - adaptive backoff', () => {
     // Cursor never advanced past the initialised from-block, error field set.
     expect(row.backfill_completed_at).toBeNull()
     expect(row.backfill_last_error).toContain('Cloudflare 1015')
-    // Clean up by throwing an unhandled promise rejection recovery.
-    p.catch(() => {})
+    // The loop retries forever on RPC failure; marking the row complete makes
+    // its next iteration return, so it cannot keep logging after the test.
+    row.backfill_completed_at = new Date()
+    await p
   })
 })
 
@@ -385,8 +395,8 @@ describe('triggerBackfill dedupe', () => {
     })
     triggerBackfill(db, ADDR, { executor, depthBlocksOverride: 5, chunkDelayMsOverride: 0 })
     triggerBackfill(db, ADDR, { executor, depthBlocksOverride: 5, chunkDelayMsOverride: 0 })
-    await new Promise((r) => setTimeout(r, 40))
     // in-progress cleared after the loop completes
+    await waitFor(() => !_testHelpers.isInProgress(ADDR))
     expect(_testHelpers.isInProgress(ADDR)).toBe(false)
   })
 })
@@ -404,7 +414,7 @@ describe('resumePendingBackfills', () => {
       chunkDelayMsOverride: 0,
     })
     expect(started).toBe(1)
-    await new Promise((r) => setTimeout(r, 30))
+    await waitFor(() => !_testHelpers.isInProgress(ADDR))
     const row = (db as unknown as { _row: DbRow })._row
     expect(row.backfill_completed_at).not.toBeNull()
   })
