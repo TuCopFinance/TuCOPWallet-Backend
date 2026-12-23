@@ -9,8 +9,18 @@ import { metricsRegistry } from '../lib/metrics'
 import { bindingHash, issueSession, readSession } from './tokens'
 
 const spent = new Set<string>()
+const boundParties = new Map<string, string>()
+let walletOwner: { owner: string | null; others: boolean } = { owner: null, others: false }
 const mockDb = {
   query: jest.fn(async (sql: string, params?: unknown[]) => {
+    if (sql.startsWith('INSERT INTO device_session_parties')) {
+      const [ref, party] = params as string[]
+      if (!boundParties.has(ref!)) boundParties.set(ref!, party!)
+      return { rows: [{ party_ref: boundParties.get(ref!) }], rowCount: 1 }
+    }
+    if (sql.includes('FROM ramp_client_wallets WHERE wallet_address = $1) AS owner')) {
+      return { rows: [walletOwner], rowCount: 1 }
+    }
     if (!sql.startsWith('INSERT INTO device_attest_challenges')) return { rows: [], rowCount: 0 }
     const id = String(params?.[0])
     const isNew = !spent.has(id)
@@ -35,6 +45,7 @@ jest.mock('../lib/sentry', () => {
 })
 
 import { app } from '../app'
+import { _resetPartyCacheForTests } from '../tucopramp-limits/party'
 import { _resetGoogleTokenForTests } from './google'
 
 const SECRET = 's'.repeat(40)
@@ -70,11 +81,16 @@ const realFetch = global.fetch
 let forwarded: Array<{ url: string; headers: Headers }> = []
 let device: string[]
 let requestHash = ''
+let partiesDown = false
 
 beforeEach(() => {
   setEnv(ENV)
   jest.clearAllMocks()
   spent.clear()
+  boundParties.clear()
+  walletOwner = { owner: null, others: false }
+  partiesDown = false
+  _resetPartyCacheForTests()
   _resetGoogleTokenForTests()
   _resetErrorReportingForTests()
   forwarded = []
@@ -90,6 +106,11 @@ beforeEach(() => {
           deviceIntegrity: { deviceRecognitionVerdict: device },
         },
       })
+    }
+    if (url.endsWith('/direct/sessions/current')) {
+      if (partiesDown) return Response.json({}, { status: 502 })
+      const party = new Headers(init?.headers).get('X-TuCOPRamp-Party-Session')
+      return Response.json({ party_id: `pty_${party}`, expires_at: new Date(Date.now() + 3600_000).toISOString() })
     }
     forwarded.push({ url, headers: new Headers(init?.headers) })
     return Response.json({ items: [] }, { status: 200 })
@@ -315,6 +336,59 @@ describe('the proxy gate', () => {
       .get('/api/tucopramp/direct/payments')
       .set('X-TuCOPRamp-Party-Session', 'tps_1')
     expect([res.status, res.body.code]).toEqual([401, 'device_session_required'])
+  })
+})
+
+describe('binding a session to a party', () => {
+  function direct(token: string, party: string) {
+    return request(app)
+      .get('/api/tucopramp/direct/payments')
+      .set('X-TuCOPRamp-Party-Session', party)
+      .set('X-TuCOP-Device-Session', token)
+  }
+
+  it('keeps a session to the first party it is used with', async () => {
+    const token = session()
+    expect((await direct(token, 'tps_a')).status).toBe(200)
+    expect((await direct(token, 'tps_a')).status).toBe(200)
+    const other = await direct(token, 'tps_b')
+    expect([other.status, other.body.code]).toEqual([401, 'device_session_invalid'])
+    expect(forwarded).toHaveLength(2)
+    const stored = JSON.stringify(
+      mockDb.query.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO device_session_parties')),
+    )
+    expect(stored).not.toContain('pty_tps_a')
+    expect(stored).not.toContain(token)
+  })
+
+  it('only counts another party in monitor mode', async () => {
+    setEnv({ DEVICE_ATTESTATION_MODE: 'monitor' })
+    const token = session()
+    const before = await metric('would_reject', 'device_session_invalid')
+    await direct(token, 'tps_a')
+    expect((await direct(token, 'tps_b')).status).toBe(200)
+    expect(await metric('would_reject', 'device_session_invalid')).toBe(before + 1)
+  })
+
+  it('counts a failed party lookup, passing in monitor and answering unavailable in enforce', async () => {
+    partiesDown = true
+    setEnv({ DEVICE_ATTESTATION_MODE: 'monitor' })
+    const before = await metric('would_reject', 'party_lookup_failed')
+    expect((await direct(session(), 'tps_a')).status).toBe(200)
+    expect(await metric('would_reject', 'party_lookup_failed')).toBe(before + 1)
+    setEnv({ DEVICE_ATTESTATION_MODE: 'enforce' })
+    const res = await direct(session(), 'tps_a')
+    expect([res.status, res.body.code]).toEqual([503, 'device_check_unavailable'])
+  })
+
+  it('notes a party whose wallets do not include the session wallet, without refusing', async () => {
+    walletOwner = { owner: 'party:pty_someone_else', others: false }
+    const before = await metric('noted', 'party_wallet_mismatch')
+    expect((await direct(session(), 'tps_a')).status).toBe(200)
+    expect(await metric('noted', 'party_wallet_mismatch')).toBe(before + 1)
+    walletOwner = { owner: 'party:pty_tps_a', others: true }
+    await direct(session(1), 'tps_a')
+    expect(await metric('noted', 'party_wallet_mismatch')).toBe(before + 1)
   })
 })
 
