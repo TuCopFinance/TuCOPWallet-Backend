@@ -1,7 +1,7 @@
 const URL_RE = /\bhttps?:\/\/[^\s"'<>]+/gi
 const ADDRESS_RE = /(?<![0-9a-fA-F])0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g
 const SECRET_PARAM_RE =
-  /\b((?:api[_-]?key|apikey|access_token|token|secret|key|pk|signature)=)[^&\s"']+/gi
+  /\b((?:api[_-]?key|apikey|access_token|token|secret|key|pk|signature|sig|exp)=)[^&\s"']+/gi
 // Provider keys travel as path segments (e.g. /v2/<key>), so any long opaque
 // segment is treated as a credential.
 const KEY_SEGMENT_RE = /^[A-Za-z0-9_-]{16,}$/
