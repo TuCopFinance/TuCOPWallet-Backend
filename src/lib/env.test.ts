@@ -92,6 +92,19 @@ describe('parseEnv (zod schema)', () => {
     expect(e.NEERU_INDEXER_ENABLED).toBe(false)
   })
 
+  it('requires PII_HASH_SALT in production', () => {
+    process.env = { ...MIN_REQUIRED, NODE_ENV: 'production' } as NodeJS.ProcessEnv
+    expect(() => parseEnv()).toThrow(/PII_HASH_SALT/)
+  })
+
+  it('accepts production with PII_HASH_SALT set, and no salt outside production', () => {
+    process.env = { ...MIN_REQUIRED, NODE_ENV: 'production', PII_HASH_SALT: 's' } as NodeJS.ProcessEnv
+    expect(parseEnv().PII_HASH_SALT).toBe('s')
+    _resetParsedEnvForTests()
+    process.env = { ...MIN_REQUIRED, NODE_ENV: 'development' } as NodeJS.ProcessEnv
+    expect(parseEnv().PII_HASH_SALT).toBeUndefined()
+  })
+
   it('throws when ETHERSCAN_API_KEY is missing', () => {
     process.env = {} as NodeJS.ProcessEnv
     expect(() => parseEnv()).toThrow(/ETHERSCAN_API_KEY/)
