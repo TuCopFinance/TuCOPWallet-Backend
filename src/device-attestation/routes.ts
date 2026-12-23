@@ -18,6 +18,7 @@ import {
 } from './apple'
 import { AttestationUnavailableError, verifyPlayIntegrity } from './google'
 import { FRESH_SECONDS } from './gate'
+import { purgeDeviceSessionParties } from './party-binding'
 import { deviceMode, deviceSessionIssued, deviceSignal } from './signals'
 import { bindingHash, challengeId, issueChallenge, issueSession, pseudonym, readChallenge } from './tokens'
 
@@ -75,6 +76,7 @@ const sha256Hex = (value: string) => createHash('sha256').update(value).digest('
 // True the first time a challenge is used, false ever after.
 async function spendChallenge(db: Pool, challenge: string, expiresAt: Date): Promise<boolean> {
   await db.query('DELETE FROM device_attest_challenges WHERE expires_at < now()')
+  await purgeDeviceSessionParties(db)
   const { rowCount } = await db.query(
     'INSERT INTO device_attest_challenges (challenge_ref, expires_at) VALUES ($1, $2) ON CONFLICT DO NOTHING',
     [challengeId(challenge), expiresAt],

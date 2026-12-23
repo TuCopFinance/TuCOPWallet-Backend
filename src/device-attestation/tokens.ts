@@ -57,7 +57,7 @@ export function bindingHash(args: { challenge: string; wallet: string; platform:
 }
 
 // Devices and addresses are stored and logged only in this form.
-export function pseudonym(secret: string, kind: 'device' | 'ip', value: string): string {
+export function pseudonym(secret: string, kind: 'device' | 'ip' | 'party', value: string): string {
   return mac(secret, kind, value).toString('hex').slice(0, 32)
 }
 
