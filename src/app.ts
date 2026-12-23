@@ -26,8 +26,10 @@ import positionsNotifyRouter from './routes/positions-notify'
 import pricesRouter from './routes/prices'
 import tokensRouter from './routes/tokens'
 import tucoprampProxyRouter from './routes/tucopramp-proxy'
-import tucoprampWebhooksRouter from './routes/tucopramp-webhooks'
-import tucoprampWebhooksDirectRouter from './routes/tucopramp-webhooks-direct'
+import tucoprampWebhooksRouter, { WEBHOOK_PATH } from './routes/tucopramp-webhooks'
+import tucoprampWebhooksDirectRouter, {
+  DIRECT_WEBHOOK_PATH,
+} from './routes/tucopramp-webhooks-direct'
 import txStatusRouter from './routes/tx-status'
 import swapRouter from './routes/swap'
 import wriRouter from './routes/wri'
@@ -90,10 +92,27 @@ app.use(corsReadSkippingWrite)
 // 300 leaves comfortable headroom while still blocking sustained bot abuse
 // (5 req/s sustained for a minute is non-human). Per-endpoint tiering is on
 // the roadmap once we have production traffic data; see ROADMAP.md.
+//
+// Inbound ramp webhooks are left out of it: a redelivery burst from the
+// ramp's few egress IPs would otherwise be answered 429 and retried. They get
+// their own, wider per-IP ceiling, which still bounds a flood of unsigned
+// posts (each one costs a signature check).
+const WEBHOOK_PATHS = [WEBHOOK_PATH, DIRECT_WEBHOOK_PATH]
 app.use(
   rateLimit({
     windowMs: 60_000,
     limit: 300,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'rate limit exceeded' },
+    skip: (req) => WEBHOOK_PATHS.includes(req.path),
+  }),
+)
+app.use(
+  WEBHOOK_PATHS,
+  rateLimit({
+    windowMs: 60_000,
+    limit: 1200,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { error: 'rate limit exceeded' },
