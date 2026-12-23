@@ -31,6 +31,11 @@ export function deviceMissing(reason: string, enforced: boolean): void {
   deviceGateTotal.inc({ outcome: enforced ? 'rejected' : 'would_reject', reason })
 }
 
+// Worth watching but never a reason to refuse on its own.
+export function deviceNoted(reason: string): void {
+  deviceGateTotal.inc({ outcome: 'noted', reason })
+}
+
 export function devicePassed(reason: string): void {
   deviceGateTotal.inc({ outcome: 'passed', reason })
 }
