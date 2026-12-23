@@ -371,6 +371,14 @@ router.use(PROXY_PATH_PREFIX, (req: Request, res: ExpressResponse, next) => {
     log.warn(`non-lower-case path rejected: ${req.method}`);
     return res.status(404).json({ code: "not_found" });
   }
+  // Same rule as hasUnsafePathSegment, here so it also covers the routes
+  // mounted ahead of the proxy handler (non-strict routing would let them
+  // match a trailing slash).
+  const rest = path.slice(PROXY_PATH_PREFIX.length);
+  if (rest.split("/").some((segment, i) => i > 0 && segment === "")) {
+    log.warn(`empty path segment rejected: ${req.method}`);
+    return res.status(400).json({ code: "invalid_path" });
+  }
   return next();
 });
 

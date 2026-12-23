@@ -89,6 +89,29 @@ describe('paths that are not all lower case', () => {
   })
 })
 
+describe('empty path segments on every route under the prefix', () => {
+  it.each([
+    ['GET', '/api/tucopramp/client-limits/'],
+    ['GET', '/api/tucopramp//client-limits'],
+    ['GET', '/api/tucopramp/client-payments/'],
+    ['POST', '/api/tucopramp/device/challenge/'],
+    ['POST', '/api/tucopramp/device//session'],
+    ['GET', '/api/tucopramp/p2p/orders/0b5c2a8e-4d3f-4a51-9a6e-2f7d1c3b9e10/proof-file/'],
+    ['GET', '/api/tucopramp/'],
+  ])('%s %s answers 400 invalid_path', async (method, path) => {
+    const res =
+      method === 'GET' ? await request(app).get(path) : await request(app).post(path).send({})
+    expect(res.status).toBe(400)
+    expect(res.body).toEqual({ code: 'invalid_path' })
+    expect(forwarded).toHaveLength(0)
+  })
+
+  it('leaves the bare prefix and normal paths alone', async () => {
+    const res = await request(app).get('/api/tucopramp/client-limits')
+    expect(res.status).not.toBe(400)
+  })
+})
+
 describe('the proof file route', () => {
   it('goes through the device check', async () => {
     const res = await request(app).get('/api/tucopramp/p2p/orders/9f1c/proof-file').set('X-Wallet-Address', WALLET)
