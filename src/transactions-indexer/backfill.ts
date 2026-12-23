@@ -359,7 +359,7 @@ async function persistChunkAtomically(
       } catch (err) {
         persistErrors += 1
         log.warn(
-          `persistTx failed for ${item.tx.hash} in chunk of ${hashWalletAddress(address)}: ${err instanceof Error ? err.message : String(err)}`,
+          `persistTx failed in chunk of ${hashWalletAddress(address)}: ${err instanceof Error ? err.message : String(err)}`,
         )
       }
     }
