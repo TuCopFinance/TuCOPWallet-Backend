@@ -10,6 +10,7 @@ import { _settleRecordingsForTests } from '../tucopramp-limits/proxy-hooks'
 // This file drives the proxy with a stub database; the quotes keep their
 // real behaviour in memory. pay-quotes.test.ts covers the table itself.
 const mockPayQuotes = new Map<string, { quote: unknown; expiresAt: number }>()
+const mockQuoteFaults = { forget: false }
 jest.mock('../tucopramp-limits/pay-quotes', () => ({
   rememberPayQuote: async (_db: unknown, id: string, quote: unknown, now: Date) => {
     mockPayQuotes.set(id, { quote, expiresAt: now.getTime() + 5 * 60 * 1000 })
@@ -19,6 +20,7 @@ jest.mock('../tucopramp-limits/pay-quotes', () => ({
     return hit && hit.expiresAt > now.getTime() ? hit.quote : null
   },
   forgetPayQuote: async (_db: unknown, id: string) => {
+    if (mockQuoteFaults.forget) throw new Error('quote store unavailable')
     mockPayQuotes.delete(id)
   },
 }))
@@ -582,6 +584,22 @@ describe('Direct pay', () => {
     }
     expect((await pay('qte_2')).status).toBe(201)
     expect(engine.confirm.mock.calls[0][6]).toEqual({ amount: '21000.00', currency: 'COP' })
+  })
+
+  it('still charges the payment when removing the used quote fails', async () => {
+    upstream = { status: 201, body: { id: 'qte_1', total_amount: { amount: '25.10', asset: 'USDC' } } }
+    expect((await quote()).status).toBe(201)
+    mockQuoteFaults.forget = true
+    try {
+      upstream = { status: 201, body: { id: 'op_1', status: 'awaiting_funds', deposit: { amount: '25.10' } } }
+      expect((await pay()).status).toBe(201)
+      await _settleRecordingsForTests()
+      expect(engine.confirm).toHaveBeenCalledTimes(1)
+      expect(engine.confirm.mock.calls[0][2]).toBe('op_1')
+      expect(engine.confirm.mock.calls[0][3]).toBe(25_100_000n)
+    } finally {
+      mockQuoteFaults.forget = false
+    }
   })
 
   it('refuses a payment on a quote this backend did not answer', async () => {

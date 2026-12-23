@@ -284,12 +284,16 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
           else await keepUnconfirmed(req.db, held.reservationId)
           return null
         }
-        await forgetPayQuote(req.db, quoteId)
         const deposit = payment?.deposit as { amount?: unknown } | undefined
         const units = moneyUnits(deposit?.amount, 'pay') ?? quote.units
         const status = typeof payment?.status === 'string' ? payment.status : 'creating'
         const fiat = fiatAmount(payment?.destination_amount) ?? fiatAmount(payment?.amount_cop) ?? quote.fiat
         await confirm(req.db, held.reservationId, id, units, status, upstreamTime(payment), fiat)
+        // The payment is already accounted; a failed cleanup only leaves the
+        // quote until its TTL runs out.
+        await forgetPayQuote(req.db, quoteId).catch((err: unknown) => {
+          log.warn(`pay quote cleanup failed: ${err instanceof Error ? err.message : String(err)}`)
+        })
         return null
       },
     }
