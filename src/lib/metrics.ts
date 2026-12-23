@@ -111,6 +111,15 @@ export const transactionsIndexerLagBlocks = new Gauge({
   registers: [metricsRegistry],
 })
 
+// Wait before the next transactions-indexer tick after a failure; 0 while
+// ticks succeed. Doubles per consecutive failure up to 60 s.
+export const transactionsIndexerBackoffMs = new Gauge({
+  name: 'transactions_indexer_backoff_ms',
+  help: 'Current wait before the next transactions indexer tick after failures, in ms. 0 when healthy.',
+  labelNames: ['network_id'],
+  registers: [metricsRegistry],
+})
+
 // Neeru indexer lag in blocks (celo tip - last scanned block). Emitted by
 // the neeru worker on every successful tick. Grafana alerts when this stays
 // above a threshold (default 40, ~3 min at 5s blocks) for >2 min; catches

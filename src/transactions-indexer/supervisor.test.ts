@@ -32,7 +32,9 @@ jest.mock('../lib/db', () => ({
   getDb: () => mockDb,
 }))
 
+import { transactionsIndexerBackoffMs } from '../lib/metrics'
 import {
+  nextTickDelayMs,
   releaseTransactionsIndexerLock,
   startIndexer,
   TRANSACTIONS_INDEXER_ADVISORY_LOCK_KEY,
@@ -232,5 +234,101 @@ describe('startIndexer supervisor loop', () => {
 
     // 4 iterations completed regardless of throws.
     expect(rpc.getBlockNumber).toHaveBeenCalledTimes(4)
+  })
+})
+
+async function backoffGauge(): Promise<number | undefined> {
+  const { values } = await transactionsIndexerBackoffMs.get()
+  return values[0]?.value
+}
+
+describe('tick backoff after failures', () => {
+  it('doubles per consecutive failure and caps at 60 s', () => {
+    expect(nextTickDelayMs(1000, 0)).toBe(1000)
+    expect(nextTickDelayMs(1000, 1)).toBe(1000)
+    expect(nextTickDelayMs(1000, 2)).toBe(2000)
+    expect(nextTickDelayMs(1000, 3)).toBe(4000)
+    expect(nextTickDelayMs(1000, 7)).toBe(60_000)
+    expect(nextTickDelayMs(1000, 10_000)).toBe(60_000)
+    expect(nextTickDelayMs(0, 5)).toBe(0)
+  })
+
+  it('never waits less than the poll interval when it is above the cap', () => {
+    expect(nextTickDelayMs(120_000, 4)).toBe(120_000)
+  })
+
+  it('backs off while ticks fail and returns to the poll interval on recovery', async () => {
+    mockDb = buildPgPoolStub({ acquireLock: true })
+    const rpc = buildRpcStub({ tip: 100n })
+    let throwCount = 0
+    ;(rpc.getBlockNumber as jest.Mock).mockImplementation(async () => {
+      if (throwCount < 3) {
+        throwCount += 1
+        throw new Error('rpc down')
+      }
+      return 100n
+    })
+    const waits: number[] = []
+
+    await startIndexer({
+      rpcClient: rpc,
+      pollIntervalMs: 1000,
+      iterations: 5,
+      sleep: async (ms) => {
+        waits.push(ms)
+      },
+    })
+
+    expect(waits).toEqual([1000, 2000, 4000, 1000])
+    expect(await backoffGauge()).toBe(0)
+  })
+
+  it('waits the poll interval when another replica holds the lock', async () => {
+    mockDb = buildPgPoolStub({ acquireLock: false })
+    const waits: number[] = []
+
+    await startIndexer({
+      rpcClient: buildRpcStub(),
+      pollIntervalMs: 1000,
+      iterations: 3,
+      sleep: async (ms) => {
+        waits.push(ms)
+      },
+    })
+
+    expect(waits).toEqual([1000, 1000])
+  })
+
+  it('reports the current backoff on the gauge while failing', async () => {
+    mockDb = buildPgPoolStub({ acquireLock: true })
+    const rpc = buildRpcStub()
+    ;(rpc.getBlockNumber as jest.Mock).mockRejectedValue(new Error('rpc down'))
+
+    await startIndexer({
+      rpcClient: rpc,
+      pollIntervalMs: 1000,
+      iterations: 2,
+      sleep: async () => undefined,
+    })
+
+    expect(await backoffGauge()).toBe(2000)
+  })
+
+  it('cuts a long backoff short when the signal aborts', async () => {
+    mockDb = buildPgPoolStub({ acquireLock: true })
+    const rpc = buildRpcStub()
+    ;(rpc.getBlockNumber as jest.Mock).mockRejectedValue(new Error('rpc down'))
+    const controller = new AbortController()
+    setTimeout(() => controller.abort(), 50)
+    const started = Date.now()
+
+    await startIndexer({
+      rpcClient: rpc,
+      pollIntervalMs: 30_000,
+      signal: controller.signal,
+    })
+
+    expect(Date.now() - started).toBeLessThan(5_000)
+    expect(rpc.getBlockNumber).toHaveBeenCalledTimes(1)
   })
 })

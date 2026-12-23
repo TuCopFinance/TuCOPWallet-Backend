@@ -8,6 +8,7 @@ import { getDb } from '../lib/db'
 import { env } from '../lib/env'
 import { createLogger } from '../lib/logger'
 import {
+  transactionsIndexerBackoffMs,
   transactionsIndexerLagBlocks,
   transactionsIndexerWatchedAddresses,
 } from '../lib/metrics'
@@ -27,6 +28,15 @@ const DEFAULT_GENESIS_OFFSET = 25
 // After this many consecutive tick failures escalate the log line so operator
 // monitoring can page on a stuck indexer vs transient RPC blips.
 const ERROR_ESCALATION_THRESHOLD = 5
+const ERROR_BACKOFF_CAP_MS = 60_000
+
+// Wait before the next tick: the poll interval normally, doubling with each
+// consecutive failure up to a minute, so a dead RPC or DB is not hammered.
+export function nextTickDelayMs(pollIntervalMs: number, consecutiveErrors: number): number {
+  if (consecutiveErrors <= 0) return pollIntervalMs
+  const cap = Math.max(pollIntervalMs, ERROR_BACKOFF_CAP_MS)
+  return Math.min(cap, pollIntervalMs * 2 ** Math.min(consecutiveErrors - 1, 20))
+}
 // Trail this many blocks behind the reported head when planning the tick
 // window. Motivation: `getBlockNumber` and `getLogs` may hit different
 // endpoints via the fallback executor, and providers are not perfectly
@@ -464,8 +474,19 @@ export async function ingestRange(
   return { txCount, logCount }
 }
 
-async function sleep(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms))
+// Resolves early when the signal aborts, so a long backoff does not hold
+// up a shutdown.
+async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return
+  await new Promise<void>((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal?.addEventListener('abort', done, { once: true })
+  })
 }
 
 export interface StartIndexerOptions {
@@ -479,6 +500,8 @@ export interface StartIndexerOptions {
   // Max iterations - tests only. Production leaves this undefined to loop
   // forever (until signal aborts).
   iterations?: number
+  // Tests only.
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
 }
 
 // Postgres advisory-lock key for the transactions indexer. Different from the
@@ -532,6 +555,7 @@ export async function startIndexer(
     .filter((s) => /^0x[0-9a-f]{40}$/.test(s))
   const signal = options.signal
   const maxIterations = options.iterations
+  const wait = options.sleep ?? sleep
 
   log.info(
     `starting indexer (pollIntervalMs=${pollIntervalMs} maxBlocksPerTick=${maxBlocksPerTick})`,
@@ -550,16 +574,22 @@ export async function startIndexer(
   let lastKnownCursor: bigint | null = null
   let lastKnownTip: bigint | null = null
   let count = 0
+  // Every path through a tick sets this. The wait happens at the top of the
+  // next iteration, after the advisory lock is released, so no path (caught
+  // up, nothing watched) can spin without one.
+  let delayMs = 0
 
   // Graceful stop: signal aborted = exit the loop AFTER the current tick.
   // Lock release runs in finally so a SIGTERM mid-tick still frees it for the
   // next replica.
   for (;;) {
+    if (maxIterations != null && count >= maxIterations) return
+    if (delayMs > 0) await wait(delayMs, signal)
+    delayMs = pollIntervalMs
     if (signal?.aborted) {
       log.info('shutdown signal received; transactions indexer stopping')
       return
     }
-    if (maxIterations != null && count >= maxIterations) return
     count += 1
 
     try {
@@ -567,10 +597,7 @@ export async function startIndexer(
       // advisory lock. Acquired-and-released per iteration so a crash
       // between ticks frees it for the next replica.
       const haveLock = await tryAcquireTransactionsIndexerLock(db)
-      if (!haveLock) {
-        await sleep(pollIntervalMs)
-        continue
-      }
+      if (!haveLock) continue
 
       try {
         if (Date.now() - watchedLoadedAt > 60_000) {
@@ -616,6 +643,7 @@ export async function startIndexer(
         })
         if (window === null) {
           consecutiveErrors = 0
+          transactionsIndexerBackoffMs.labels({ network_id: NETWORK_ID }).set(0)
           continue
         }
         const { from, target } = window
@@ -629,6 +657,7 @@ export async function startIndexer(
             [target.toString(), NETWORK_ID],
           )
           consecutiveErrors = 0
+          transactionsIndexerBackoffMs.labels({ network_id: NETWORK_ID }).set(0)
           continue
         }
 
@@ -660,6 +689,7 @@ export async function startIndexer(
         }
         consecutiveErrors = 0
         stuckSinceMs = null
+        transactionsIndexerBackoffMs.labels({ network_id: NETWORK_ID }).set(0)
       } finally {
         await releaseTransactionsIndexerLock(db).catch((err) => {
           log.warn(
@@ -667,8 +697,6 @@ export async function startIndexer(
           )
         })
       }
-
-      await sleep(pollIntervalMs)
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       consecutiveErrors += 1
@@ -717,7 +745,8 @@ export async function startIndexer(
       } else {
         log.warn(`tick failed: ${message}`)
       }
-      await sleep(pollIntervalMs)
+      delayMs = nextTickDelayMs(pollIntervalMs, consecutiveErrors)
+      transactionsIndexerBackoffMs.labels({ network_id: NETWORK_ID }).set(delayMs)
     }
   }
 }
