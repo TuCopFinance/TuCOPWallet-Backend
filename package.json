@@ -48,6 +48,10 @@
     "typescript": "^5.7.2"
   },
   "resolutions": {
+    "**/@jest/reporters/glob/minimatch": "^11.0.8",
+    "**/jest-config/glob/minimatch": "^11.0.8",
+    "**/jest-runtime/glob/minimatch": "^11.0.8",
+    "**/@typescript-eslint/typescript-estree/minimatch": "^11.0.8",
     "ws": "^8.21.0",
     "eslint/js-yaml": "^4.3.1",
     "**/@istanbuljs/load-nyc-config/js-yaml": "^3.15.1",
