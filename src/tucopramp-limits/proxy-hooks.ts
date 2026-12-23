@@ -26,6 +26,7 @@ import { resolveParty } from './party'
 import { schedulePause } from './pauses'
 import { reportLimitsFailure } from './report'
 import { verifyWalletRequest } from './wallet-signature'
+import { findPayQuote, forgetPayQuote, rememberPayQuote, type FiatAmount } from './pay-quotes'
 
 const log = createLogger('tucopramp-limits:proxy')
 
@@ -62,24 +63,6 @@ export interface HookRequest {
   now: Date
 }
 
-// Pay quotes we answered, so the payment that uses one can be charged without
-// trusting the wallet for the amount. A pay quote lives 2 minutes upstream.
-const QUOTE_TTL_MS = 5 * 60 * 1000
-interface FiatAmount {
-  amount: string
-  currency: string
-}
-
-const quotes = new Map<string, { clientKey: string; units: bigint; fiat: FiatAmount | null; expiresAt: number }>()
-
-export function _resetQuotesForTests(): void {
-  quotes.clear()
-}
-
-function rememberQuote(id: string, clientKey: string, units: bigint, fiat: FiatAmount | null, nowMs: number): void {
-  for (const [k, v] of quotes) if (v.expiresAt <= nowMs) quotes.delete(k)
-  quotes.set(id, { clientKey, units, fiat, expiresAt: nowMs + QUOTE_TTL_MS })
-}
 
 // A pay destination amount (COP, BRL or MXN), as upstream's Money object.
 function fiatAmount(value: unknown): FiatAmount | null {
@@ -276,7 +259,7 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
           fiatAmount(quote?.amount_cop) ??
           fiatAmount(body?.destination_amount) ??
           fiatAmount(body?.amount_cop)
-        rememberQuote(id, key, units, fiat, req.now.getTime())
+        await rememberPayQuote(req.db, id, { clientKey: key, units, fiat }, req.now)
         return null
       },
     }
@@ -284,10 +267,10 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
 
   if (isPayment) {
     const quoteId = typeof body?.quote_id === 'string' ? body.quote_id : null
-    const quote = quoteId ? quotes.get(quoteId) : undefined
-    if (!quoteId || !quote || quote.expiresAt <= req.now.getTime() || quote.clientKey !== key) {
-      // Not one of our quotes for this client (or we restarted): a new quote
-      // is two minutes away and the only way to know the amount.
+    const quote = quoteId ? await findPayQuote(req.db, quoteId, req.now) : null
+    if (!quoteId || !quote || quote.clientKey !== key) {
+      // Not one of our quotes for this client, or expired: a new quote is
+      // two minutes away and the only way to know the amount.
       return { reject: { status: 409, body: { code: 'quote_expired' } } }
     }
     const held = await reserve(req.db, key, 'pay', quote.units, req.now)
@@ -301,7 +284,7 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
           else await keepUnconfirmed(req.db, held.reservationId)
           return null
         }
-        quotes.delete(quoteId)
+        await forgetPayQuote(req.db, quoteId)
         const deposit = payment?.deposit as { amount?: unknown } | undefined
         const units = moneyUnits(deposit?.amount, 'pay') ?? quote.units
         const status = typeof payment?.status === 'string' ? payment.status : 'creating'

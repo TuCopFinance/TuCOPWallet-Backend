@@ -5,7 +5,23 @@ import { _resetParsedEnvForTests } from '../lib/env'
 import { ClientLevelsConfigError } from '../tucopramp-limits/config'
 import { _resetPartyCacheForTests } from '../tucopramp-limits/party'
 import { decodeCursor, encodeCursor } from '../tucopramp-limits/payments'
-import { _resetQuotesForTests, _settleRecordingsForTests } from '../tucopramp-limits/proxy-hooks'
+import { _settleRecordingsForTests } from '../tucopramp-limits/proxy-hooks'
+
+// This file drives the proxy with a stub database; the quotes keep their
+// real behaviour in memory. pay-quotes.test.ts covers the table itself.
+const mockPayQuotes = new Map<string, { quote: unknown; expiresAt: number }>()
+jest.mock('../tucopramp-limits/pay-quotes', () => ({
+  rememberPayQuote: async (_db: unknown, id: string, quote: unknown, now: Date) => {
+    mockPayQuotes.set(id, { quote, expiresAt: now.getTime() + 5 * 60 * 1000 })
+  },
+  findPayQuote: async (_db: unknown, id: string, now: Date) => {
+    const hit = mockPayQuotes.get(id)
+    return hit && hit.expiresAt > now.getTime() ? hit.quote : null
+  },
+  forgetPayQuote: async (_db: unknown, id: string) => {
+    mockPayQuotes.delete(id)
+  },
+}))
 import { _resetReportsForTests } from '../tucopramp-limits/report'
 
 const REAL_FETCH = global.fetch
@@ -160,7 +176,7 @@ beforeEach(() => {
   engine.clientForResource.mockResolvedValue(null)
   engine.loadContext.mockResolvedValue({ client: null, level: { level: 2 } })
   _resetPartyCacheForTests()
-  _resetQuotesForTests()
+  mockPayQuotes.clear()
   _resetReportsForTests()
   installFetch()
   setEnv(ENV)

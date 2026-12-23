@@ -7,7 +7,6 @@ import request from 'supertest'
 import { _resetParsedEnvForTests } from '../lib/env'
 import { confirm, ensureClient, keepUnconfirmed, partyClientKey, reserve } from './engine'
 import { _resetPartyCacheForTests } from './party'
-import { _resetQuotesForTests } from './proxy-hooks'
 import { convertPendingFiat } from './rates'
 
 const TEST_DB = process.env.TEST_DATABASE_URL
@@ -60,9 +59,8 @@ suite('payment history', () => {
   })
 
   beforeEach(async () => {
-    await mockDb.pool!.query('TRUNCATE ramp_client_operations, ramp_clients CASCADE')
+    await mockDb.pool!.query('TRUNCATE ramp_client_pay_quotes, ramp_client_operations, ramp_clients CASCADE')
     _resetPartyCacheForTests()
-    _resetQuotesForTests()
     forwarded = []
     global.fetch = (async (input: unknown, init?: RequestInit) => {
       const url = String(input)
