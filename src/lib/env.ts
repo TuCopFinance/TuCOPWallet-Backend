@@ -107,6 +107,8 @@ const envSchema = z.object({
 
   // DB pool (optional with defaults; production reads these)
   DATABASE_URL: z.string().optional(),
+  // Owner connection for the startup migrations only; unset = DATABASE_URL.
+  MIGRATIONS_DATABASE_URL: z.string().optional(),
   PG_POOL_MAX: zPositiveInt.optional().default(20),
   PG_POOL_CONNECTION_TIMEOUT_MS: zPositiveInt.optional().default(5_000),
   PG_POOL_IDLE_TIMEOUT_MS: zPositiveInt.optional().default(30_000),
