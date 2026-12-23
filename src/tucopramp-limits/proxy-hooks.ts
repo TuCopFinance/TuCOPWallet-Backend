@@ -3,6 +3,7 @@ import type { Pool } from 'pg'
 import { env } from '../lib/env'
 import { createLogger } from '../lib/logger'
 import { Sentry } from '../lib/sentry'
+import { isServicePaused, upstreamErrorCode } from '../lib/tucoprampUpstream'
 import { ClientLevelsConfigError, toUnits, type Service } from './config'
 import {
   check,
@@ -144,9 +145,11 @@ function upstreamTime(body: Record<string, unknown> | null): Date | null {
 
 // Only a clear refusal frees the hold. After a timeout (ours or upstream's
 // 408) or a 5xx upstream may have created the operation anyway, so the hold
-// stays instead of freeing a limit that is really in use.
-function refused(status: number): boolean {
-  return status >= 400 && status < 500 && status !== 408
+// stays instead of freeing a limit that is really in use. A paused service
+// answers 503 before it creates anything, so that one is a refusal too.
+function refused(up: ForwardResult): boolean {
+  if (up.status >= 400 && up.status < 500 && up.status !== 408) return true
+  return isServicePaused(up.status, upstreamErrorCode(up.status, up.body))
 }
 
 const P2P_ROUTES: Record<string, { service: Service; create: boolean }> = {
@@ -194,7 +197,7 @@ async function p2pHook(req: HookRequest, route: { service: Service; create: bool
       const res = up.status >= 200 && up.status < 300 ? parseJson(up.body) : null
       const orderId = typeof res?.order_id === 'string' ? res.order_id : null
       if (!orderId) {
-        if (refused(up.status)) await release(req.db, held.reservationId)
+        if (refused(up)) await release(req.db, held.reservationId)
         else await keepUnconfirmed(req.db, held.reservationId)
         return null
       }
@@ -294,7 +297,7 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
         const payment = up.status === 201 || up.status === 200 ? parseJson(up.body) : null
         const id = typeof payment?.id === 'string' ? payment.id : null
         if (!id) {
-          if (refused(up.status)) await release(req.db, held.reservationId)
+          if (refused(up)) await release(req.db, held.reservationId)
           else await keepUnconfirmed(req.db, held.reservationId)
           return null
         }

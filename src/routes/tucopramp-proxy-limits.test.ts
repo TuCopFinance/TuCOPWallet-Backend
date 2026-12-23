@@ -410,6 +410,15 @@ describe('P2P orders', () => {
     expect(engine.keepUnconfirmed).toHaveBeenCalledWith(expect.anything(), 'pending:1')
   })
 
+  it('releases the hold when the service is paused, which creates nothing', async () => {
+    upstream = { status: 503, body: { code: 'service_paused' } }
+    const res = await postOrder('/api/tucopramp/p2p/offramp/orders')
+    expect(res.status).toBe(503)
+    expect(res.body.code).toBe('service_paused')
+    expect(engine.release).toHaveBeenCalledWith(expect.anything(), 'pending:1')
+    expect(engine.keepUnconfirmed).not.toHaveBeenCalled()
+  })
+
   it('keeps the hold on an upstream 408, which may still have created the order', async () => {
     upstream = { status: 408, body: { code: 'request_timeout' } }
     const res = await postOrder()

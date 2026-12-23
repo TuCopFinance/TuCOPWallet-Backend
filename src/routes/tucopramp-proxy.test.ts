@@ -3,7 +3,21 @@ import http from "http";
 import type { AddressInfo } from "net";
 import request from "supertest";
 import { _resetParsedEnvForTests } from "../lib/env";
+import { _resetErrorReportingForTests } from "../lib/errorReporting";
+import { metricsRegistry } from "../lib/metrics";
 import { hasUnsafePathSegment } from "./tucopramp-proxy";
+
+const mockCaptureMessage = jest.fn();
+jest.mock("../lib/sentry", () => {
+  const actual = jest.requireActual("../lib/sentry");
+  return {
+    ...actual,
+    Sentry: {
+      ...actual.Sentry,
+      captureMessage: (...args: unknown[]) => mockCaptureMessage(...args),
+    },
+  };
+});
 
 const REAL_FETCH = global.fetch;
 
@@ -1221,5 +1235,171 @@ describe("pay quote amount_cop bridge", () => {
       .send(body);
     expect(res.status).toBe(200);
     expect(captured[0]!.init.body!.toString()).toBe(body);
+  });
+});
+
+describe("X-TuCOPRamp-Client-User-Agent", () => {
+  it("forwards the caller's User-Agent", async () => {
+    const res = await request(app)
+      .get("/api/tucopramp/p2p/banks")
+      .set("User-Agent", "TuCOPWallet/1.119.0 (Android 15)");
+    expect(res.status).toBe(200);
+    expect(
+      captured[0]!.init.headers!.get("X-TuCOPRamp-Client-User-Agent"),
+    ).toBe("TuCOPWallet/1.119.0 (Android 15)");
+  });
+
+  it("caps it at 300 characters", async () => {
+    const res = await request(app)
+      .get("/api/tucopramp/p2p/banks")
+      .set("User-Agent", "a".repeat(400));
+    expect(res.status).toBe(200);
+    expect(
+      captured[0]!.init.headers!.get("X-TuCOPRamp-Client-User-Agent"),
+    ).toHaveLength(300);
+  });
+
+  it("never forwards a caller-supplied X-TuCOPRamp-Client-User-Agent", async () => {
+    const res = await request(app)
+      .get("/api/tucopramp/p2p/banks")
+      .set("User-Agent", "Real/1.0")
+      .set("X-TuCOPRamp-Client-User-Agent", "Forged/9.9");
+    expect(res.status).toBe(200);
+    expect(
+      captured[0]!.init.headers!.get("X-TuCOPRamp-Client-User-Agent"),
+    ).toBe("Real/1.0");
+  });
+});
+
+describe("upstream answers that concern the whole relay", () => {
+  beforeEach(() => {
+    mockCaptureMessage.mockClear();
+    _resetErrorReportingForTests();
+  });
+
+  function answer(status: number, code: string): void {
+    nextUpstreamResponse = {
+      status,
+      body: Buffer.from(JSON.stringify({ status, code, request_id: "rq_1" })),
+      headers: { "Content-Type": "application/problem+json" },
+    };
+  }
+
+  async function settle(): Promise<void> {
+    await new Promise((r) => setImmediate(r));
+  }
+
+  it("passes a paused service through without an error event", async () => {
+    answer(503, "service_paused");
+    const res = await request(app)
+      .post("/api/tucopramp/p2p/offramp/orders")
+      .set("Content-Type", "application/json")
+      .send("{}");
+    await settle();
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe("service_paused");
+    expect(mockCaptureMessage).not.toHaveBeenCalled();
+  });
+
+  it("still reports any other upstream 5xx", async () => {
+    answer(503, "unavailable");
+    const res = await request(app)
+      .post("/api/tucopramp/p2p/offramp/orders")
+      .set("Content-Type", "application/json")
+      .send("{}");
+    await settle();
+    expect(res.status).toBe(503);
+    expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [403, "api_key_suspended"],
+    [409, "integrator_limit_exceeded"],
+    [400, "client_ip_required"],
+  ])("sends one warning for %s %s, throttled", async (status, code) => {
+    answer(status, code);
+    for (let i = 0; i < 3; i++) {
+      const res = await request(app)
+        .post("/api/tucopramp/p2p/offramp/orders")
+        .set("Content-Type", "application/json")
+        .send("{}");
+      expect(res.status).toBe(status);
+      expect(res.body.code).toBe(code);
+    }
+    await settle();
+    expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+    const [, ctx] = mockCaptureMessage.mock.calls[0]!;
+    expect(ctx.level).toBe("warning");
+    expect(ctx.tags).toMatchObject({ provider: "ramp", action: "integrator", status: code });
+  });
+
+  it("does not report a code that concerns one user", async () => {
+    answer(403, "origin_blocked");
+    const res = await request(app)
+      .post("/api/tucopramp/p2p/offramp/orders")
+      .set("Content-Type", "application/json")
+      .send("{}");
+    await settle();
+    expect(res.status).toBe(403);
+    expect(mockCaptureMessage).not.toHaveBeenCalled();
+  });
+
+  it("counts a client_ip_missing warning", async () => {
+    const before = await metricsRegistry.getSingleMetricAsString(
+      "tucopramp_upstream_signals_total",
+    );
+    nextUpstreamResponse = {
+      status: 201,
+      body: Buffer.from("{}"),
+      headers: {
+        "Content-Type": "application/json",
+        "TuCOPRamp-Warning": "client_ip_missing",
+      },
+    };
+    const res = await request(app)
+      .post("/api/tucopramp/p2p/offramp/orders")
+      .set("Content-Type", "application/json")
+      .send("{}");
+    expect(res.status).toBe(201);
+    const after = await metricsRegistry.getSingleMetricAsString(
+      "tucopramp_upstream_signals_total",
+    );
+    expect(before).not.toContain('signal="client_ip_missing"');
+    expect(after).toMatch(/signal="client_ip_missing"[^}]*} 1/);
+  });
+});
+
+describe("client IP comes only from req.ip (trust proxy = 1)", () => {
+  it("uses the last X-Forwarded-For hop, never a leading entry the caller wrote", async () => {
+    const res = await request(app)
+      .get("/api/tucopramp/p2p/banks")
+      .set("X-Forwarded-For", "9.9.9.9, 8.8.8.8");
+    expect(res.status).toBe(200);
+    expect(captured[0]!.init.headers!.get("X-TuCOPRamp-Client-IP")).toBe(
+      "8.8.8.8",
+    );
+  });
+
+  it("ignores X-Real-IP and CF-Connecting-IP from the caller", async () => {
+    const res = await request(app)
+      .get("/api/tucopramp/p2p/banks")
+      .set("X-Real-IP", "1.1.1.1")
+      .set("CF-Connecting-IP", "9.9.9.9")
+      .set("X-Forwarded-For", "8.8.8.8");
+    expect(res.status).toBe(200);
+    expect(captured[0]!.init.headers!.get("X-TuCOPRamp-Client-IP")).toBe(
+      "8.8.8.8",
+    );
+    expect(captured[0]!.init.headers!.has("X-Real-IP")).toBe(false);
+    expect(captured[0]!.init.headers!.has("CF-Connecting-IP")).toBe(false);
+  });
+
+  it("sends nothing when only X-Real-IP or CF-Connecting-IP carry an address", async () => {
+    const res = await request(app)
+      .get("/api/tucopramp/p2p/banks")
+      .set("X-Real-IP", "1.1.1.1")
+      .set("CF-Connecting-IP", "9.9.9.9");
+    expect(res.status).toBe(200);
+    expect(captured[0]!.init.headers!.has("X-TuCOPRamp-Client-IP")).toBe(false);
   });
 });

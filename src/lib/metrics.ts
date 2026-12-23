@@ -210,6 +210,16 @@ export async function refreshRelayBalanceMetric(): Promise<void> {
 // (stored|duplicate|ignored). `duplicate` is the normal, expected result of
 // a TuCOPRamp retry; a `stored` rate that drops to zero while orders are
 // moving means the notice endpoint stopped reaching us.
+// TuCOPRamp answers that concern the relay as a whole. Labels: signal
+// (service_paused | client_ip_missing | api_key_suspended |
+// integrator_limit_exceeded | client_ip_required).
+export const tucoprampUpstreamSignalsTotal = new Counter({
+  name: 'tucopramp_upstream_signals_total',
+  help: 'TuCOPRamp answers that concern the whole relay, by signal',
+  labelNames: ['signal'],
+  registers: [metricsRegistry],
+})
+
 export const tucoprampWebhookEventsTotal = new Counter({
   name: 'tucopramp_webhook_events_total',
   help: 'Inbound TuCOPRamp webhook events by type and outcome',
