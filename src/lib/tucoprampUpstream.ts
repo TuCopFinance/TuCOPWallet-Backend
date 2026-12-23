@@ -66,3 +66,13 @@ export function moneyOperation(method: string, platformPath: string | null, path
   if (/^\/p2p\/orders\/[^/]+\/[a-z_-]+$/.test(path)) return 'p2p_order_action'
   return null
 }
+
+// Proof links carry a bearer signature in their query, so their query never
+// reaches a log; exp and sig are masked on any other path too.
+export function logSafePath(path: string): string {
+  const q = path.indexOf('?')
+  if (q === -1) return path
+  const bare = path.slice(0, q)
+  if (/\/p2p\/proofs(\/|$)/.test(bare)) return bare
+  return bare + path.slice(q).replace(/([?&](?:exp|sig)=)[^&#]*/gi, '$1<redacted>')
+}

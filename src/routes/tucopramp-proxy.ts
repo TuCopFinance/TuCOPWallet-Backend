@@ -88,6 +88,7 @@ import {
   clientUserAgent,
   INTEGRATOR_WIDE_CODES,
   isServicePaused,
+  logSafePath,
   moneyOperation,
   upstreamErrorCode,
   warnsClientIpMissing,
@@ -101,6 +102,7 @@ import {
 } from "../tucopramp-limits/proxy-hooks";
 import clientLimitsRouter from "../tucopramp-limits/routes";
 import { bridgePayQuoteBody } from "./tucopramp-quote-bridge";
+import { proofFileHandler } from "./tucopramp-proof-file";
 
 const log = createLogger("routes:tucopramp-proxy");
 
@@ -363,6 +365,22 @@ router.use(
 // GET /api/tucopramp/client-limits and the support endpoint for levels.
 router.use(clientLimitsRouter);
 
+// GET /api/tucopramp/p2p/orders/:id/proof-file (tucopramp-proof-file.ts).
+// Registered before the generic proxy so the call never goes out as-is.
+router.get(
+  `${PROXY_PATH_PREFIX}/p2p/orders/:id/proof-file`,
+  async (req: Request, res: ExpressResponse) => {
+    const cfg = resolveProxyConfig();
+    if (!cfg.enabled) {
+      return res.status(503).json({ code: "proxy_disabled" });
+    }
+    if (!cfg.upstream || !cfg.key) {
+      return res.status(503).json({ code: "proxy_misconfigured" });
+    }
+    return proofFileHandler(req, res, { upstream: cfg.upstream, key: cfg.key });
+  },
+);
+
 // ALL /api/tucopramp/v1/<...>
 //
 // Upstream retired the `/v1` alias, so forwarding one of these would just
@@ -379,7 +397,7 @@ router.use(clientLimitsRouter);
 router.all(
   [`${PROXY_PATH_PREFIX}/v1`, `${PROXY_PATH_PREFIX}/v1/*`],
   (req: Request, res: ExpressResponse) => {
-    log.warn(`versioned path rejected: ${req.method} ${req.originalUrl}`);
+    log.warn(`versioned path rejected: ${req.method} ${logSafePath(req.originalUrl)}`);
     return res.status(410).json({ code: "versioned_path_removed" });
   },
 );
@@ -671,7 +689,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   });
   if (limitOverride) {
     log.warn(
-      `proxy ${req.method} ${pathAfterPrefix} -> ${upstreamRes.status} replaced by ${limitOverride.status} (client limit)`,
+      `proxy ${req.method} ${logSafePath(pathAfterPrefix)} -> ${upstreamRes.status} replaced by ${limitOverride.status} (client limit)`,
     );
     return sendHookResponse(res, limitOverride);
   }
@@ -713,7 +731,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     }
   }
   log.warn(
-    `proxy ${req.method} ${pathAfterPrefix} -> ${upstreamRes.status}` +
+    `proxy ${req.method} ${logSafePath(pathAfterPrefix)} -> ${upstreamRes.status}` +
       (requestId ? ` request_id=${requestId}` : ""),
   );
   if (warnsClientIpMissing(upstreamRes.headers.get("TuCOPRamp-Warning"))) {
