@@ -198,6 +198,24 @@ suite('direct notices: charge, park and apply on ownership', () => {
     expect(await usage()).toEqual([{ operation_id: 'payment:pp_db', units: '25000000', status: 'refunded' }])
   })
 
+  it('a parked payment that names only fiat_received is counted once its owner is known', async () => {
+    await ensureClient(pool, 'party:pty_fr')
+    const data = {
+      event_id: 'ev_fr',
+      provider_payment_id: 'pp_fr',
+      deposit_id: 'dep_fr',
+      fiat_received: { amount: '12', asset: 'USDC', rail: 'x' },
+      received_at: '2026-12-22T10:00:00.000Z',
+    }
+    expect(await chargeEvent(pool, 'deposit.received', 'ev_fr', data, null)).toEqual({ kind: 'parked' })
+    const { rows } = await pool.query(`SELECT data FROM ramp_client_unowned_events WHERE event_id = 'ev_fr'`)
+    expect(rows[0].data.fiat_received).toEqual({ amount: '12', asset: 'USDC' })
+    expect(await recordOwnership(pool, 'dep_fr', 'party:pty_fr', 'deposit')).toEqual([
+      { clientKey: 'party:pty_fr', service: 'deposit' },
+    ])
+    expect(await usage()).toContainEqual({ operation_id: 'payment:pp_fr', units: '12000000', status: 'received' })
+  })
+
   it('keeps only what charging needs while a notice waits', async () => {
     const data = {
       ...deposit('ev_slim', 'dep_slim', { amount: '5', asset: 'USDC', note: 'x' }),

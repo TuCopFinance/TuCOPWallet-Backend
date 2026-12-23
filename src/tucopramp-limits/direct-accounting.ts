@@ -170,6 +170,7 @@ const PARKED_FIELDS = [
   'payout_id',
   'status',
   'amount',
+  'fiat_received',
   'chain',
   'created_at',
   'received_at',
@@ -180,9 +181,9 @@ export function parkedFields(data: Data): Data {
   const out: Data = {}
   for (const field of PARKED_FIELDS) {
     const value = data[field]
-    if (field === 'amount' && typeof value === 'object' && value !== null) {
+    if ((field === 'amount' || field === 'fiat_received') && typeof value === 'object' && value !== null) {
       const m = value as Data
-      out.amount = { amount: m.amount, asset: m.asset }
+      out[field] = { amount: m.amount, asset: m.asset }
     } else if (typeof value === 'string' || typeof value === 'number') {
       out[field] = value
     }
