@@ -161,7 +161,7 @@ suite('client levels on real Postgres', () => {
     it('released statuses free the limit; a stale hold stops counting', async () => {
       await pin(key, 1)
       await op(key, 'p2p_onramp', 500_000n, daysAgo(0.1), 'CANCELLED')
-      await op(key, 'p2p_onramp', 500_000n, daysAgo(0.1), 'EXPIRED')
+      await op(key, 'p2p_onramp', 500_000n, daysAgo(0.1), 'REJECTED')
       await op(key, 'p2p_onramp', 500_000n, new Date(NOW.getTime() - 11 * 60 * 1000), 'PENDING')
       const s = await summarize(db(), key, ['p2p_onramp'], NOW)
       expect(s.services.p2p_onramp?.day).toEqual({ limit: '1000000', used: '0', remaining: '1000000' })
