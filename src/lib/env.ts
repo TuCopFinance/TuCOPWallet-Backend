@@ -429,6 +429,23 @@ const envSchema = z.object({
   // Validated at first use; an invalid value fails closed with 503.
   RAMP_CLIENT_LEVELS_JSON: z.string().optional(),
 
+  // Device attestation in front of the ramp proxy (src/device-attestation).
+  // monitor counts what enforce would refuse but never blocks; enforce refuses
+  // a call without a valid session. Only set enforce on the owner's word.
+  DEVICE_ATTESTATION_MODE: z.enum(['off', 'monitor', 'enforce']).optional().default('off'),
+  DEVICE_SESSION_SECRET: z.string().min(32).optional(),
+  // Google Cloud service account key, JSON. Never logged.
+  PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON: z.string().optional(),
+  DEVICE_ATTESTATION_ANDROID_PACKAGE: z.string().min(1).optional(),
+  // Apple team id, a period, bundle id.
+  DEVICE_ATTESTATION_APPLE_APP_ID: z.string().min(1).optional(),
+  // Accepts builds run from Xcode. Never in production.
+  DEVICE_ATTESTATION_APPLE_DEVELOPMENT: z
+    .string()
+    .optional()
+    .default('false')
+    .transform((v) => v === 'true'),
+
   // Shared secret gating the admin endpoints (currently just
   // POST /api/admin/reset-backfill). REQUIRED for those routes to
   // respond; leaving it unset gates the route to 503 so a leaked
@@ -577,6 +594,20 @@ export function parseEnv(): Env {
       throw new Error(
         `RAMP_CLIENT_LIMITS_ENABLED=true but these required vars are missing: ${missing.join(', ')}`,
       )
+    }
+  }
+  if (e.DEVICE_ATTESTATION_MODE === 'enforce') {
+    const missing = (
+      [
+        'DATABASE_URL',
+        'DEVICE_SESSION_SECRET',
+        'PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON',
+        'DEVICE_ATTESTATION_ANDROID_PACKAGE',
+        'DEVICE_ATTESTATION_APPLE_APP_ID',
+      ] as const
+    ).filter((name) => !e[name] || e[name] === 'disabled')
+    if (missing.length > 0) {
+      throw new Error(`DEVICE_ATTESTATION_MODE=enforce but these required vars are missing: ${missing.join(', ')}`)
     }
   }
   cachedEnv = e

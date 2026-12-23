@@ -71,6 +71,8 @@ import {
   type Response as ExpressResponse,
 } from "express";
 import express from "express";
+import { deviceGateFor } from "../device-attestation/gate";
+import deviceRouter from "../device-attestation/routes";
 import { publicClientIp } from "../lib/clientIp";
 import { getDb } from "../lib/db";
 import { env } from "../lib/env";
@@ -365,6 +367,9 @@ router.use(
 // GET /api/tucopramp/client-limits and the support endpoint for levels.
 router.use(clientLimitsRouter);
 
+// POST /api/tucopramp/device/challenge and /device/session.
+router.use(deviceRouter);
+
 // GET /api/tucopramp/p2p/orders/:id/proof-file (tucopramp-proof-file.ts).
 // Registered before the generic proxy so the call never goes out as-is.
 router.get(
@@ -608,6 +613,17 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   const userAgent = clientUserAgent(req.header("User-Agent"));
   if (userAgent) {
     forwardHeaders.set("X-TuCOPRamp-Client-User-Agent", userAgent);
+  }
+
+  const deviceReject = deviceGateFor({
+    method,
+    path: matchPath.startsWith("/p2p") ? matchPath : (platformMatch ?? matchPath),
+    header: (name) => req.header(name),
+    now: new Date(),
+  });
+  if (deviceReject) {
+    setErrorTags(res, { action: "device_gate" });
+    return sendError(res, deviceReject.status, deviceReject.code);
   }
 
   // Per-client levels (src/tucopramp-limits). Enforced only with the flag on;
