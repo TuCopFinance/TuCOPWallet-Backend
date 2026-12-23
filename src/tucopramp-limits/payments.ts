@@ -9,6 +9,8 @@ export interface ClientPayment {
   status_at: string | null
   amount_usdc: string
   amount_cop: string | null
+  // The same amount in any currency; amount_cop stays for COP-only readers.
+  destination_amount: { amount: string; asset: string } | null
 }
 
 export interface PaymentsPage {
@@ -46,6 +48,8 @@ interface Row {
   status_at: Date | null
   amount_units: string
   amount_cop: string | null
+  fiat_amount: string | null
+  fiat_currency: string | null
 }
 
 // Only confirmed payments: a hold keeps our pending:<uuid> id until confirm()
@@ -67,7 +71,8 @@ export async function listPayments(
     `SELECT operation_id,
             (extract(epoch FROM created_at) * 1000000)::bigint::text AS created_us,
             created_at, status, status_at, amount_units::text AS amount_units,
-            CASE WHEN fiat_currency = 'COP' THEN round(fiat_amount, 2)::text END AS amount_cop
+            CASE WHEN fiat_currency = 'COP' THEN round(fiat_amount, 2)::text END AS amount_cop,
+            round(fiat_amount, 2)::text AS fiat_amount, fiat_currency
        FROM ramp_client_operations
       WHERE client_key = $1 AND service = 'pay'
         AND operation_id NOT LIKE 'pending:%' AND status NOT IN ('${PENDING_STATUS}', '${UNCONFIRMED_STATUS}')
@@ -86,6 +91,8 @@ export async function listPayments(
       status_at: r.status_at ? r.status_at.toISOString() : null,
       amount_usdc: fromUnits(BigInt(r.amount_units), 'pay'),
       amount_cop: r.amount_cop,
+      destination_amount:
+        r.fiat_amount !== null && r.fiat_currency !== null ? { amount: r.fiat_amount, asset: r.fiat_currency } : null,
     })),
     next_cursor: rows.length > limit && last ? encodeCursor({ createdUs: last.created_us, id: last.operation_id }) : null,
   }

@@ -226,3 +226,12 @@ export const tucoprampWebhookEventsTotal = new Counter({
   labelNames: ['type', 'outcome'],
   registers: [metricsRegistry],
 })
+
+// Pay quotes from older app builds whose amount_cop was renamed to
+// destination_amount before forwarding (src/routes/tucopramp-quote-bridge.ts).
+// The bridge can go once this stays flat.
+export const tucoprampQuoteBridgeTotal = new Counter({
+  name: 'tucopramp_quote_bridge_total',
+  help: 'Pay quotes forwarded with amount_cop renamed to destination_amount',
+  registers: [metricsRegistry],
+})

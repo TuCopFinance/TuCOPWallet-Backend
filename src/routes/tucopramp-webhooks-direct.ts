@@ -25,15 +25,17 @@ import { tucoprampWebhookEventsTotal } from '../lib/metrics'
 import { Sentry } from '../lib/sentry'
 import { describeError, recordDeadLetter } from '../tucopramp-limits/dead-letters'
 import {
+  applyDepositStage,
   chargeEvent,
   isChargedType,
   prefetchRate,
   str,
+  type DepositStage,
   date,
   type Charged,
   type Data,
 } from '../tucopramp-limits/direct-accounting'
-import { schedulePause } from '../tucopramp-limits/pauses'
+import { refreshPauses, schedulePause } from '../tucopramp-limits/pauses'
 import { accountBestEffort } from '../tucopramp-limits/report'
 import type { FxRate } from '../tucopramp-limits/rates'
 import {
@@ -93,10 +95,20 @@ function chargeHandler(type: 'deposit.received' | 'withdraw.drained'): Handler {
   }
 }
 
+function depositStageHandler(stage: DepositStage): Handler {
+  return async (db, data) => {
+    const change = await applyDepositStage(db, stage, data)
+    // A refunded deposit no longer counts: a pause it caused may lift now.
+    if (change && stage === 'deposit.returned') await refreshPauses(db, change.clientKey)
+  }
+}
+
 const HANDLERS: Record<string, Handler> = {
   'operation.updated': (db, data) => onOperationUpdated(db, data),
   'withdraw.drained': chargeHandler('withdraw.drained'),
   'deposit.received': chargeHandler('deposit.received'),
+  'deposit.completed': depositStageHandler('deposit.completed'),
+  'deposit.returned': depositStageHandler('deposit.returned'),
   'party.updated': (db, data) => onPartyUpdated(db, data),
 }
 

@@ -21,8 +21,10 @@ const mockEngine = {
 }
 
 const mockSchedulePause = jest.fn()
+const mockRefreshPauses = jest.fn()
 jest.mock('../tucopramp-limits/pauses', () => ({
   schedulePause: (...a: unknown[]) => mockSchedulePause(...a),
+  refreshPauses: (...a: unknown[]) => mockRefreshPauses(...a),
 }))
 
 const mockRate = jest.fn()
@@ -330,6 +332,94 @@ describe('POST /api/tucopramp/webhooks/direct accounting', () => {
       at: new Date('2026-12-10T03:00:00.000Z'),
       statusAt: new Date('2026-12-10T03:00:00.000Z'),
     })
+  })
+
+  function paymentNotice(type: string, extra: Record<string, unknown> = {}) {
+    return envelope(type, {
+      deposit_id: 'dep_9',
+      provider_payment_id: 'pp_1',
+      currency: 'COP',
+      fiat_received: { amount: '400000.00', asset: 'COP' },
+      ...extra,
+    })
+  }
+
+  it('records a deposit under its payment id, from fiat_received and received_at', async () => {
+    mockEngine.clientForResource.mockResolvedValueOnce('party:pty_9')
+    mockRate.mockResolvedValueOnce({ value: '4000', observedAt: new Date('2026-12-22T10:00:00.000Z') })
+    const res = await post(
+      paymentNotice('deposit.received', {
+        event_id: 'line_1',
+        type: 'funds_received',
+        amount: { amount: '400000.00', asset: 'COP' },
+        created_at: '2026-12-22T10:00:01.000Z',
+        received_at: '2026-12-22T10:00:00.000Z',
+      }),
+    )
+    expect(res.status).toBe(200)
+    expect(mockEngine.recordOperation.mock.calls[0][1]).toMatchObject({
+      operationId: 'payment:pp_1',
+      service: 'deposit',
+      amount: 100_000_000n,
+      at: new Date('2026-12-22T10:00:00.000Z'),
+    })
+  })
+
+  it('charges the same payment under one id however many notices name it', async () => {
+    mockEngine.clientForResource.mockResolvedValue('party:pty_9')
+    mockRate.mockResolvedValue({ value: '4000', observedAt: new Date('2026-12-22T10:00:00.000Z') })
+    await post(paymentNotice('deposit.received', { event_id: 'line_a', received_at: '2026-12-22T10:00:00.000Z' }))
+    await post(
+      paymentNotice('deposit.received', {
+        event_id: 'line_b',
+        fiat_received: undefined,
+        amount: { amount: '100', asset: 'USDC' },
+      }),
+    )
+    const ids = mockEngine.recordOperation.mock.calls.map((c) => c[1].operationId)
+    expect(ids).toEqual(['payment:pp_1', 'payment:pp_1'])
+    mockEngine.clientForResource.mockReset()
+    mockRate.mockReset()
+  })
+
+  it('marks a returned deposit refunded and lifts the pause it caused', async () => {
+    const change = { clientKey: 'party:pty_9', service: 'deposit', status: 'refunded', at: new Date() }
+    mockEngine.updateOperationStatus.mockResolvedValueOnce(change)
+    const res = await post(paymentNotice('deposit.returned', { returned_at: '2026-12-22T11:00:00.000Z' }))
+    expect(res.status).toBe(200)
+    expect(mockEngine.updateOperationStatus).toHaveBeenCalledWith(
+      expect.anything(),
+      'payment:pp_1',
+      'refunded',
+      new Date('2026-12-22T11:00:00.000Z'),
+    )
+    expect(mockRefreshPauses).toHaveBeenCalledWith(expect.anything(), 'party:pty_9')
+    expect(mockEngine.recordOperation).not.toHaveBeenCalled()
+  })
+
+  it('moves a completed deposit to completed without charging it again', async () => {
+    mockEngine.updateOperationStatus.mockResolvedValueOnce(null)
+    const res = await post(
+      paymentNotice('deposit.completed', {
+        usdc_delivered: { amount: '99.5', asset: 'USDC' },
+        completed_at: '2026-12-22T10:05:00.000Z',
+      }),
+    )
+    expect(res.status).toBe(200)
+    expect(mockEngine.updateOperationStatus).toHaveBeenCalledWith(
+      expect.anything(),
+      'payment:pp_1',
+      'completed',
+      new Date('2026-12-22T10:05:00.000Z'),
+    )
+    expect(mockEngine.recordOperation).not.toHaveBeenCalled()
+    expect(mockRefreshPauses).not.toHaveBeenCalled()
+  })
+
+  it('ignores a later stage without a payment id or a time', async () => {
+    await post(paymentNotice('deposit.returned', { provider_payment_id: undefined, returned_at: '2026-12-22T11:00:00.000Z' }))
+    await post(paymentNotice('deposit.completed'))
+    expect(mockEngine.updateOperationStatus).not.toHaveBeenCalled()
   })
 
   function copDeposit(asset = 'COP') {
