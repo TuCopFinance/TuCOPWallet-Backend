@@ -424,7 +424,7 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
   }
   if (!isDelegatedToBatchExecutor(postCode)) {
     log.error(
-      `post-mining delegation not detected after ${POST_MINING_MAX_ATTEMPTS} attempts: hash=${txHash} userAddress=${userAddress} code=${postCode}`,
+      `post-mining delegation not detected after ${POST_MINING_MAX_ATTEMPTS} attempts: hash=${txHash} userAddress=${hashWalletAddress(userAddress)} code=${postCode}`,
     )
     return res.status(502).json({ error: 'relay tx unverified' })
   }
