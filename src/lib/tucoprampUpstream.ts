@@ -29,7 +29,14 @@ export const INTEGRATOR_WIDE_CODES: ReadonlySet<string> = new Set([
   'api_key_suspended',
   'integrator_limit_exceeded',
   'client_ip_required',
+  'api_key_scope_missing',
 ])
+
+// TuCOP answers api_key_scope_missing only when a key without wallet.write
+// sends a write; the body does not name the scope.
+export function missingScope(code: string | null): string | null {
+  return code === 'api_key_scope_missing' ? 'wallet.write' : null
+}
 
 export function warnsClientIpMissing(header: string | null | undefined): boolean {
   if (typeof header !== 'string') return false

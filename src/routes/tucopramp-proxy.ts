@@ -90,6 +90,7 @@ import { Sentry } from "../lib/sentry";
 import {
   clientUserAgent,
   INTEGRATOR_WIDE_CODES,
+  missingScope,
   isServicePaused,
   logSafePath,
   moneyOperation,
@@ -819,6 +820,16 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     if (upstreamCode) setErrorTags(res, { error_code: upstreamCode });
     if (upstreamCode && INTEGRATOR_WIDE_CODES.has(upstreamCode)) {
       tucoprampUpstreamSignalsTotal.inc({ signal: upstreamCode });
+      const scope = missingScope(upstreamCode);
+      if (scope) {
+        log.warn(
+          JSON.stringify({
+            event: "tucopramp_api_key_scope_missing",
+            method: req.method,
+            missing_scope: scope,
+          }),
+        );
+      }
       reportUpstreamFailure({
         feature: "ramp",
         provider: "ramp",
@@ -826,6 +837,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
         status: upstreamCode,
         requestId,
         level: "warning",
+        ...(scope ? { tags: { missing_scope: scope } } : {}),
       });
     } else if (operation && upstreamRes.status >= 400 && upstreamRes.status < 500) {
       // A refused money call. One warning per operation and code (throttled),

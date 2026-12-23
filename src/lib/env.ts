@@ -402,6 +402,8 @@ const envSchema = z.object({
     .transform((v) => v === 'true'),
   TUCOPRAMP_UPSTREAM_URL: zHttpsUrl.optional(),
   TUCOPRAMP_CONSUMER_KEY_PROD: z.string().optional(),
+  // Read-only key for GET /events (replay). Unset: the consumer key is used.
+  TUCOPRAMP_EVENTS_KEY: z.string().optional(),
 
   // Signing secret for the inbound TuCOPRamp webhook receiver
   // (`POST /api/tucopramp/webhooks/p2p`). Issued by the TuCOPRamp console

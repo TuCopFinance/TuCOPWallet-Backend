@@ -3,6 +3,7 @@
 import { env } from '../lib/env'
 import { fetchWithTimeout } from '../lib/http'
 import { getDb } from '../lib/db'
+import { upstreamErrorCode } from '../lib/tucoprampUpstream'
 import { replayDirectEvents, startOfBogotaMonth, type FeedPage } from './replay'
 
 const PAGE_SIZE = 200
@@ -28,7 +29,10 @@ function feed(upstream: string, key: string) {
         await sleep(Number.isFinite(wait) && wait > 0 ? wait * 1000 : 2000 * (attempt + 1))
         continue
       }
-      if (!res.ok) throw new Error(`events answered ${res.status}`)
+      if (!res.ok) {
+        const code = upstreamErrorCode(res.status, Buffer.from(await res.arrayBuffer()))
+        throw new Error(`events answered ${res.status}${code ? ` ${code}` : ''}`)
+      }
       return (await res.json()) as FeedPage
     }
   }
@@ -36,9 +40,9 @@ function feed(upstream: string, key: string) {
 
 async function main(): Promise<void> {
   const upstream = env.TUCOPRAMP_UPSTREAM_URL
-  const key = env.TUCOPRAMP_CONSUMER_KEY_PROD
+  const key = env.TUCOPRAMP_EVENTS_KEY || env.TUCOPRAMP_CONSUMER_KEY_PROD
   const pool = getDb()
-  if (!upstream || !key || !pool) throw new Error('needs the upstream url, the consumer key and the database')
+  if (!upstream || !key || !pool) throw new Error('needs the upstream url, an events or consumer key and the database')
 
   const sinceArg = arg('since')
   const since = sinceArg ? new Date(sinceArg) : startOfBogotaMonth()
