@@ -49,7 +49,7 @@ jobs:
           # Block PRs that introduce HIGH or CRITICAL severity CVEs.
           fail-on-severity: high
           # Allow licenses commonly used in our deps. Add as needed.
-          allow-licenses: Apache-2.0, MIT, ISC, BSD-2-Clause, BSD-3-Clause, CC0-1.0, CC-BY-4.0, 0BSD, Unlicense
+          allow-licenses: Apache-2.0, MIT, ISC, BSD-2-Clause, BSD-3-Clause, CC0-1.0, CC-BY-4.0, 0BSD, Unlicense, BlueOak-1.0.0
 
   commitlint:
     name: Commit message lint (conventional commits)

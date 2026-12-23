@@ -801,8 +801,15 @@ describe("GET /p2p/onramp/orders (consumer-wide listing)", () => {
     // Upstream routes with `strict routing` off, so `/orders/` is answered as
     // `/orders`. A raw path comparison would wave this straight through.
     const res = await request(app).get("/api/tucopramp/p2p/onramp/orders/");
-    expect(res.status).toBe(404);
-    expect(res.body).toEqual({ code: "not_found" });
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ code: "invalid_path" });
+    expect(captured).toHaveLength(0);
+  });
+
+  it("stays blocked with a doubled slash", async () => {
+    const res = await request(app).get("/api/tucopramp/p2p//onramp/orders");
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ code: "invalid_path" });
     expect(captured).toHaveLength(0);
   });
 
@@ -951,14 +958,14 @@ describe("POST /p2p/onramp/orders destination", () => {
     expect(captured).toHaveLength(0);
   });
 
-  it("enforces the check on the trailing-slash form too", async () => {
+  it("refuses the trailing-slash form before it reaches the check", async () => {
     const res = await request(app)
       .post("/api/tucopramp/p2p/onramp/orders/")
       .set("Content-Type", "application/json")
       .set("X-Wallet-Address", SIGNER)
       .send(`{"wallet_address":"${OTHER}"}`);
-    expect(res.status).toBe(403);
-    expect(res.body.code).toBe("onramp_destination_mismatch");
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("invalid_path");
     expect(captured).toHaveLength(0);
   });
 
@@ -1093,6 +1100,11 @@ describe("dot segments and encoded separators (path traversal)", () => {
     "/direct/quotes/%2e%2ex",
     "/direct/quotes/a b",
     "/direct/quotes/a;b",
+    "/p2p/onramp/orders/",
+    "/direct//parties/x",
+    "//direct/parties/x",
+    "/direct/parties/x//",
+    "/",
   ])("flags %s", (path) => {
     expect(hasUnsafePathSegment(path)).toBe(true);
   });
@@ -1105,6 +1117,7 @@ describe("dot segments and encoded separators (path traversal)", () => {
     "/direct/withdrawals/wdr_1",
     "/direct/parties/pty_1~a:b",
     "/document-types",
+    "",
   ])("leaves %s alone", (path) => {
     expect(hasUnsafePathSegment(path)).toBe(false);
   });
