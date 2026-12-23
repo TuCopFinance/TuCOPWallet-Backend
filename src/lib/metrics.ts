@@ -235,3 +235,12 @@ export const tucoprampQuoteBridgeTotal = new Counter({
   help: 'Pay quotes forwarded with amount_cop renamed to destination_amount',
   registers: [metricsRegistry],
 })
+
+// Device attestation in front of the ramp proxy. outcome: passed, rejected,
+// would_reject (report mode), session_issued. reason is a fixed code.
+export const deviceGateTotal = new Counter({
+  name: 'tucopramp_device_gate_total',
+  help: 'Ramp proxy device checks by outcome and reason',
+  labelNames: ['outcome', 'reason'],
+  registers: [metricsRegistry],
+})
