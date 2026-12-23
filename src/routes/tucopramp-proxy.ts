@@ -78,6 +78,7 @@ import { markCaptured, setErrorTags } from "../lib/errorReporting";
 import { sendError } from "../lib/httpError";
 import { fetchWithTimeout } from "../lib/http";
 import { createLogger } from "../lib/logger";
+import { tucoprampQuoteBridgeTotal } from "../lib/metrics";
 import { Sentry } from "../lib/sentry";
 import {
   limitHookFor,
@@ -87,6 +88,7 @@ import {
   type LimitHook,
 } from "../tucopramp-limits/proxy-hooks";
 import clientLimitsRouter from "../tucopramp-limits/routes";
+import { bridgePayQuoteBody } from "./tucopramp-quote-bridge";
 
 const log = createLogger("routes:tucopramp-proxy");
 
@@ -469,6 +471,24 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   const rawBody =
     Buffer.isBuffer(req.body) && req.body.length > 0 ? req.body : undefined;
 
+  // Older app builds still name a pay quote's amount amount_cop, which
+  // upstream refuses since 2026-12-17 (see tucopramp-quote-bridge.ts). Direct
+  // routes carry no wallet signature over the body, and a signed body is
+  // never touched, so renaming the field breaks nothing.
+  let forwardBody = rawBody;
+  if (
+    method === "POST" &&
+    rawPlatform === "/quotes" &&
+    !req.header("X-Wallet-Signature")
+  ) {
+    const bridged = bridgePayQuoteBody(rawBody);
+    if (bridged) {
+      forwardBody = bridged;
+      tucoprampQuoteBridgeTotal.inc();
+      log.warn(JSON.stringify({ event: "tucopramp_pay_quote_amount_cop_renamed" }));
+    }
+  }
+
   // On-ramp destination must be the wallet that signed.
   //
   // TuCOPRamp verifies the signature over method + path + body hash and so
@@ -526,6 +546,9 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     }
   }
   forwardHeaders.set("X-TuCOPRamp-Key", cfg.key);
+  if (forwardBody !== rawBody && forwardBody) {
+    forwardHeaders.set("Content-Length", String(forwardBody.length));
+  }
 
   // End-user IP, on EVERY proxied call (TuCOPRamp asked for all of them, not
   // just the session routes).
@@ -602,7 +625,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
       {
         method: req.method,
         headers: forwardHeaders,
-        body: rawBody,
+        body: forwardBody,
       },
       UPSTREAM_TIMEOUT_MS,
     );

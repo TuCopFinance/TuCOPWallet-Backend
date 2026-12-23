@@ -116,8 +116,10 @@ suite('payment history', () => {
       status_at: at(0).toISOString(),
       amount_usdc: '20.34',
       amount_cop: '50000.00',
+      destination_amount: { amount: '50000.00', asset: 'COP' },
     })
     expect(a.body.items[0].amount_cop).toBeNull()
+    expect(a.body.items[0].destination_amount).toBeNull()
 
     const c = await list('tps_c')
     expect(c.body.items.map((i: { id: string }) => i.id)).toEqual(['op_c1'])

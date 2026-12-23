@@ -266,7 +266,14 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
         if (!id || units === null) return null
         const violation = await check(req.db, key, 'pay', units, req.now)
         if (violation) return limitExceeded(violation)
-        rememberQuote(id, key, units, fiatAmount(quote?.destination_amount), req.now.getTime())
+        // Older answers and requests name the amount amount_cop; the
+        // answer is preferred, it is what upstream priced.
+        const fiat =
+          fiatAmount(quote?.destination_amount) ??
+          fiatAmount(quote?.amount_cop) ??
+          fiatAmount(body?.destination_amount) ??
+          fiatAmount(body?.amount_cop)
+        rememberQuote(id, key, units, fiat, req.now.getTime())
         return null
       },
     }
@@ -295,7 +302,7 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
         const deposit = payment?.deposit as { amount?: unknown } | undefined
         const units = moneyUnits(deposit?.amount, 'pay') ?? quote.units
         const status = typeof payment?.status === 'string' ? payment.status : 'creating'
-        const fiat = fiatAmount(payment?.destination_amount) ?? quote.fiat
+        const fiat = fiatAmount(payment?.destination_amount) ?? fiatAmount(payment?.amount_cop) ?? quote.fiat
         await confirm(req.db, held.reservationId, id, units, status, upstreamTime(payment), fiat)
         return null
       },

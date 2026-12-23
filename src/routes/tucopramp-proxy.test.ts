@@ -1159,3 +1159,67 @@ describe("dot segments and encoded separators (path traversal)", () => {
     expect(captured).toHaveLength(0);
   });
 });
+
+describe("pay quote amount_cop bridge", () => {
+  const oldQuote = {
+    product: "pay",
+    destination_id: "dst_1",
+    amount_cop: { amount: "50000", asset: "COP" },
+  };
+
+  it("forwards amount_cop as destination_amount, with a matching length", async () => {
+    const res = await request(app)
+      .post("/api/tucopramp/direct/quotes")
+      .set("X-TuCOPRamp-Party-Session", "tps_session_token")
+      .set("Content-Type", "application/json")
+      .send(JSON.stringify(oldQuote));
+    expect(res.status).toBe(200);
+    const sent = captured[0]!.init.body!;
+    expect(JSON.parse(sent.toString())).toEqual({
+      product: "pay",
+      destination_id: "dst_1",
+      destination_amount: { amount: "50000", asset: "COP" },
+    });
+    expect(captured[0]!.init.headers!.get("Content-Length")).toBe(
+      String(sent.length),
+    );
+  });
+
+  it("never touches a body a wallet signature covers", async () => {
+    const body = JSON.stringify(oldQuote);
+    const res = await request(app)
+      .post("/api/tucopramp/direct/quotes")
+      .set("X-TuCOPRamp-Party-Session", "tps_session_token")
+      .set("X-Wallet-Signature", "0xsig")
+      .set("Content-Type", "application/json")
+      .send(body);
+    expect(res.status).toBe(200);
+    expect(captured[0]!.init.body!.toString()).toBe(body);
+  });
+
+  it("forwards a new-style quote byte for byte", async () => {
+    const body = JSON.stringify({
+      product: "pay",
+      destination_id: "dst_1",
+      destination_amount: { amount: "50000", asset: "COP" },
+    });
+    const res = await request(app)
+      .post("/api/tucopramp/direct/quotes")
+      .set("X-TuCOPRamp-Party-Session", "tps_session_token")
+      .set("Content-Type", "application/json")
+      .send(body);
+    expect(res.status).toBe(200);
+    expect(captured[0]!.init.body!.toString()).toBe(body);
+  });
+
+  it("leaves other routes alone", async () => {
+    const body = JSON.stringify(oldQuote);
+    const res = await request(app)
+      .post("/api/tucopramp/direct/payments")
+      .set("X-TuCOPRamp-Party-Session", "tps_session_token")
+      .set("Content-Type", "application/json")
+      .send(body);
+    expect(res.status).toBe(200);
+    expect(captured[0]!.init.body!.toString()).toBe(body);
+  });
+});
