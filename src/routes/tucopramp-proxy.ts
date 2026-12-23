@@ -226,9 +226,15 @@ function normalizeForMatch(path: string): string {
 // percent escapes included.
 const SAFE_PATH = /^[A-Za-z0-9._~:/-]*$/;
 
+// Empty segments (trailing slash, doubled slash) are refused too: no wallet
+// route has one, and the upstream router may fold them into another path.
 export function hasUnsafePathSegment(path: string): boolean {
   if (!SAFE_PATH.test(path)) return true;
-  return path.split("/").some((segment) => segment === "." || segment === "..");
+  return path
+    .split("/")
+    .some(
+      (segment, i) => segment === "." || segment === ".." || (i > 0 && segment === ""),
+    );
 }
 
 const PROXY_ROUTE_PATTERNS = PROXY_UPSTREAM_PREFIXES.flatMap((prefix) => [
