@@ -129,10 +129,14 @@ function upstreamTime(body: Record<string, unknown> | null): Date | null {
 // Only a clear refusal frees the hold. After a timeout (ours or upstream's
 // 408) or a 5xx upstream may have created the operation anyway, so the hold
 // stays instead of freeing a limit that is really in use. A paused service
-// answers 503 before it creates anything, so that one is a refusal too.
+// answers 503 before it creates anything, so that one is a refusal too, and
+// so is 502 provider_unavailable: the provider took nothing and the app
+// retries with the same Idempotency-Key, which holds the amount again.
 function refused(up: ForwardResult): boolean {
   if (up.status >= 400 && up.status < 500 && up.status !== 408) return true
-  return isServicePaused(up.status, upstreamErrorCode(up.status, up.body))
+  const code = upstreamErrorCode(up.status, up.body)
+  if (up.status === 502 && code === 'provider_unavailable') return true
+  return isServicePaused(up.status, code)
 }
 
 const P2P_ROUTES: Record<string, { service: Service; create: boolean }> = {

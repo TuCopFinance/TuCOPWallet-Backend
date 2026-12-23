@@ -155,6 +155,16 @@ describe('POST /api/tucopramp/webhooks/direct verification', () => {
     expect(res.status).toBe(200)
     expect(mockQuery).not.toHaveBeenCalled()
   })
+
+  it.each(['operation.deposit_seen', 'operation.something_new'])(
+    'accepts %s without storing or counting it',
+    async (type) => {
+      const res = await post(envelope(type, { operation_id: 'op_1', status: 'awaiting_funds' }))
+      expect(res.status).toBe(200)
+      expect(mockQuery).not.toHaveBeenCalled()
+      expect(mockEngine.updateOperationStatus).not.toHaveBeenCalled()
+    },
+  )
 })
 
 describe('POST /api/tucopramp/webhooks/direct accounting', () => {
