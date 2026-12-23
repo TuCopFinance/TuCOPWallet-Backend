@@ -246,7 +246,7 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
     // acknowledged and left to Sentry.
     const transient = isTransientDbError(err)
     Sentry.captureException(err, {
-      tags: { event: 'tucopramp_webhook_persist_failed', transient: String(transient) },
+      tags: { event: 'tucopramp_webhook_persist_failed', transient: String(transient), feature: 'ramp_webhooks', action: 'webhook_accounting' },
       extra: { order_id: update.orderId, status: update.status },
     })
     log.error(

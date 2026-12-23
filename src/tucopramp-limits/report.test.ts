@@ -16,7 +16,16 @@ describe('reportLimitsFailure', () => {
     reportLimitsFailure('e', err, { service: 'withdraw' }, 60_000)
     reportLimitsFailure('e', err, { service: 'deposit' }, 10 * 60_000)
     expect(mockCapture).toHaveBeenCalledTimes(3)
-    expect(mockCapture.mock.calls[0]![1]).toEqual({ tags: { event: 'e', service: 'deposit' } })
+    expect(mockCapture.mock.calls[0]![1]).toEqual({
+      tags: { feature: 'ramp', action: 'client_limits', event: 'e', service: 'deposit' },
+    })
+  })
+})
+
+describe('reportLimitsFailure tags', () => {
+  it('lets the caller name the action', () => {
+    reportLimitsFailure('p', new Error('x'), { action: 'client_payments' }, 0)
+    expect(mockCapture.mock.calls[0]![1].tags).toMatchObject({ feature: 'ramp', action: 'client_payments' })
   })
 })
 

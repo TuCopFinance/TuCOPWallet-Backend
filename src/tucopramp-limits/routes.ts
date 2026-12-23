@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'crypto'
 import express, { Router, type Request, type Response } from 'express'
 import { getDb } from '../lib/db'
-import { setErrorTags } from '../lib/errorReporting'
+import { markCaptured, setErrorTags } from '../lib/errorReporting'
 import { sendError } from '../lib/httpError'
 import { env } from '../lib/env'
 import { createLogger } from '../lib/logger'
@@ -19,6 +19,7 @@ import {
 import { resolveParty } from './party'
 import { clientKeyHash, refreshPauses } from './pauses'
 import { DEFAULT_PAGE, MAX_PAGE, decodeCursor, listPayments } from './payments'
+import { reportLimitsFailure } from './report'
 import { verifyWalletRequest } from './wallet-signature'
 
 const log = createLogger('tucopramp-limits:routes')
@@ -45,7 +46,10 @@ router.get(CLIENT_LIMITS_PATH, async (req: Request, res: Response) => {
     return res.json({ enabled: false, p2p: null, direct: null })
   }
   const db = getDb()
-  if (!db) return res.status(503).json({ code: 'client_limits_unavailable' })
+  if (!db) {
+    setErrorTags(res, { action: 'client_limits', error_code: 'client_limits_unavailable' })
+    return res.status(503).json({ code: 'client_limits_unavailable' })
+  }
 
   const hasWallet = req.header('X-Wallet-Signature') !== undefined
   const session = req.header('X-TuCOPRamp-Party-Session')?.trim()
@@ -92,6 +96,8 @@ router.get(CLIENT_LIMITS_PATH, async (req: Request, res: Response) => {
     log.warn(
       `client-limits failed: ${err instanceof ClientLevelsConfigError || err instanceof Error ? err.message : String(err)}`,
     )
+    reportLimitsFailure('tucopramp_client_limits_read_failed', err, { action: 'client_limits' })
+    markCaptured(res)
     return res.status(503).json({ code: 'client_limits_unavailable' })
   }
 })
@@ -135,6 +141,8 @@ router.get(CLIENT_PAYMENTS_PATH, async (req: Request, res: Response) => {
     return res.json(await listPayments(db, partyClientKey(party.partyId), limit, before))
   } catch (err) {
     log.warn(`client-payments failed: ${err instanceof Error ? err.message : String(err)}`)
+    reportLimitsFailure('tucopramp_client_payments_failed', err, { action: 'client_payments' })
+    markCaptured(res)
     return sendError(res, 503, 'client_payments_unavailable')
   }
 })
@@ -268,6 +276,8 @@ router.post(ADMIN_CLIENTS_PATH, express.json({ limit: '16kb' }), async (req: Req
     return res.json({ client_key: key, ...summary })
   } catch (err) {
     log.warn(`admin update failed: ${err instanceof Error ? err.message : String(err)}`)
+    reportLimitsFailure('tucopramp_client_limits_admin_failed', err, { action: 'client_admin' })
+    markCaptured(res)
     return res.status(503).json({ error: 'update failed' })
   }
 })

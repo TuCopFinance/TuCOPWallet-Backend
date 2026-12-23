@@ -1333,7 +1333,7 @@ describe("upstream answers that concern the whole relay", () => {
     expect(ctx.tags).toMatchObject({ provider: "ramp", action: "integrator", status: code });
   });
 
-  it("does not report a code that concerns one user", async () => {
+  it("reports a code that concerns one user as that money call, not the integrator", async () => {
     answer(403, "origin_blocked");
     const res = await request(app)
       .post("/api/tucopramp/p2p/offramp/orders")
@@ -1341,7 +1341,8 @@ describe("upstream answers that concern the whole relay", () => {
       .send("{}");
     await settle();
     expect(res.status).toBe(403);
-    expect(mockCaptureMessage).not.toHaveBeenCalled();
+    expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+    expect(mockCaptureMessage.mock.calls[0]![1].tags).toMatchObject({ action: "p2p_order", status: "origin_blocked" });
   });
 
   it("counts a client_ip_missing warning", async () => {
@@ -1401,5 +1402,90 @@ describe("client IP comes only from req.ip (trust proxy = 1)", () => {
       .set("CF-Connecting-IP", "9.9.9.9");
     expect(res.status).toBe(200);
     expect(captured[0]!.init.headers!.has("X-TuCOPRamp-Client-IP")).toBe(false);
+  });
+});
+
+describe("money calls in Sentry", () => {
+  beforeEach(() => {
+    mockCaptureMessage.mockClear();
+    _resetErrorReportingForTests();
+  });
+
+  function answer(status: number, code: string): void {
+    nextUpstreamResponse = {
+      status,
+      body: Buffer.from(JSON.stringify({ status, code, request_id: "rq_9", detail: "Ana 1017123456" })),
+      headers: { "Content-Type": "application/problem+json" },
+    };
+  }
+
+  async function settle(): Promise<void> {
+    await new Promise((r) => setImmediate(r));
+  }
+
+  it("sends one warning per refused money call and code, with only the code", async () => {
+    answer(422, "payment_rejected");
+    for (let i = 0; i < 2; i++) {
+      const res = await request(app)
+        .post("/api/tucopramp/direct/payments")
+        .set("X-TuCOPRamp-Party-Session", "tps_session_token")
+        .set("Content-Type", "application/json")
+        .send("{}");
+      expect(res.status).toBe(422);
+    }
+    await settle();
+    expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+    const [msg, ctx] = mockCaptureMessage.mock.calls[0]!;
+    expect(msg).toBe("upstream_failure ramp payment");
+    expect(ctx.level).toBe("warning");
+    expect(ctx.tags).toMatchObject({ feature: "ramp", action: "payment", status: "payment_rejected" });
+    expect(JSON.stringify(ctx)).not.toContain("1017123456");
+  });
+
+  it("does not report a refused read", async () => {
+    answer(404, "not_found");
+    const res = await request(app)
+      .get("/api/tucopramp/direct/payments/pay_1")
+      .set("X-TuCOPRamp-Party-Session", "tps_session_token");
+    await settle();
+    expect(res.status).toBe(404);
+    expect(mockCaptureMessage).not.toHaveBeenCalled();
+  });
+
+  it("tags an upstream 5xx on a money call with the operation and the code", async () => {
+    answer(502, "provider_unavailable");
+    const res = await request(app)
+      .post("/api/tucopramp/direct/quotes")
+      .set("X-TuCOPRamp-Party-Session", "tps_session_token")
+      .set("Content-Type", "application/json")
+      .send("{}");
+    await settle();
+    expect(res.status).toBe(502);
+    const http = mockCaptureMessage.mock.calls.find(([m]) => String(m).startsWith("http_502"));
+    expect(http).toBeDefined();
+    expect(http![1].tags).toMatchObject({
+      feature: "ramp",
+      operation: "quote",
+      error_code: "provider_unavailable",
+      action: "proxy_passthrough",
+    });
+  });
+
+  it("tags an unreachable upstream with the operation", async () => {
+    global.fetch = (async () => {
+      throw new Error("ECONNRESET");
+    }) as typeof global.fetch;
+    const res = await request(app)
+      .post("/api/tucopramp/p2p/offramp/orders")
+      .set("Content-Type", "application/json")
+      .send("{}");
+    await settle();
+    expect(res.status).toBe(502);
+    const http = mockCaptureMessage.mock.calls.find(([m]) => String(m).startsWith("http_502"));
+    expect(http![1].tags).toMatchObject({
+      operation: "p2p_order",
+      action: "proxy_fetch",
+      error_code: "upstream_unavailable",
+    });
   });
 });
