@@ -10,6 +10,7 @@ import {
   recordOperation,
   updateOperationStatus,
   withTransaction,
+  type StatusChange,
 } from './engine'
 import { convertPendingFiat, fiatPerUsdc, fiatToUnits, isFiat, type FxRate } from './rates'
 
@@ -65,7 +66,7 @@ export function resourceOf(type: ChargedType, data: Data): string | null {
 // so a slow upstream never holds a database connection and its locks.
 export async function prefetchRate(type: string, data: Data): Promise<FxRate | null> {
   if (type !== 'deposit.received') return null
-  const amount = money(data.amount)
+  const amount = money(data.fiat_received) ?? money(data.amount)
   if (!amount || !isFiat(amount.asset)) return null
   return fiatPerUsdc(amount.asset.toUpperCase())
 }
@@ -90,11 +91,24 @@ async function chargeWithdrawal(db: Db, data: Data, clientKey: string): Promise<
   return { clientKey, service: 'withdraw' }
 }
 
+// Since 2026-12-22 upstream sends one deposit.received per payment, and the
+// later deposit.completed and deposit.returned of that payment carry the same
+// provider_payment_id, so the payment is the operation. Older notices came one
+// per provider line with no payment id and stay keyed by their event id.
+export function paymentOperationId(paymentId: string): string {
+  return `payment:${paymentId}`
+}
+
+export function depositOperationId(data: Data): string | null {
+  const paymentId = str(data, 'provider_payment_id')
+  return paymentId ? paymentOperationId(paymentId) : str(data, 'event_id')
+}
+
 async function chargeDeposit(db: Db, data: Data, clientKey: string, rate: FxRate | null): Promise<Charged | null> {
-  const eventId = str(data, 'event_id')
+  const eventId = depositOperationId(data)
   if (!eventId) return null
-  const amount = money(data.amount)
-  const at = date(str(data, 'created_at')) ?? undefined
+  const amount = money(data.fiat_received) ?? money(data.amount)
+  const at = date(str(data, 'received_at')) ?? date(str(data, 'created_at')) ?? undefined
   if (amount && amount.asset?.toUpperCase() === 'USDC') {
     await recordOperation(db, {
       operationId: eventId,
@@ -150,13 +164,16 @@ async function charge(
 // Only what charging needs is kept while a notice waits for its owner.
 const PARKED_FIELDS = [
   'event_id',
+  'provider_payment_id',
   'deposit_id',
   'withdrawal_id',
   'payout_id',
   'status',
   'amount',
+  'fiat_received',
   'chain',
   'created_at',
+  'received_at',
   'updated_at',
 ] as const
 
@@ -164,9 +181,9 @@ export function parkedFields(data: Data): Data {
   const out: Data = {}
   for (const field of PARKED_FIELDS) {
     const value = data[field]
-    if (field === 'amount' && typeof value === 'object' && value !== null) {
+    if ((field === 'amount' || field === 'fiat_received') && typeof value === 'object' && value !== null) {
       const m = value as Data
-      out.amount = { amount: m.amount, asset: m.asset }
+      out[field] = { amount: m.amount, asset: m.asset }
     } else if (typeof value === 'string' || typeof value === 'number') {
       out[field] = value
     }
@@ -255,4 +272,21 @@ export async function recordOwnership(
     await recordDeadLetter(pool, { source: 'direct', eventId: f.eventId, type: f.type, err: f.err })
   }
   return out
+}
+
+export const DEPOSIT_STAGES = {
+  'deposit.completed': { status: 'completed', at: 'completed_at' },
+  'deposit.returned': { status: 'refunded', at: 'returned_at' },
+} as const
+export type DepositStage = keyof typeof DEPOSIT_STAGES
+
+// A later stage of a payment already charged by its deposit.received: only
+// the status moves. A refund puts the payment among the released statuses,
+// so it stops counting. Before the payment is recorded the status waits
+// (updateOperationStatus parks it) and applies once it is.
+export async function applyDepositStage(db: Db, stage: DepositStage, data: Data): Promise<StatusChange | null> {
+  const paymentId = str(data, 'provider_payment_id')
+  const at = date(str(data, DEPOSIT_STAGES[stage].at))
+  if (!paymentId || !at) return null
+  return updateOperationStatus(db, paymentOperationId(paymentId), DEPOSIT_STAGES[stage].status, at)
 }
