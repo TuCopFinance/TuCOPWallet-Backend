@@ -42,6 +42,7 @@ import {
 import { getSharedCeloFallbackExecutor } from './celoRpcFallback'
 import { createLogger } from './logger'
 import { POOL_USDT_COPM, type UniswapV4Direction } from './uniswapV4'
+import { hashWalletAddress } from './pii'
 
 const log = createLogger('lib:uniswap-v4-executor')
 
@@ -714,7 +715,7 @@ export async function isEip7702Delegated(
     return code.length === 48 && code.toLowerCase().startsWith('0xef0100')
   } catch (err) {
     log.warn(
-      `isEip7702Delegated failed for ${address}, assuming NOT delegated: ${err instanceof Error ? err.message : String(err)}`,
+      `isEip7702Delegated failed for ${hashWalletAddress(address)}, assuming NOT delegated: ${err instanceof Error ? err.message : String(err)}`,
     )
     return false
   }

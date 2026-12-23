@@ -12,6 +12,7 @@ import {
   transactionsIndexerBackfillChunksTotal,
 } from '../lib/metrics'
 import { persistTx } from './persist'
+import { hashWalletAddress } from '../lib/pii'
 
 // Robust historical backfill for the transactions indexer.
 //
@@ -250,7 +251,7 @@ async function initializeBackfillWindowIfNeeded(
     [from.toString(), end.toString(), address],
   )
   log.info(
-    `backfill window initialized for ${address}: [${from.toString()}, ${end.toString()}]${walletCreatedAtIso ? ` (walletCreatedAt=${walletCreatedAtIso})` : ''}`,
+    `backfill window initialized for ${hashWalletAddress(address)}: [${from.toString()}, ${end.toString()}]${walletCreatedAtIso ? ` (walletCreatedAt=${walletCreatedAtIso})` : ''}`,
   )
   return { cursor: from, end }
 }
@@ -315,7 +316,7 @@ export async function reopenBackfillIfDeeper(
     [derivedFrom.toString(), newEnd.toString(), address],
   )
   log.info(
-    `backfill re-opened for ${address}: [${derivedFrom.toString()}, ${newEnd.toString()}] (walletCreatedAt=${walletCreatedAtIso})`,
+    `backfill re-opened for ${hashWalletAddress(address)}: [${derivedFrom.toString()}, ${newEnd.toString()}] (walletCreatedAt=${walletCreatedAtIso})`,
   )
   return true
 }
@@ -358,7 +359,7 @@ async function persistChunkAtomically(
       } catch (err) {
         persistErrors += 1
         log.warn(
-          `persistTx failed for ${item.tx.hash} in chunk of ${address}: ${err instanceof Error ? err.message : String(err)}`,
+          `persistTx failed for ${item.tx.hash} in chunk of ${hashWalletAddress(address)}: ${err instanceof Error ? err.message : String(err)}`,
         )
       }
     }
@@ -391,7 +392,7 @@ async function recordChunkError(
     )
     .catch((err) => {
       log.warn(
-        `failed to record chunk error for ${address}: ${err instanceof Error ? err.message : String(err)}`,
+        `failed to record chunk error for ${hashWalletAddress(address)}: ${err instanceof Error ? err.message : String(err)}`,
       )
     })
 }
@@ -523,7 +524,7 @@ export async function runBackfillLoopForAddress(
     tip = await rpcGetBlockNumber(executor)
   } catch (err) {
     log.error(
-      `failed to get tip for initial backfill of ${userLower}: ${err instanceof Error ? err.message : String(err)}`,
+      `failed to get tip for initial backfill of ${hashWalletAddress(userLower)}: ${err instanceof Error ? err.message : String(err)}`,
     )
     return
   }
@@ -535,7 +536,7 @@ export async function runBackfillLoopForAddress(
     options.walletCreatedAtIso,
   )
   if (!window) {
-    log.info(`no active backfill needed for ${userLower} (row missing or completed)`)
+    log.info(`no active backfill needed for ${hashWalletAddress(userLower)} (row missing or completed)`)
     return
   }
 
@@ -549,7 +550,7 @@ export async function runBackfillLoopForAddress(
       // reset SQL, a concurrent /watch, etc.) mutated the row.
       const state = await readBackfillWindow(db, userLower)
       if (!state || state.cursorBlock == null || state.endBlock == null) {
-        log.warn(`backfill state missing mid-loop for ${userLower}; stopping`)
+        log.warn(`backfill state missing mid-loop for ${hashWalletAddress(userLower)}; stopping`)
         return
       }
       if (state.completedAt) return
@@ -557,7 +558,7 @@ export async function runBackfillLoopForAddress(
       const end = state.endBlock
       if (cursor > end) {
         await markBackfillCompleted(db, userLower)
-        log.info(`backfill complete for ${userLower} (cursor > end)`)
+        log.info(`backfill complete for ${hashWalletAddress(userLower)} (cursor > end)`)
         return
       }
 
@@ -626,7 +627,7 @@ export async function runBackfillLoopForAddress(
         currentDelay = Math.min(maxDelay, currentDelay === 0 ? baselineDelay : currentDelay * 2)
         await recordChunkError(db, userLower, message)
         log.warn(
-          `chunk [${chunkStart.toString()}, ${chunkEnd.toString()}] failed for ${userLower}; backoff to ${currentDelay}ms: ${message}`,
+          `chunk [${chunkStart.toString()}, ${chunkEnd.toString()}] failed for ${hashWalletAddress(userLower)}; backoff to ${currentDelay}ms: ${message}`,
         )
       }
 
@@ -650,7 +651,7 @@ export function triggerBackfill(
   options: RunBackfillOptions = {},
 ): void {
   if (!env.TX_INDEXER_BACKFILL_ENABLED) {
-    log.info(`backfill disabled by env; skipping trigger for ${address}`)
+    log.info(`backfill disabled by env; skipping trigger for ${hashWalletAddress(address)}`)
     return
   }
   const userLower = address.toLowerCase()
@@ -661,7 +662,7 @@ export function triggerBackfill(
       await runBackfillLoopForAddress(db, userLower, options)
     } catch (err) {
       log.error(
-        `backfill loop crashed for ${userLower}: ${err instanceof Error ? err.message : String(err)}`,
+        `backfill loop crashed for ${hashWalletAddress(userLower)}: ${err instanceof Error ? err.message : String(err)}`,
       )
     } finally {
       inProgress.delete(userLower)

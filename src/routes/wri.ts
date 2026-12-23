@@ -23,6 +23,7 @@ import {
   WRI_GLOBAL_LIMIT_WINDOW_SECONDS,
   WRI_RATE_LIMIT_WINDOW_SECONDS,
 } from '../lib/wriRateLimit'
+import { hashWalletAddress } from '../lib/pii'
 
 const router = Router()
 const log = createLogger('routes:wri')
@@ -243,7 +244,7 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
   }
   if (recovered.toLowerCase() !== userAddressLower) {
     log.warn(
-      `recovered signer mismatch: recovered=${recovered} userAddress=${userAddress}`,
+      `recovered signer mismatch: recovered=${hashWalletAddress(recovered)} userAddress=${hashWalletAddress(userAddress)}`,
     )
     return res.status(400).json({ error: 'invalid signature' })
   }
@@ -423,7 +424,7 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
   }
   if (!isDelegatedToBatchExecutor(postCode)) {
     log.error(
-      `post-mining delegation not detected after ${POST_MINING_MAX_ATTEMPTS} attempts: hash=${txHash} userAddress=${userAddress} code=${postCode}`,
+      `post-mining delegation not detected after ${POST_MINING_MAX_ATTEMPTS} attempts: hash=${txHash} userAddress=${hashWalletAddress(userAddress)} code=${postCode}`,
     )
     return res.status(502).json({ error: 'relay tx unverified' })
   }

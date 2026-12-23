@@ -13,6 +13,7 @@ import type {
   NeeruEventWithoutTimestamp,
   NeeruOnchainBatchContext,
 } from './types'
+import { hashWalletAddress } from '../lib/pii'
 
 const log = createLogger('neeru-indexer:persistence')
 
@@ -234,7 +235,7 @@ export async function handleKindA(
     true,
   )
   log.debug(
-    `event indexed kind=a id=${args.id.toString()} user=${args.user} category=${args.category} amount=${args.amount.toString()} txHash=${args.txHash}`,
+    `event indexed kind=a id=${args.id.toString()} user=${hashWalletAddress(args.user)} category=${args.category} amount=${args.amount.toString()} txHash=${args.txHash}`,
   )
 }
 
@@ -251,12 +252,12 @@ export async function handleKindB(
   )
   if (updated === 0) {
     log.warn(
-      `kind=b: row not found - indexer out of sync or backfill gap. id=${args.id.toString()} user=${args.user} txHash=${args.txHash}`,
+      `kind=b: row not found - indexer out of sync or backfill gap. id=${args.id.toString()} user=${hashWalletAddress(args.user)} txHash=${args.txHash}`,
     )
     return
   }
   log.debug(
-    `event indexed kind=b id=${args.id.toString()} user=${args.user} txHash=${args.txHash}`,
+    `event indexed kind=b id=${args.id.toString()} user=${hashWalletAddress(args.user)} txHash=${args.txHash}`,
   )
 }
 
@@ -273,12 +274,12 @@ export async function handleKindC(
   )
   if (updated === 0) {
     log.warn(
-      `kind=c: row not found - indexer out of sync or backfill gap. id=${args.id.toString()} user=${args.user} txHash=${args.txHash}`,
+      `kind=c: row not found - indexer out of sync or backfill gap. id=${args.id.toString()} user=${hashWalletAddress(args.user)} txHash=${args.txHash}`,
     )
     return
   }
   log.debug(
-    `event indexed kind=c id=${args.id.toString()} user=${args.user} txHash=${args.txHash}`,
+    `event indexed kind=c id=${args.id.toString()} user=${hashWalletAddress(args.user)} txHash=${args.txHash}`,
   )
 }
 
@@ -327,7 +328,7 @@ export async function handleKindD(
   )
 
   log.debug(
-    `event indexed kind=d oldId=${args.oldId.toString()} newId=${args.newId.toString()} user=${args.user} newAmount=${args.newAmount.toString()} txHash=${args.txHash}`,
+    `event indexed kind=d oldId=${args.oldId.toString()} newId=${args.newId.toString()} user=${hashWalletAddress(args.user)} newAmount=${args.newAmount.toString()} txHash=${args.txHash}`,
   )
 }
 
