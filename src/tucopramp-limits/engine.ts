@@ -61,6 +61,13 @@ export const PENDING_STATUS = 'PENDING'
 // Its webhooks cannot be tied back to it: the hold never learned the order id.
 export const UNCONFIRMED_STATUS = 'UNCONFIRMED'
 const UNCONFIRMED_TTL_MS = 24 * 60 * 60 * 1000
+// TuCOPRamp takes a receipt for an EXPIRED purchase for 7 days after it
+// expired, and the order can still complete. Its amount keeps counting for
+// that long, plus an hour in case the expiry time we keep is early; it takes
+// no open-operation slot.
+export const LATE_PROOF_STATUS = 'EXPIRED'
+export const LATE_PROOF_SERVICE: Service = 'p2p_onramp'
+const LATE_PROOF_MS = (7 * 24 + 1) * 60 * 60 * 1000
 const PENDING_STATUS_TTL_DAYS = 30
 
 export function p2pClientKey(secret: string, documentType: string, documentNumber: string): string {
@@ -149,6 +156,11 @@ export interface Usage {
 // they cannot go over the document's limits by more than one such order.
 export type UsageScope = 'document' | 'unproven'
 
+function lateProof(alias: string, after: string): string {
+  return `(${alias}.status = '${LATE_PROOF_STATUS}' AND ${alias}.service = '${LATE_PROOF_SERVICE}'
+           AND coalesce(${alias}.status_at, ${alias}.created_at) >= ${after})`
+}
+
 export async function loadUsage(
   db: Queryable,
   clientKey: string,
@@ -159,6 +171,7 @@ export async function loadUsage(
   const { day, month } = periodStarts(now)
   const staleBefore = new Date(now.getTime() - STALE_RESERVATION_MS)
   const unconfirmedBefore = new Date(now.getTime() - UNCONFIRMED_TTL_MS)
+  const lateProofAfter = new Date(now.getTime() - LATE_PROOF_MS)
   const proven = `EXISTS (
                SELECT 1 FROM ramp_client_wallets w
                 WHERE w.wallet_address = o.wallet_address AND w.client_key = o.client_key
@@ -172,15 +185,26 @@ export async function loadUsage(
             coalesce(sum(amount_units) FILTER (WHERE created_at >= $4), 0) AS month,
             count(*) FILTER (
               WHERE NOT (status = ANY($6::text[])) AND status <> '${UNCONFIRMED_STATUS}'
+                AND NOT (status = ANY($5::text[]))
             ) AS open
        FROM ramp_client_operations o
       WHERE client_key = $1 AND service = $2
         AND created_at >= least($3, $4)
-        AND NOT (status = ANY($5::text[]))
+        AND (NOT (status = ANY($5::text[])) OR ${lateProof('o', '$9')})
         AND NOT (status = '${PENDING_STATUS}' AND created_at < $7)
         AND NOT (status = '${UNCONFIRMED_STATUS}' AND created_at < $8)
         ${whose}`,
-    [clientKey, service, day, month, RELEASED_STATUSES, COMPLETED_STATUSES, staleBefore, unconfirmedBefore],
+    [
+      clientKey,
+      service,
+      day,
+      month,
+      RELEASED_STATUSES,
+      COMPLETED_STATUSES,
+      staleBefore,
+      unconfirmedBefore,
+      lateProofAfter,
+    ],
   )
   const row = rows[0]
   return {
@@ -203,6 +227,7 @@ export async function loadServiceTotals(db: Queryable, service: Service, now: Da
   const { day, month } = periodStarts(now)
   const staleBefore = new Date(now.getTime() - STALE_RESERVATION_MS)
   const unconfirmedBefore = new Date(now.getTime() - UNCONFIRMED_TTL_MS)
+  const lateProofAfter = new Date(now.getTime() - LATE_PROOF_MS)
   const { rows } = await db.query<{ day: string; month: string; top_day: string; top_month: string }>(
     `SELECT coalesce(sum(o.amount_units) FILTER (WHERE o.created_at >= $2), 0) AS day,
             coalesce(sum(o.amount_units) FILTER (WHERE o.created_at >= $3), 0) AS month,
@@ -212,10 +237,10 @@ export async function loadServiceTotals(db: Queryable, service: Service, now: Da
        JOIN ramp_clients c ON c.client_key = o.client_key
       WHERE o.service = $1
         AND o.created_at >= least($2, $3)
-        AND NOT (o.status = ANY($4::text[]))
+        AND (NOT (o.status = ANY($4::text[])) OR ${lateProof('o', '$8')})
         AND NOT (o.status = '${PENDING_STATUS}' AND o.created_at < $5)
         AND NOT (o.status = '${UNCONFIRMED_STATUS}' AND o.created_at < $7)`,
-    [service, day, month, RELEASED_STATUSES, staleBefore, TOP_LEVEL, unconfirmedBefore],
+    [service, day, month, RELEASED_STATUSES, staleBefore, TOP_LEVEL, unconfirmedBefore, lateProofAfter],
   )
   const row = rows[0]
   return {
