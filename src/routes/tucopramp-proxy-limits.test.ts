@@ -51,6 +51,7 @@ const engine = {
   clientForResource: jest.fn(),
   clientForWallet: jest.fn(),
   unlinkWallet: jest.fn(),
+  walletProven: jest.fn(),
 }
 jest.mock('../tucopramp-limits/engine', () => {
   const actual = jest.requireActual('../tucopramp-limits/engine')
@@ -70,6 +71,7 @@ jest.mock('../tucopramp-limits/engine', () => {
     clientForResource: (...a: unknown[]) => engine.clientForResource(...a),
     clientForWallet: (...a: unknown[]) => engine.clientForWallet(...a),
     unlinkWallet: (...a: unknown[]) => engine.unlinkWallet(...a),
+    walletProven: (...a: unknown[]) => engine.walletProven(...a),
   }
 })
 
@@ -168,6 +170,7 @@ beforeEach(() => {
   session = { status: 200, body: { party_id: 'pty_1', expires_at: '2099-01-01T00:00:00Z' } }
   for (const fn of Object.values(engine)) fn.mockReset()
   engine.check.mockResolvedValue(null)
+  engine.walletProven.mockResolvedValue(true)
   engine.reserve.mockResolvedValue({ ok: true, reservationId: 'pending:1' })
   engine.loadActivePause.mockResolvedValue(null)
   mockCharged.mockReset()
@@ -505,6 +508,36 @@ describe('P2P orders', () => {
     const res = await postOrder()
     expect(res.status).toBe(200)
     expect(res.body.order_id).toBe('o1')
+  })
+})
+
+describe('P2P limit answers and the document they name', () => {
+  const DETAIL = ['check', 'service', 'currency', 'level', 'limit', 'remaining', 'resets_at']
+
+  it.each([
+    ['quote', '/api/tucopramp/p2p/onramp/quote'],
+    ['order', '/api/tucopramp/p2p/onramp/orders'],
+  ])('%s: only the code to a wallet not proven for the document', async (_kind, path) => {
+    engine.check.mockResolvedValue(VIOLATION)
+    engine.reserve.mockResolvedValue({ ok: false, violation: VIOLATION })
+    engine.walletProven.mockResolvedValue(false)
+    const res = await postOrder(path)
+    expect(res.status).toBe(409)
+    expect(res.body.code).toBe('client_limit_exceeded')
+    for (const k of DETAIL) expect(res.body).not.toHaveProperty(k)
+    expect(engine.walletProven.mock.calls[0][2]).toBe(WALLET)
+    expect(calls).toHaveLength(0)
+  })
+
+  it.each([
+    ['quote', '/api/tucopramp/p2p/onramp/quote'],
+    ['order', '/api/tucopramp/p2p/onramp/orders'],
+  ])('%s: the full answer to the wallet proven for the document', async (_kind, path) => {
+    engine.check.mockResolvedValue(VIOLATION)
+    engine.reserve.mockResolvedValue({ ok: false, violation: VIOLATION })
+    const res = await postOrder(path)
+    expect(res.status).toBe(409)
+    expect(res.body).toMatchObject({ level: 1, limit: '1000000', remaining: '200000', resets_at: VIOLATION.resets_at })
   })
 })
 
