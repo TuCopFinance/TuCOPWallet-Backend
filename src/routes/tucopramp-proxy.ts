@@ -685,7 +685,8 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     if (db) {
       limitHook = await recordHookFor({
         method,
-        p2pPath: null,
+        p2pPath:
+          matchPath === "/p2p" || matchPath.startsWith("/p2p/") ? matchPath : null,
         platformPath: platformMatch,
         rawPath: upstreamPath,
         body: rawBody,
@@ -717,9 +718,9 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
       db,
       now: new Date(),
     });
-    if (limitHook.reject) {
-      return sendHookResponse(res, limitHook.reject);
-    }
+  }
+  if (limitHook.reject) {
+    return sendHookResponse(res, limitHook.reject);
   }
 
   let upstreamRes: Response;
@@ -869,6 +870,9 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   // ETag. Same reasoning applies to Content-Type auto-detection
   // (we already set it explicitly from upstream), so `res.end()`
   // is both safer and simpler for this route.
+  if (limitHook.rewrite && upstreamRes.status >= 200 && upstreamRes.status < 300) {
+    return res.end(limitHook.rewrite(responseBuffer));
+  }
   return res.end(responseBuffer);
 });
 

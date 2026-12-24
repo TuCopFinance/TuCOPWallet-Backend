@@ -51,6 +51,7 @@ const engine = {
   clientForResource: jest.fn(),
   clientForWallet: jest.fn(),
   unlinkWallet: jest.fn(),
+  walletOwner: jest.fn(),
 }
 jest.mock('../tucopramp-limits/engine', () => {
   const actual = jest.requireActual('../tucopramp-limits/engine')
@@ -70,6 +71,7 @@ jest.mock('../tucopramp-limits/engine', () => {
     clientForResource: (...a: unknown[]) => engine.clientForResource(...a),
     clientForWallet: (...a: unknown[]) => engine.clientForWallet(...a),
     unlinkWallet: (...a: unknown[]) => engine.unlinkWallet(...a),
+    walletOwner: (...a: unknown[]) => engine.walletOwner(...a),
   }
 })
 
@@ -168,6 +170,7 @@ beforeEach(() => {
   session = { status: 200, body: { party_id: 'pty_1', expires_at: '2099-01-01T00:00:00Z' } }
   for (const fn of Object.values(engine)) fn.mockReset()
   engine.check.mockResolvedValue(null)
+  engine.walletOwner.mockResolvedValue(null)
   engine.reserve.mockResolvedValue({ ok: true, reservationId: 'pending:1' })
   engine.loadActivePause.mockResolvedValue(null)
   mockCharged.mockReset()
@@ -505,6 +508,72 @@ describe('P2P orders', () => {
     const res = await postOrder()
     expect(res.status).toBe(200)
     expect(res.body.order_id).toBe('o1')
+  })
+})
+
+describe('P2P quotes and the document they name', () => {
+  const QUOTE = '/api/tucopramp/p2p/onramp/quote'
+  const answer = {
+    rate: 4000,
+    remaining_daily_cop: 700000,
+    remaining_monthly_cop: 2000000,
+    limits: { remaining_daily_cop: 1, kept: true },
+  }
+
+  async function documentKey(): Promise<string> {
+    upstream = { status: 200, body: answer }
+    expect((await postOrder(QUOTE)).status).toBe(200)
+    const key = engine.check.mock.calls[0][1] as string
+    engine.check.mockClear()
+    calls = []
+    return key
+  }
+
+  it('drops what the document has left when the wallet is not tied to it yet', async () => {
+    upstream = { status: 200, body: answer }
+    const res = await postOrder(QUOTE)
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ rate: 4000, limits: { kept: true } })
+  })
+
+  it('answers in full to the wallet of that document', async () => {
+    engine.walletOwner.mockResolvedValue(await documentKey())
+    upstream = { status: 200, body: answer }
+    const res = await postOrder(QUOTE)
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual(answer)
+  })
+
+  it('refuses a wallet of another document before asking upstream', async () => {
+    engine.walletOwner.mockResolvedValue('doc:someone-else')
+    const res = await postOrder('/api/tucopramp/p2p/offramp/quote')
+    expect(res.status).toBe(403)
+    expect(res.body.code).toBe('quote_document_mismatch')
+    expect(calls).toHaveLength(0)
+  })
+
+  it('refuses an unsigned quote before asking upstream', async () => {
+    const res = await postOrder(QUOTE, order, { 'X-Wallet-Address': WALLET })
+    expect(res.status).toBe(401)
+    expect(calls).toHaveLength(0)
+  })
+
+  it('leaves an error answer as upstream sent it', async () => {
+    upstream = { status: 422, body: { code: 'invalid', remaining_daily_cop: 1 } }
+    const res = await postOrder(QUOTE)
+    expect(res.status).toBe(422)
+  })
+
+  it.each(['true', 'false'])('limits %s: the same rules apply', async (flag) => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: flag })
+    upstream = { status: 200, body: answer }
+    const open = await postOrder(QUOTE)
+    expect(open.body).toEqual({ rate: 4000, limits: { kept: true } })
+    engine.walletOwner.mockResolvedValue('doc:someone-else')
+    calls = []
+    const other = await postOrder(QUOTE)
+    expect(other.status).toBe(403)
+    expect(calls).toHaveLength(0)
   })
 })
 

@@ -527,6 +527,14 @@ export async function walletConflict(db: Queryable, clientKey: string, wallet: s
   return (row?.owner != null && row.owner !== clientKey) || Number(row?.others ?? 0) > 0
 }
 
+export async function walletOwner(db: Queryable, wallet: string): Promise<string | null> {
+  const { rows } = await db.query<{ client_key: string }>(
+    'SELECT client_key FROM ramp_client_wallets WHERE wallet_address = $1',
+    [wallet.toLowerCase()],
+  )
+  return rows[0]?.client_key ?? null
+}
+
 export async function walletProven(db: Queryable, clientKey: string, wallet: string): Promise<boolean> {
   const { rowCount } = await db.query(
     `SELECT 1 FROM ramp_client_wallets

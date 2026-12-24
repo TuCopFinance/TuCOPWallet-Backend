@@ -16,6 +16,7 @@ import {
   keepUnconfirmed,
   linkWallet,
   p2pClientKey,
+  walletOwner,
   partyClientKey,
   release,
   reserve,
@@ -45,6 +46,8 @@ export interface ForwardResult {
 export interface LimitHook {
   reject?: HookResponse
   after?: (upstream: ForwardResult) => Promise<HookResponse | null>
+  // Applied to a 2xx body before it goes back to the caller.
+  rewrite?: (body: Buffer) => Buffer
 }
 
 export interface HookRequest {
@@ -166,14 +169,15 @@ function p2pClient(body: Record<string, unknown> | null): { key: string; amount:
   return { key: p2pClientKey(env.RAMP_CLIENT_KEY_SECRET ?? '', documentType, cedula), amount: BigInt(amount) }
 }
 
-async function p2pHook(req: HookRequest, route: { service: Service; create: boolean }): Promise<LimitHook> {
-  const client = p2pClient(parseJson(req.body))
-  // A body upstream will reject anyway: let it, its error is the useful one.
-  if (!client) return {}
-  // Upstream requires the wallet signature on these routes with our key, but
-  // only after this hook ran. Checking it here first keeps an unsigned caller
-  // from reading anyone's limits by cedula or holding part of them.
-  const auth = await verifyWalletRequest({
+function p2pDocumentKey(body: Record<string, unknown> | null): string | null {
+  const cedula = body?.cedula
+  if (typeof cedula !== 'string' || cedula.trim().length === 0) return null
+  const documentType = typeof body?.document_type === 'string' ? body.document_type : 'CC'
+  return p2pClientKey(env.RAMP_CLIENT_KEY_SECRET ?? '', documentType, cedula)
+}
+
+async function signedWallet(req: HookRequest) {
+  return verifyWalletRequest({
     method: req.method,
     path: req.rawPath,
     headers: req.header,
@@ -181,12 +185,71 @@ async function p2pHook(req: HookRequest, route: { service: Service; create: bool
       .update(req.body ?? Buffer.alloc(0))
       .digest('hex'),
   })
+}
+
+const QUOTE_REMAINING_FIELDS = new Set(['remaining_daily_cop', 'remaining_monthly_cop'])
+
+function dropRemaining(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(dropRemaining)
+  if (!value || typeof value !== 'object') return value
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (!QUOTE_REMAINING_FIELDS.has(k)) out[k] = dropRemaining(v)
+  }
+  return out
+}
+
+export function withoutRemaining(body: Buffer): Buffer {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body.toString('utf8'))
+  } catch {
+    return body
+  }
+  return Buffer.from(JSON.stringify(dropRemaining(parsed)))
+}
+
+// A P2P quote answers how much a document has left today and this month, so
+// it is only for that document's own wallet. A signed wallet that already
+// belongs to another document is refused; one we cannot tie to the document
+// gets the quote without those amounts (the client's own level shows them).
+async function quoteHook(
+  req: HookRequest,
+  route: { service: Service; create: boolean },
+  enforce: boolean,
+): Promise<LimitHook> {
+  const auth = await signedWallet(req)
+  if (!auth.ok) return { reject: { status: 401, body: { code: auth.code } } }
+  const body = parseJson(req.body)
+  const documentKey = p2pDocumentKey(body)
+  const owner = await walletOwner(req.db, auth.wallet)
+  if (documentKey && owner && owner !== documentKey) {
+    log.warn(JSON.stringify({ event: 'tucopramp_quote_document_mismatch', service: route.service }))
+    return { reject: { status: 403, body: { code: 'quote_document_mismatch' } } }
+  }
+  if (enforce) {
+    const client = p2pClient(body)
+    if (client) {
+      const violation = await check(req.db, client.key, route.service, client.amount, req.now, {
+        wallet: auth.wallet,
+      })
+      if (violation) return { reject: limitExceeded(violation) }
+    }
+  }
+  return documentKey && owner === documentKey ? {} : { rewrite: withoutRemaining }
+}
+
+async function p2pHook(req: HookRequest, route: { service: Service; create: boolean }): Promise<LimitHook> {
+  if (!route.create) return quoteHook(req, route, true)
+  const client = p2pClient(parseJson(req.body))
+  // A body upstream will reject anyway: let it, its error is the useful one.
+  if (!client) return {}
+  // Upstream requires the wallet signature on these routes with our key, but
+  // only after this hook ran. Checking it here first keeps an unsigned caller
+  // from reading anyone's limits by cedula or holding part of them.
+  const auth = await signedWallet(req)
   if (!auth.ok) return { reject: { status: 401, body: { code: auth.code } } }
   const signer = auth.wallet
-  if (!route.create) {
-    const violation = await check(req.db, client.key, route.service, client.amount, req.now, { wallet: signer })
-    return violation ? { reject: limitExceeded(violation) } : {}
-  }
   const held = await reserve(req.db, client.key, route.service, client.amount, req.now, {
     wallet: signer,
     ...idempotency(req),
@@ -432,6 +495,8 @@ function listHook(req: HookRequest, enforce: boolean): LimitHook {
 export async function recordHookFor(req: HookRequest): Promise<LimitHook> {
   if (req.method === 'GET') return listHook(req, false)
   if (req.method !== 'POST') return {}
+  const p2pRoute = req.p2pPath ? P2P_ROUTES[req.p2pPath] : undefined
+  if (p2pRoute && !p2pRoute.create) return quoteHook(req, p2pRoute, false)
   const path = req.platformPath
   if (path !== '/withdrawals' && path !== '/deposits') return {}
   const service = path === '/withdrawals' ? 'withdraw' : 'deposit'
