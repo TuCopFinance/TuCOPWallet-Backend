@@ -706,7 +706,7 @@ export async function reserve(
   service: Service,
   amount: bigint,
   now: Date,
-  opts: CheckOptions = {},
+  opts: CheckOptions & { idempotencyKey?: string } = {},
 ): Promise<{ ok: true; reservationId: string } | { ok: false; violation: Violation }> {
   const { conn, done } = await checkout(pool)
   let failed: unknown
@@ -722,9 +722,17 @@ export async function reserve(
     const reservationId = `pending:${randomUUID()}`
     await conn.query(
       `INSERT INTO ramp_client_operations
-         (operation_id, client_key, service, amount_units, status, created_at, wallet_address)
-       VALUES ($1, $2, $3, $4, '${PENDING_STATUS}', $5, $6)`,
-      [reservationId, clientKey, service, amount.toString(), now, opts.wallet?.toLowerCase() ?? null],
+         (operation_id, client_key, service, amount_units, status, created_at, wallet_address, idempotency_key)
+       VALUES ($1, $2, $3, $4, '${PENDING_STATUS}', $5, $6, $7)`,
+      [
+        reservationId,
+        clientKey,
+        service,
+        amount.toString(),
+        now,
+        opts.wallet?.toLowerCase() ?? null,
+        opts.idempotencyKey ?? null,
+      ],
     )
     await conn.query('COMMIT')
     return { ok: true, reservationId }
@@ -752,7 +760,15 @@ export async function confirm(
   fiat: { amount: string; currency: string } | null = null,
 ): Promise<void> {
   const withFiat = fiat !== null && amount > 0n
-  await db.query(
+  const { rows: holds } = await db.query<RetryHold>(
+    `SELECT client_key, service, idempotency_key, wallet_address, created_at
+       FROM ramp_client_operations WHERE operation_id = $1`,
+    [reservationId],
+  )
+  const hold = holds[0]
+  let updated: number
+  try {
+    const res = await db.query(
     `UPDATE ramp_client_operations
         SET operation_id = $2, amount_units = $3, status = $4, status_at = $5
             ${withFiat ? `, fiat_amount = $6::numeric, fiat_currency = $7,
@@ -761,9 +777,55 @@ export async function confirm(
     withFiat
       ? [reservationId, operationId, amount.toString(), status, statusAt, fiat.amount, fiat.currency, amount.toString()]
       : [reservationId, operationId, amount.toString(), status, statusAt],
-  )
+    )
+    updated = res.rowCount ?? 0
+  } catch (err) {
+    // Two calls with one Idempotency-Key get the same operation back: the
+    // first already recorded it, so this hold would only count it twice.
+    if ((err as { code?: unknown }).code !== '23505') throw err
+    await release(db, reservationId)
+    await dropRetriedHolds(db, hold)
+    return
+  }
+  // The hold went away between the read and the update: the operation is
+  // still real upstream, so it is recorded rather than lost.
+  if (updated === 0 && hold) {
+    await recordOperation(db, {
+      operationId,
+      clientKey: hold.client_key,
+      service: hold.service as Service,
+      amount,
+      status,
+      at: hold.created_at,
+      statusAt: statusAt ?? undefined,
+    })
+  }
+  await dropRetriedHolds(db, hold)
   if (COMPLETED_STATUSES.includes(status)) await proveWallet(db, operationId, statusAt)
   await applyPendingStatus(db, operationId)
+}
+
+// Earlier tries of the same request (same client, service, wallet and
+// Idempotency-Key) that timed out without learning their operation: the
+// confirmed one stands for them now. Holds still in flight are left alone,
+// they confirm on their own and count once each.
+interface RetryHold {
+  client_key: string
+  service: string
+  idempotency_key: string | null
+  wallet_address: string | null
+  created_at: Date
+}
+
+async function dropRetriedHolds(db: Queryable, hold: RetryHold | undefined): Promise<void> {
+  if (!hold?.idempotency_key) return
+  await db.query(
+    `DELETE FROM ramp_client_operations
+      WHERE client_key = $1 AND service = $2 AND idempotency_key = $3
+        AND wallet_address IS NOT DISTINCT FROM $4
+        AND status = '${UNCONFIRMED_STATUS}' AND operation_id LIKE 'pending:%'`,
+    [hold.client_key, hold.service, hold.idempotency_key, hold.wallet_address],
+  )
 }
 
 export async function release(db: Queryable, reservationId: string): Promise<void> {
