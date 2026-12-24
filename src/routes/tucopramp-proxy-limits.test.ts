@@ -568,6 +568,54 @@ describe('P2P limit answers and the document they name', () => {
   })
 })
 
+describe('bodies the limits cannot read', () => {
+  const plain = JSON.stringify({ ...JSON.parse(order), wallet_address: WALLET })
+  // Sent as strings: superagent turns a Buffer with a JSON type into JSON of
+  // the Buffer. A string goes out as its UTF-8 bytes, so U+FEFF is the mark.
+  const cases: Array<[string, string, string]> = [
+    ['a byte order mark', `\uFEFF${plain}`, 'application/json'],
+    ['a body labelled UTF-16LE', plain, 'application/json; charset=utf-16le'],
+    ['a body labelled UTF-16BE', plain, 'application/json; charset="UTF-16BE"'],
+    ['trailing text', `${plain} x`, 'application/json'],
+    ['an array', `[${plain}]`, 'application/json'],
+  ]
+
+  it.each(cases)('P2P: refuses %s before upstream', async (_name, body, type) => {
+    for (const path of ['/api/tucopramp/p2p/offramp/orders', '/api/tucopramp/p2p/onramp/quote']) {
+      const signed = await walletHeaders(path.replace('/api/tucopramp', ''), body)
+      const res = await request(app).post(path).set('Content-Type', type).set(signed).send(body)
+      expect(res.status).toBe(400)
+      expect(res.body.code).toBe('invalid_body')
+    }
+    expect(calls).toHaveLength(0)
+    expect(engine.check).not.toHaveBeenCalled()
+    expect(engine.reserve).not.toHaveBeenCalled()
+  })
+
+  it.each(cases)('Direct: refuses %s before upstream', async (_name, body, type) => {
+    for (const path of ['/api/tucopramp/direct/payments', '/api/tucopramp/direct/quotes', '/api/tucopramp/deposits']) {
+      const res = await request(app)
+        .post(path)
+        .set('X-TuCOPRamp-Party-Session', 'tps_1')
+        .set('Content-Type', type)
+        .send(body)
+      expect(res.status).toBe(400)
+      expect(res.body.code).toBe('invalid_body')
+    }
+    expect(calls).toHaveLength(0)
+  })
+
+  it('takes a body labelled UTF-8', async () => {
+    const res = await request(app)
+      .post('/api/tucopramp/p2p/onramp/quote')
+      .set('Content-Type', 'application/json; charset=UTF-8')
+      .set(await walletHeaders('/p2p/onramp/quote', order))
+      .send(order)
+    expect(res.status).toBe(200)
+    expect(engine.check).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('Direct pay', () => {
   const quoteBody = JSON.stringify({ product: 'pay', destination_id: 'dst_1', amount_cop: { amount: '100000', asset: 'COP' } })
 

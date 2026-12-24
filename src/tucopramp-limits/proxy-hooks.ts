@@ -470,10 +470,26 @@ export async function _settleRecordingsForTests(): Promise<void> {
   await Promise.all([...pendingRecordings])
 }
 
+const DIRECT_BODY_PATHS = new Set(['/quotes', '/payments', '/withdrawals', '/deposits'])
+
+// Upstream also reads bodies this parser cannot (a byte order mark, another
+// UTF charset). The limits read the body here first, so such a body is
+// refused rather than sent on unchecked.
+function unreadableBody(req: HookRequest): boolean {
+  const charset = /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(req.header('Content-Type') ?? '')?.[1]?.toLowerCase()
+  if (charset !== undefined && charset !== 'utf-8' && charset !== 'utf8') return true
+  if (!req.body || req.body.length === 0) return false
+  return parseJson(req.body) === null
+}
+
 // Fails closed: when the limits cannot be checked, the call does not go out.
 export async function limitHookFor(req: HookRequest): Promise<LimitHook> {
   if (req.method === 'GET') return listHook(req, true)
   if (req.method !== 'POST') return {}
+  const readsBody =
+    (req.p2pPath !== null && P2P_ROUTES[req.p2pPath] !== undefined) ||
+    (req.platformPath !== null && DIRECT_BODY_PATHS.has(req.platformPath))
+  if (readsBody && unreadableBody(req)) return { reject: { status: 400, body: { code: 'invalid_body' } } }
   try {
     if (req.p2pPath && P2P_ROUTES[req.p2pPath]) return await p2pHook(req, P2P_ROUTES[req.p2pPath]!)
     if (req.platformPath) return await directHook(req, req.platformPath)
