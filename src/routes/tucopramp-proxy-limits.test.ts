@@ -617,6 +617,21 @@ describe('Direct pay', () => {
     expect(engine.confirm).toHaveBeenCalledTimes(1)
   })
 
+  it('ties the payment hold key to the session that sent it', async () => {
+    upstream = { status: 201, body: { id: 'qte_1', total_amount: { amount: '25.10', asset: 'USDC' } } }
+    expect((await quote()).status).toBe(201)
+    upstream = { status: 201, body: { id: 'op_1', status: 'awaiting_funds', deposit: { amount: '25.10' } } }
+    const res = await request(app)
+      .post('/api/tucopramp/direct/payments')
+      .set('X-TuCOPRamp-Party-Session', 'tps_1')
+      .set('Idempotency-Key', 'k1')
+      .set('Content-Type', 'application/json')
+      .send(JSON.stringify({ quote_id: 'qte_1', source_chain: 'celo' }))
+    expect(res.status).toBe(201)
+    const scope = createHash('sha256').update('tps_1').digest('hex').slice(0, 16)
+    expect(engine.reserve.mock.calls[0][5]).toEqual({ idempotencyKey: `${scope}:k1` })
+  })
+
   it('still charges the payment when removing the used quote fails', async () => {
     upstream = { status: 201, body: { id: 'qte_1', total_amount: { amount: '25.10', asset: 'USDC' } } }
     expect((await quote()).status).toBe(201)
