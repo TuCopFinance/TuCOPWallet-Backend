@@ -130,13 +130,19 @@ function upstreamTime(body: Record<string, unknown> | null): Date | null {
 // 408) or a 5xx upstream may have created the operation anyway, so the hold
 // stays instead of freeing a limit that is really in use. A paused service
 // answers 503 before it creates anything, so that one is a refusal too, and
-// so is 502 provider_unavailable: the provider took nothing and the app
-// retries with the same Idempotency-Key, which holds the amount again.
+// so is 502 provider_unavailable: nothing can be funded, and a retry with the
+// same Idempotency-Key returns the same operation, which is held again then.
 function refused(up: ForwardResult): boolean {
   if (up.status >= 400 && up.status < 500 && up.status !== 408) return true
   const code = upstreamErrorCode(up.status, up.body)
   if (up.status === 502 && code === 'provider_unavailable') return true
   return isServicePaused(up.status, code)
+}
+
+function idempotency(req: HookRequest): { idempotencyKey?: string } {
+  const key = req.header('Idempotency-Key')?.trim()
+  // A longer key is not kept: such a hold just never matches its retry.
+  return key && key.length <= 200 ? { idempotencyKey: key } : {}
 }
 
 const P2P_ROUTES: Record<string, { service: Service; create: boolean }> = {
@@ -177,7 +183,10 @@ async function p2pHook(req: HookRequest, route: { service: Service; create: bool
     const violation = await check(req.db, client.key, route.service, client.amount, req.now, { wallet: signer })
     return violation ? { reject: limitExceeded(violation) } : {}
   }
-  const held = await reserve(req.db, client.key, route.service, client.amount, req.now, { wallet: signer })
+  const held = await reserve(req.db, client.key, route.service, client.amount, req.now, {
+    wallet: signer,
+    ...idempotency(req),
+  })
   if (!held.ok) return { reject: limitExceeded(held.violation) }
   return {
     after: async (up) => {
@@ -277,7 +286,7 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
       // two minutes away and the only way to know the amount.
       return { reject: { status: 409, body: { code: 'quote_expired' } } }
     }
-    const held = await reserve(req.db, key, 'pay', quote.units, req.now)
+    const held = await reserve(req.db, key, 'pay', quote.units, req.now, idempotency(req))
     if (!held.ok) return { reject: limitExceeded(held.violation) }
     return {
       after: async (up) => {
