@@ -139,10 +139,14 @@ function refused(up: ForwardResult): boolean {
   return isServicePaused(up.status, code)
 }
 
-function idempotency(req: HookRequest): { idempotencyKey?: string } {
+// `scope` ties the key to the caller that sent it when the hold carries no
+// wallet, so two callers of one client never match each other's retries.
+function idempotency(req: HookRequest, scope?: string): { idempotencyKey?: string } {
   const key = req.header('Idempotency-Key')?.trim()
   // A longer key is not kept: such a hold just never matches its retry.
-  return key && key.length <= 200 ? { idempotencyKey: key } : {}
+  if (!key || key.length > 200) return {}
+  if (!scope) return { idempotencyKey: key }
+  return { idempotencyKey: `${createHash('sha256').update(scope).digest('hex').slice(0, 16)}:${key}` }
 }
 
 const P2P_ROUTES: Record<string, { service: Service; create: boolean }> = {
@@ -286,7 +290,14 @@ async function directHook(req: HookRequest, path: string): Promise<LimitHook> {
       // two minutes away and the only way to know the amount.
       return { reject: { status: 409, body: { code: 'quote_expired' } } }
     }
-    const held = await reserve(req.db, key, 'pay', quote.units, req.now, idempotency(req))
+    const held = await reserve(
+      req.db,
+      key,
+      'pay',
+      quote.units,
+      req.now,
+      idempotency(req, req.header('X-TuCOPRamp-Party-Session')?.trim()),
+    )
     if (!held.ok) return { reject: limitExceeded(held.violation) }
     return {
       after: async (up) => {
