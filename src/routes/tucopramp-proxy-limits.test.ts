@@ -488,6 +488,33 @@ describe('P2P orders', () => {
     expect(calls).toHaveLength(0)
   })
 
+  it.each([
+    ['a string amount', { gross_amount_cop: '300000' }, 'invalid_amount'],
+    ['a missing amount', { gross_amount_cop: undefined }, 'invalid_amount'],
+    ['a zero amount', { gross_amount_cop: 0 }, 'invalid_amount'],
+    ['a negative amount', { gross_amount_cop: -5 }, 'invalid_amount'],
+    ['an amount past the safe range', { gross_amount_cop: 1e300 }, 'invalid_amount'],
+    ['a numeric document', { cedula: 1020304050 }, 'invalid_document'],
+    ['an empty document', { cedula: ' ' }, 'invalid_document'],
+    ['a numeric document type', { document_type: 1 }, 'invalid_document'],
+  ])('refuses %s before upstream, quote and order', async (_name, patch, code) => {
+    const body = JSON.stringify({ ...JSON.parse(order), ...patch })
+    for (const path of ['/api/tucopramp/p2p/onramp/quote', '/api/tucopramp/p2p/offramp/orders']) {
+      const res = await postOrder(path, body)
+      expect(res.status).toBe(400)
+      expect(res.body.code).toBe(code)
+    }
+    expect(calls).toHaveLength(0)
+    expect(engine.check).not.toHaveBeenCalled()
+    expect(engine.reserve).not.toHaveBeenCalled()
+  })
+
+  it('counts a fractional amount rounded up', async () => {
+    const res = await postOrder('/api/tucopramp/p2p/onramp/quote', JSON.stringify({ ...JSON.parse(order), gross_amount_cop: 300000.4 }))
+    expect(res.status).toBe(200)
+    expect(engine.check.mock.calls[0][3]).toBe(300001n)
+  })
+
   it('leaves a body without a document to upstream', async () => {
     const res = await postOrder('/api/tucopramp/p2p/offramp/orders', JSON.stringify({ gross_amount_cop: 1 }))
     expect(res.status).toBe(200)
