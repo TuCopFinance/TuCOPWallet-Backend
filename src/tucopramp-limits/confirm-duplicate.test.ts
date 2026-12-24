@@ -14,6 +14,15 @@ const NOW = new Date('2026-12-10T15:00:00.000Z')
 const dir = join(__dirname, '..', 'db', 'migrations')
 
 suite('confirm with an operation id already recorded', () => {
+  // Sum over every pool (a wallet not proven yet counts in its own pool).
+  const heldTotal = async (clientKey: string): Promise<string> =>
+    (
+      await pool.query<{ total: string }>(
+        'SELECT coalesce(sum(amount_units), 0)::text AS total FROM ramp_client_operations WHERE client_key = $1',
+        [clientKey],
+      )
+    ).rows[0]!.total
+
   beforeAll(async () => {
     pool = new Pool({ connectionString: TEST_DB, max: 5 })
     process.env.RAMP_CLIENT_LIMITS_ENABLED = 'true'
@@ -67,6 +76,69 @@ suite('confirm with an operation id already recorded', () => {
     const usage = await loadUsage(pool, 'doc:d2', 'p2p_onramp', NOW)
     expect(usage.month).toBe(100000n)
     expect(usage.open).toBe(1)
+  })
+
+  it('counts both orders when one key comes back with two operations', async () => {
+    await ensureClient(pool, 'doc:d5')
+    await pool.query("UPDATE ramp_clients SET manual_level = 5 WHERE client_key = 'doc:d5'")
+    const a = await reserve(pool, 'doc:d5', 'p2p_onramp', 100000n, NOW, { idempotencyKey: 'same' })
+    if (!a.ok) throw new Error('reserve refused')
+    await pool.query(
+      `INSERT INTO ramp_client_operations
+         (operation_id, client_key, service, amount_units, status, created_at, wallet_address, idempotency_key)
+       SELECT 'pending:w2', client_key, service, amount_units, status, created_at, '0x2222', idempotency_key
+         FROM ramp_client_operations WHERE operation_id = $1`,
+      [a.reservationId],
+    )
+    await confirm(pool, a.reservationId, 'op_w1', 100000n, 'CREATED', NOW)
+    await confirm(pool, 'pending:w2', 'op_w2', 100000n, 'CREATED', NOW)
+    const { rows } = await pool.query(
+      'SELECT operation_id FROM ramp_client_operations WHERE client_key = $1 ORDER BY operation_id',
+      ['doc:d5'],
+    )
+    expect(rows.map((r) => r.operation_id)).toEqual(['op_w1', 'op_w2'])
+    expect(await heldTotal('doc:d5')).toBe('200000')
+  })
+
+  it('keeps a timed-out hold of another wallet that used the same key', async () => {
+    await ensureClient(pool, 'doc:d6')
+    await pool.query("UPDATE ramp_clients SET manual_level = 5 WHERE client_key = 'doc:d6'")
+    const a = await reserve(pool, 'doc:d6', 'p2p_onramp', 100000n, NOW, { idempotencyKey: 'same' })
+    if (!a.ok) throw new Error('reserve refused')
+    await pool.query(
+      `INSERT INTO ramp_client_operations
+         (operation_id, client_key, service, amount_units, status, created_at, wallet_address, idempotency_key)
+       SELECT 'pending:other', client_key, service, amount_units, 'UNCONFIRMED', created_at, '0x3333', idempotency_key
+         FROM ramp_client_operations WHERE operation_id = $1`,
+      [a.reservationId],
+    )
+    await confirm(pool, a.reservationId, 'op_mine', 100000n, 'CREATED', NOW)
+    expect(await heldTotal('doc:d6')).toBe('200000')
+  })
+
+  it('records the operation when its hold is gone before the update', async () => {
+    await ensureClient(pool, 'doc:d7')
+    const a = await reserve(pool, 'doc:d7', 'p2p_onramp', 100000n, NOW, { idempotencyKey: 'gone' })
+    if (!a.ok) throw new Error('reserve refused')
+    const real = pool.query.bind(pool)
+    const spy = jest.spyOn(pool, 'query').mockImplementation(((text: unknown, values?: unknown) => {
+      if (typeof text === 'string' && text.startsWith('UPDATE ramp_client_operations') && text.includes('SET operation_id')) {
+        return real('DELETE FROM ramp_client_operations WHERE operation_id = $1', [a.reservationId]).then(() =>
+          real(text, values as unknown[]),
+        )
+      }
+      return real(text as string, values as unknown[])
+    }) as never)
+    try {
+      await confirm(pool, a.reservationId, 'op_gone', 100000n, 'CREATED', NOW)
+    } finally {
+      spy.mockRestore()
+    }
+    const { rows } = await pool.query('SELECT operation_id FROM ramp_client_operations WHERE client_key = $1', [
+      'doc:d7',
+    ])
+    expect(rows.map((r) => r.operation_id)).toEqual(['op_gone'])
+    expect((await loadUsage(pool, 'doc:d7', 'p2p_onramp', NOW)).month).toBe(100000n)
   })
 
   it('keeps a timed-out hold of another request', async () => {

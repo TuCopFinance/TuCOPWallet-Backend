@@ -761,15 +761,14 @@ export async function confirm(
 ): Promise<void> {
   const withFiat = fiat !== null && amount > 0n
   const { rows: holds } = await db.query<RetryHold>(
-    'SELECT client_key, service, idempotency_key FROM ramp_client_operations WHERE operation_id = $1',
+    `SELECT client_key, service, idempotency_key, wallet_address, created_at
+       FROM ramp_client_operations WHERE operation_id = $1`,
     [reservationId],
   )
-  // No hold left: a twin request with the same key confirmed first and removed
-  // it. The UPDATE below then changes nothing, which is right, the operation
-  // is already recorded once.
   const hold = holds[0]
+  let updated: number
   try {
-    await db.query(
+    const res = await db.query(
     `UPDATE ramp_client_operations
         SET operation_id = $2, amount_units = $3, status = $4, status_at = $5
             ${withFiat ? `, fiat_amount = $6::numeric, fiat_currency = $7,
@@ -779,6 +778,7 @@ export async function confirm(
       ? [reservationId, operationId, amount.toString(), status, statusAt, fiat.amount, fiat.currency, amount.toString()]
       : [reservationId, operationId, amount.toString(), status, statusAt],
     )
+    updated = res.rowCount ?? 0
   } catch (err) {
     // Two calls with one Idempotency-Key get the same operation back: the
     // first already recorded it, so this hold would only count it twice.
@@ -787,17 +787,34 @@ export async function confirm(
     await dropRetriedHolds(db, hold)
     return
   }
+  // The hold went away between the read and the update: the operation is
+  // still real upstream, so it is recorded rather than lost.
+  if (updated === 0 && hold) {
+    await recordOperation(db, {
+      operationId,
+      clientKey: hold.client_key,
+      service: hold.service as Service,
+      amount,
+      status,
+      at: hold.created_at,
+      statusAt: statusAt ?? undefined,
+    })
+  }
   await dropRetriedHolds(db, hold)
   if (COMPLETED_STATUSES.includes(status)) await proveWallet(db, operationId, statusAt)
   await applyPendingStatus(db, operationId)
 }
 
-// Earlier holds of the same request (same client and Idempotency-Key) that
-// never learned their operation: the confirmed one stands for them now.
+// Earlier tries of the same request (same client, service, wallet and
+// Idempotency-Key) that timed out without learning their operation: the
+// confirmed one stands for them now. Holds still in flight are left alone,
+// they confirm on their own and count once each.
 interface RetryHold {
   client_key: string
   service: string
   idempotency_key: string | null
+  wallet_address: string | null
+  created_at: Date
 }
 
 async function dropRetriedHolds(db: Queryable, hold: RetryHold | undefined): Promise<void> {
@@ -805,8 +822,9 @@ async function dropRetriedHolds(db: Queryable, hold: RetryHold | undefined): Pro
   await db.query(
     `DELETE FROM ramp_client_operations
       WHERE client_key = $1 AND service = $2 AND idempotency_key = $3
-        AND status IN ('${PENDING_STATUS}', '${UNCONFIRMED_STATUS}') AND operation_id LIKE 'pending:%'`,
-    [hold.client_key, hold.service, hold.idempotency_key],
+        AND wallet_address IS NOT DISTINCT FROM $4
+        AND status = '${UNCONFIRMED_STATUS}' AND operation_id LIKE 'pending:%'`,
+    [hold.client_key, hold.service, hold.idempotency_key, hold.wallet_address],
   )
 }
 
