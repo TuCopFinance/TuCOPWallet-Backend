@@ -160,20 +160,31 @@ const P2P_ROUTES: Record<string, { service: Service; create: boolean }> = {
   '/p2p/offramp/orders': { service: 'p2p_offramp', create: true },
 }
 
-function p2pClient(body: Record<string, unknown> | null): { key: string; amount: bigint } | null {
-  if (!body) return null
-  const amount = body.gross_amount_cop
-  const cedula = body.cedula
-  const documentType = typeof body.document_type === 'string' ? body.document_type : 'CC'
-  if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount <= 0) return null
-  if (typeof cedula !== 'string' || cedula.trim().length === 0) return null
-  return { key: p2pClientKey(env.RAMP_CLIENT_KEY_SECRET ?? '', documentType, cedula), amount: BigInt(amount) }
+// The limits are read from the document and amount in the body. A body whose
+// document or amount upstream might still read differently (a string amount,
+// a numeric document) is refused here, so no order goes out unchecked. A body
+// with no document at all is left to upstream, which refuses it.
+type P2PClient = { key: string; amount: bigint } | { invalid: 'invalid_amount' | 'invalid_document' }
+
+function p2pClient(body: Record<string, unknown> | null): P2PClient | null {
+  if (!body || body.cedula === undefined || body.cedula === null) return null
+  const { cedula, document_type: documentType, gross_amount_cop: amount } = body
+  if (typeof cedula !== 'string' || cedula.trim().length === 0) return { invalid: 'invalid_document' }
+  if (documentType !== undefined && typeof documentType !== 'string') return { invalid: 'invalid_document' }
+  if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0 || amount > Number.MAX_SAFE_INTEGER) {
+    return { invalid: 'invalid_amount' }
+  }
+  return {
+    key: p2pClientKey(env.RAMP_CLIENT_KEY_SECRET ?? '', documentType ?? 'CC', cedula),
+    amount: BigInt(Math.ceil(amount)),
+  }
 }
 
 async function p2pHook(req: HookRequest, route: { service: Service; create: boolean }): Promise<LimitHook> {
   const client = p2pClient(parseJson(req.body))
-  // A body upstream will reject anyway: let it, its error is the useful one.
+  // No document: upstream refuses it, and its error is the useful one.
   if (!client) return {}
+  if ('invalid' in client) return { reject: { status: 400, body: { code: client.invalid } } }
   // Upstream requires the wallet signature on these routes with our key, but
   // only after this hook ran. Checking it here first keeps an unsigned caller
   // from reading anyone's limits by cedula or holding part of them.
