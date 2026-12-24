@@ -764,6 +764,9 @@ export async function confirm(
     'SELECT client_key, service, idempotency_key FROM ramp_client_operations WHERE operation_id = $1',
     [reservationId],
   )
+  // No hold left: a twin request with the same key confirmed first and removed
+  // it. The UPDATE below then changes nothing, which is right, the operation
+  // is already recorded once.
   const hold = holds[0]
   try {
     await db.query(
