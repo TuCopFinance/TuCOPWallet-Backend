@@ -19,6 +19,7 @@ import {
   partyClientKey,
   release,
   reserve,
+  walletProven,
   type Violation,
 } from './engine'
 import { recordOwnership, type Charged } from './direct-accounting'
@@ -73,7 +74,10 @@ function fiatAmount(value: unknown): FiatAmount | null {
   return { amount, currency: asset }
 }
 
-export function limitExceeded(v: Violation): HookResponse {
+// `detail` false: the signer has not shown it owns the document in the body,
+// so the answer only says that a limit was hit.
+export function limitExceeded(v: Violation, detail = true): HookResponse {
+  if (!detail) return { status: 409, body: { code: 'client_limit_exceeded' } }
   return {
     status: 409,
     body: {
@@ -185,13 +189,16 @@ async function p2pHook(req: HookRequest, route: { service: Service; create: bool
   const signer = auth.wallet
   if (!route.create) {
     const violation = await check(req.db, client.key, route.service, client.amount, req.now, { wallet: signer })
-    return violation ? { reject: limitExceeded(violation) } : {}
+    if (!violation) return {}
+    return { reject: limitExceeded(violation, await walletProven(req.db, client.key, signer)) }
   }
   const held = await reserve(req.db, client.key, route.service, client.amount, req.now, {
     wallet: signer,
     ...idempotency(req),
   })
-  if (!held.ok) return { reject: limitExceeded(held.violation) }
+  if (!held.ok) {
+    return { reject: limitExceeded(held.violation, await walletProven(req.db, client.key, signer)) }
+  }
   return {
     after: async (up) => {
       const res = up.status >= 200 && up.status < 300 ? parseJson(up.body) : null
