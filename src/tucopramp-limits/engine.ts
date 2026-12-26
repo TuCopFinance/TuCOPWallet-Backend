@@ -893,14 +893,21 @@ export interface StatusChange {
 
 // A status for an operation we have not recorded yet (the webhook beat the
 // proxy's confirm) waits here, newest kept, until the operation shows up.
-async function parkStatus(db: Queryable, operationId: string, status: string, at: Date): Promise<void> {
+async function parkStatus(
+  db: Queryable,
+  operationId: string,
+  status: string,
+  at: Date,
+  amountUnits: bigint | null,
+): Promise<void> {
   await db.query(
-    `INSERT INTO ramp_client_pending_statuses (operation_id, status, status_at)
-     VALUES ($1, $2, $3)
+    `INSERT INTO ramp_client_pending_statuses (operation_id, status, status_at, amount_units)
+     VALUES ($1, $2, $3, $4::numeric)
      ON CONFLICT (operation_id) DO UPDATE
-       SET status = EXCLUDED.status, status_at = EXCLUDED.status_at
+       SET status = EXCLUDED.status, status_at = EXCLUDED.status_at,
+           amount_units = coalesce(EXCLUDED.amount_units, ramp_client_pending_statuses.amount_units)
        WHERE ramp_client_pending_statuses.status_at <= EXCLUDED.status_at`,
-    [operationId, status, at],
+    [operationId, status, at, amountUnits === null ? null : amountUnits.toString()],
   )
   // Statuses of orders never made through this proxy would park forever.
   const purged = await db.query(
@@ -919,9 +926,10 @@ export async function applyPendingStatus(db: Queryable, operationId: string): Pr
        DELETE FROM ramp_client_pending_statuses
         WHERE operation_id = $1
           AND EXISTS (SELECT 1 FROM ramp_client_operations WHERE operation_id = $1)
-       RETURNING status, status_at
+       RETURNING status, status_at, amount_units
      )
-     UPDATE ramp_client_operations o SET status = p.status, status_at = p.status_at
+     UPDATE ramp_client_operations o SET status = p.status, status_at = p.status_at,
+            amount_units = coalesce(p.amount_units, o.amount_units)
        FROM p
       WHERE o.operation_id = $1 AND (o.status_at IS NULL OR o.status_at <= p.status_at)
       RETURNING o.client_key, o.service, o.status, o.status_at`,
@@ -969,7 +977,7 @@ export async function updateOperationStatus(
   }
   const known = await db.query('SELECT 1 FROM ramp_client_operations WHERE operation_id = $1', [operationId])
   if ((known.rowCount ?? 0) > 0) return null
-  await parkStatus(db, operationId, status, at)
+  await parkStatus(db, operationId, status, at, amountUnits)
   // The operation may have been recorded between the two statements above.
   return applyPendingStatus(db, operationId)
 }
