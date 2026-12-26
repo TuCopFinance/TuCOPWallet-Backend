@@ -50,7 +50,7 @@ export interface LimitHook {
 
 export interface HookRequest {
   method: string
-  // /p2p/... as matched, or the platform path without /direct or /ramp.
+  // /p2p/... as matched, or the platform path without /direct.
   p2pPath: string | null
   platformPath: string | null
   // The path after /api/tucopramp exactly as received, without the query
@@ -140,6 +140,7 @@ function refused(up: ForwardResult): boolean {
   if (up.status >= 400 && up.status < 500 && up.status !== 408) return true
   const code = upstreamErrorCode(up.status, up.body)
   if (up.status === 502 && code === 'provider_unavailable') return true
+  if (up.status === 503 && code === 'person_check_unavailable') return true
   return isServicePaused(up.status, code)
 }
 
@@ -450,6 +451,8 @@ function listHook(req: HookRequest, enforce: boolean): LimitHook {
 export async function recordHookFor(req: HookRequest): Promise<LimitHook> {
   if (req.method === 'GET') return listHook(req, false)
   if (req.method !== 'POST') return {}
+  const badBody = refuseUnreadableBody(req)
+  if (badBody) return badBody
   const path = req.platformPath
   if (path !== '/withdrawals' && path !== '/deposits') return {}
   const service = path === '/withdrawals' ? 'withdraw' : 'deposit'
@@ -482,14 +485,19 @@ function unreadableBody(req: HookRequest): boolean {
   return parseJson(req.body) === null
 }
 
+function refuseUnreadableBody(req: HookRequest): LimitHook | null {
+  const readsBody =
+    (req.p2pPath !== null && P2P_ROUTES[req.p2pPath] !== undefined) ||
+    (req.platformPath !== null && DIRECT_BODY_PATHS.has(req.platformPath))
+  return readsBody && unreadableBody(req) ? { reject: { status: 400, body: { code: 'invalid_body' } } } : null
+}
+
 // Fails closed: when the limits cannot be checked, the call does not go out.
 export async function limitHookFor(req: HookRequest): Promise<LimitHook> {
   if (req.method === 'GET') return listHook(req, true)
   if (req.method !== 'POST') return {}
-  const readsBody =
-    (req.p2pPath !== null && P2P_ROUTES[req.p2pPath] !== undefined) ||
-    (req.platformPath !== null && DIRECT_BODY_PATHS.has(req.platformPath))
-  if (readsBody && unreadableBody(req)) return { reject: { status: 400, body: { code: 'invalid_body' } } }
+  const badBody = refuseUnreadableBody(req)
+  if (badBody) return badBody
   try {
     if (req.p2pPath && P2P_ROUTES[req.p2pPath]) return await p2pHook(req, P2P_ROUTES[req.p2pPath]!)
     if (req.platformPath) return await directHook(req, req.platformPath)

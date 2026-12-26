@@ -85,7 +85,7 @@ import {
 import { sendError } from "../lib/httpError";
 import { fetchWithTimeout } from "../lib/http";
 import { createLogger } from "../lib/logger";
-import { tucoprampQuoteBridgeTotal, tucoprampUpstreamSignalsTotal } from "../lib/metrics";
+import { tucoprampUpstreamSignalsTotal } from "../lib/metrics";
 import { Sentry } from "../lib/sentry";
 import {
   clientUserAgent,
@@ -105,7 +105,6 @@ import {
   type LimitHook,
 } from "../tucopramp-limits/proxy-hooks";
 import clientLimitsRouter from "../tucopramp-limits/routes";
-import { bridgePayQuoteBody } from "./tucopramp-quote-bridge";
 import { proofFileHandler } from "./tucopramp-proof-file";
 
 const log = createLogger("routes:tucopramp-proxy");
@@ -147,39 +146,23 @@ const PLATFORM_PARTY_PREFIXES: ReadonlyArray<string> = [
   "/withdrawals",
   "/deposits",
 ];
-// TuCOPRamp serves the platform API under /direct. Store builds still send
-// the bare paths and newer ones /ramp, so all three are accepted and every
-// platform call goes upstream as /direct: TuCOPRamp will switch the old forms
-// off once integrators have moved, and the wallets in the stores must not
-// break that day. Platform calls are not wallet-signed (the party session is
-// a token), so rewriting their path is safe; /p2p is signed over its path and
-// is forwarded byte for byte. /direct/limits and /direct/rates stay out on
-// purpose: limits are the integrator's totals, and rates is capped per
-// consumer, so neither belongs on a route anyone can call with our key.
+// TuCOPRamp serves the platform API only under /direct, and every path is
+// forwarded as sent. /direct/limits and /direct/rates stay out on purpose:
+// limits are the integrator's totals, and rates is capped per consumer, so
+// neither belongs on a route anyone can call with our key.
 const DIRECT_PATH_PREFIX = "/direct";
-const LEGACY_PLATFORM_PREFIXES: ReadonlyArray<string> = ["/ramp", ""];
 const PROXY_UPSTREAM_PREFIXES: ReadonlyArray<string> = [
   "/p2p",
-  ...[DIRECT_PATH_PREFIX, ...LEGACY_PLATFORM_PREFIXES].flatMap((root) =>
-    PLATFORM_PREFIXES.map((p) => `${root}${p}`),
-  ),
+  ...PLATFORM_PREFIXES.map((p) => `${DIRECT_PATH_PREFIX}${p}`),
 ];
 
-// The platform path without its /direct or /ramp root, or null when the
-// path is not a platform route.
+// The platform path without its /direct root, or null when the path is not
+// a platform route.
 export function platformPath(path: string): string | null {
-  for (const root of [DIRECT_PATH_PREFIX, "/ramp"]) {
-    if (path === root || path.startsWith(`${root}/`)) {
-      const rest = path.slice(root.length);
-      return PLATFORM_PREFIXES.some(
-        (p) => rest === p || rest.startsWith(`${p}/`),
-      )
-        ? rest
-        : null;
-    }
-  }
-  return PLATFORM_PREFIXES.some((p) => path === p || path.startsWith(`${p}/`))
-    ? path
+  if (!path.startsWith(`${DIRECT_PATH_PREFIX}/`)) return null;
+  const rest = path.slice(DIRECT_PATH_PREFIX.length);
+  return PLATFORM_PREFIXES.some((p) => rest === p || rest.startsWith(`${p}/`))
+    ? rest
     : null;
 }
 
@@ -515,13 +498,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     });
   }
   const trimmedUpstream = cfg.upstream.replace(/\/+$/, "");
-  // Platform paths go upstream under /direct whatever form the wallet sent;
-  // the query string is kept as sent.
-  const rawPlatform = platformPath(upstreamPath);
-  const forwardedPath =
-    rawPlatform === null
-      ? pathAfterPrefix
-      : `${DIRECT_PATH_PREFIX}${rawPlatform}${pathAfterPrefix.slice(upstreamPath.length)}`;
+  const forwardedPath = pathAfterPrefix;
   const upstreamUrl = `${trimmedUpstream}${forwardedPath}`;
   // The gates above ran on the raw path. Refuse anything that fetch() would
   // send upstream under another pathname or to another origin, so what was
@@ -547,23 +524,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   const rawBody =
     Buffer.isBuffer(req.body) && req.body.length > 0 ? req.body : undefined;
 
-  // Older app builds still name a pay quote's amount amount_cop, which
-  // upstream refuses since 2026-12-17 (see tucopramp-quote-bridge.ts). Direct
-  // routes carry no wallet signature over the body, and a signed body is
-  // never touched, so renaming the field breaks nothing.
-  let forwardBody = rawBody;
-  if (
-    method === "POST" &&
-    rawPlatform === "/quotes" &&
-    !req.header("X-Wallet-Signature")
-  ) {
-    const bridged = bridgePayQuoteBody(rawBody);
-    if (bridged) {
-      forwardBody = bridged;
-      tucoprampQuoteBridgeTotal.inc();
-      log.warn(JSON.stringify({ event: "tucopramp_pay_quote_amount_cop_renamed" }));
-    }
-  }
+  const forwardBody = rawBody;
 
   // On-ramp destination must be the wallet that signed.
   //
@@ -685,7 +646,8 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     if (db) {
       limitHook = await recordHookFor({
         method,
-        p2pPath: null,
+        p2pPath:
+          matchPath === "/p2p" || matchPath.startsWith("/p2p/") ? matchPath : null,
         platformPath: platformMatch,
         rawPath: upstreamPath,
         body: rawBody,
@@ -717,9 +679,9 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
       db,
       now: new Date(),
     });
-    if (limitHook.reject) {
-      return sendHookResponse(res, limitHook.reject);
-    }
+  }
+  if (limitHook.reject) {
+    return sendHookResponse(res, limitHook.reject);
   }
 
   let upstreamRes: Response;

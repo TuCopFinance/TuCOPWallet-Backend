@@ -230,7 +230,7 @@ describe('limits off', () => {
 
   function newDeposit() {
     return request(app)
-      .post('/api/tucopramp/deposits')
+      .post('/api/tucopramp/direct/deposits')
       .set('X-TuCOPRamp-Party-Session', 'tps_1')
       .set('Content-Type', 'application/json')
       .send(JSON.stringify({ chain: 'celo', wallet_address: WALLET, currency: 'COP' }))
@@ -293,9 +293,9 @@ describe('ownership from the app listing its accounts', () => {
   }
 
   it.each([
-    ['false', '/api/tucopramp/deposits', 'deposit'],
-    ['true', '/api/tucopramp/deposits', 'deposit'],
-    ['true', '/api/tucopramp/ramp/withdrawals', 'withdraw'],
+    ['false', '/api/tucopramp/direct/deposits', 'deposit'],
+    ['true', '/api/tucopramp/direct/deposits', 'deposit'],
+    ['true', '/api/tucopramp/direct/withdrawals', 'withdraw'],
   ])('flag %s: records every listed id on %s as the party\'s, after answering', async (flag, path, kind) => {
     setEnv({ RAMP_CLIENT_LIMITS_ENABLED: flag })
     upstream = { status: 200, body: { data: [{ id: 'r_1' }, { id: 'r_2' }, { nope: 1 }, 'x'] } }
@@ -315,7 +315,7 @@ describe('ownership from the app listing its accounts', () => {
       String(sql).includes('FROM ramp_client_resources') ? { rows: [{ resource_id: 'r_1' }] } : { rows: [] },
     )
     upstream = { status: 200, body: { data: [{ id: 'r_1' }, { id: 'r_2' }] } }
-    await list('/api/tucopramp/deposits')
+    await list('/api/tucopramp/direct/deposits')
     await _settleRecordingsForTests()
     const lookups = mockDbQuery.mock.calls.filter((c) => String(c[0]).includes('FROM ramp_client_resources'))
     expect(lookups).toHaveLength(1)
@@ -326,23 +326,23 @@ describe('ownership from the app listing its accounts', () => {
   it('pauses clients whose parked notices were charged, only with the flag on', async () => {
     mockCharged.mockReturnValue([{ clientKey: 'party:pty_1', service: 'deposit' }])
     upstream = { status: 200, body: { data: [{ id: 'r_1' }, { id: 'r_2' }] } }
-    await list('/api/tucopramp/deposits')
+    await list('/api/tucopramp/direct/deposits')
     await _settleRecordingsForTests()
     expect(mockSchedulePause).toHaveBeenCalledTimes(2)
     expect(mockSchedulePause.mock.calls[0].slice(1)).toEqual(['party:pty_1', 'deposit'])
 
     mockSchedulePause.mockReset()
     setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
-    await list('/api/tucopramp/deposits')
+    await list('/api/tucopramp/direct/deposits')
     await _settleRecordingsForTests()
     expect(mockSchedulePause).not.toHaveBeenCalled()
   })
 
   it('records nothing on an error answer or one without a list', async () => {
     upstream = { status: 401, body: { code: 'party_session_invalid' } }
-    await list('/api/tucopramp/deposits')
+    await list('/api/tucopramp/direct/deposits')
     upstream = { status: 200, body: { id: 'dep_1' } }
-    await list('/api/tucopramp/deposits')
+    await list('/api/tucopramp/direct/deposits')
     await _settleRecordingsForTests()
     expect(engine.linkResource).not.toHaveBeenCalled()
     expect(calls.every((c) => !c.url.endsWith('/direct/sessions/current'))).toBe(true)
@@ -351,7 +351,7 @@ describe('ownership from the app listing its accounts', () => {
   it('answers the listing untouched when recording fails', async () => {
     engine.linkResource.mockRejectedValue(new Error('db down'))
     upstream = { status: 200, body: { data: [{ id: 'r_1' }] } }
-    const res = await list('/api/tucopramp/deposits')
+    const res = await list('/api/tucopramp/direct/deposits')
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ data: [{ id: 'r_1' }] })
     await _settleRecordingsForTests()
@@ -360,8 +360,8 @@ describe('ownership from the app listing its accounts', () => {
 
   it('does not record from a single account or other listings', async () => {
     upstream = { status: 200, body: { data: [{ id: 'x_1' }] } }
-    await list('/api/tucopramp/deposits/dep_1')
-    await list('/api/tucopramp/destinations')
+    await list('/api/tucopramp/direct/deposits/dep_1')
+    await list('/api/tucopramp/direct/destinations')
     await _settleRecordingsForTests()
     expect(engine.linkResource).not.toHaveBeenCalled()
   })
@@ -406,6 +406,22 @@ describe('P2P orders', () => {
     const res = await postOrder('/api/tucopramp/p2p/offramp/orders')
     expect(res.status).toBe(409)
     expect(res.body.code).toBe('integrator_limit_exceeded')
+    expect(engine.release).toHaveBeenCalledWith(expect.anything(), 'pending:1')
+    expect(engine.confirm).not.toHaveBeenCalled()
+    expect(engine.keepUnconfirmed).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [409, { code: 'person_limit_exceeded', limit: null }],
+    [409, { code: 'deposit_locked_by_admin' }],
+    [409, { code: 'client_order_not_available' }],
+    [409, { code: 'integrator_limit_exceeded', limit: { amount: null } }],
+    [503, { code: 'person_check_unavailable' }],
+  ])('releases the hold on %s %j and answers it as upstream sent it', async (status, body) => {
+    upstream = { status, body }
+    const res = await postOrder('/api/tucopramp/p2p/offramp/orders')
+    expect(res.status).toBe(status)
+    expect(res.body).toEqual(body)
     expect(engine.release).toHaveBeenCalledWith(expect.anything(), 'pending:1')
     expect(engine.confirm).not.toHaveBeenCalled()
     expect(engine.keepUnconfirmed).not.toHaveBeenCalled()
@@ -593,7 +609,26 @@ describe('bodies the limits cannot read', () => {
   })
 
   it.each(cases)('Direct: refuses %s before upstream', async (_name, body, type) => {
-    for (const path of ['/api/tucopramp/direct/payments', '/api/tucopramp/direct/quotes', '/api/tucopramp/deposits']) {
+    for (const path of ['/api/tucopramp/direct/payments', '/api/tucopramp/direct/quotes', '/api/tucopramp/direct/deposits']) {
+      const res = await request(app)
+        .post(path)
+        .set('X-TuCOPRamp-Party-Session', 'tps_1')
+        .set('Content-Type', type)
+        .send(body)
+      expect(res.status).toBe(400)
+      expect(res.body.code).toBe('invalid_body')
+    }
+    expect(calls).toHaveLength(0)
+  })
+
+  it.each(cases)('limits off: still refuses %s before upstream', async (_name, body, type) => {
+    setEnv({ RAMP_CLIENT_LIMITS_ENABLED: 'false' })
+    const p2p = '/api/tucopramp/p2p/offramp/orders'
+    const signed = await walletHeaders('/p2p/offramp/orders', body)
+    const first = await request(app).post(p2p).set('Content-Type', type).set(signed).send(body)
+    expect(first.status).toBe(400)
+    expect(first.body.code).toBe('invalid_body')
+    for (const path of ['/api/tucopramp/direct/payments', '/api/tucopramp/direct/deposits']) {
       const res = await request(app)
         .post(path)
         .set('X-TuCOPRamp-Party-Session', 'tps_1')
@@ -776,7 +811,7 @@ describe('Direct addresses', () => {
   it('blocks a new withdrawal address when the client has nothing left', async () => {
     engine.check.mockResolvedValue({ ...VIOLATION, service: 'withdraw', currency: 'USDC' })
     const res = await request(app)
-      .post('/api/tucopramp/ramp/withdrawals')
+      .post('/api/tucopramp/direct/withdrawals')
       .set('X-TuCOPRamp-Party-Session', 'tps_1')
       .set('Content-Type', 'application/json')
       .send('{}')
@@ -787,7 +822,7 @@ describe('Direct addresses', () => {
   it('remembers who owns a deposit address', async () => {
     upstream = { status: 201, body: { id: 'dep_1', status: 'active' } }
     const res = await request(app)
-      .post('/api/tucopramp/deposits')
+      .post('/api/tucopramp/direct/deposits')
       .set('X-TuCOPRamp-Party-Session', 'tps_1')
       .set('Content-Type', 'application/json')
       .send(JSON.stringify({ chain: 'celo', wallet_address: WALLET, currency: 'COP' }))
@@ -799,8 +834,8 @@ describe('Direct addresses', () => {
   const PAUSE = { period: 'month', pausedUntil: new Date('2027-01-01T05:00:00.000Z') }
 
   it.each([
-    ['/api/tucopramp/deposits', 'deposit'],
-    ['/api/tucopramp/ramp/withdrawals', 'withdraw'],
+    ['/api/tucopramp/direct/deposits', 'deposit'],
+    ['/api/tucopramp/direct/withdrawals', 'withdraw'],
   ])('refuses %s while the client is paused, with paused_until', async (path, service) => {
     engine.loadActivePause.mockResolvedValue(PAUSE)
     const res = await request(app)
@@ -828,7 +863,7 @@ describe('Direct addresses', () => {
     engine.clientForResource.mockResolvedValue('party:pty_9')
     engine.loadActivePause.mockResolvedValue(PAUSE)
     const res = await request(app)
-      .post('/api/tucopramp/deposits/dep_9/reactivate')
+      .post('/api/tucopramp/direct/deposits/dep_9/reactivate')
       .set('X-TuCOPRamp-Party-Session', 'tps_1')
       .send()
     expect(res.status).toBe(409)
@@ -841,7 +876,7 @@ describe('Direct addresses', () => {
     engine.clientForResource.mockResolvedValue('party:pty_9')
     upstream = { status: 200, body: { id: 'dep_9', status: 'active' } }
     const res = await request(app)
-      .post('/api/tucopramp/deposits/dep_9/reactivate')
+      .post('/api/tucopramp/direct/deposits/dep_9/reactivate')
       .set('X-TuCOPRamp-Party-Session', 'tps_1')
       .send()
     expect(res.status).toBe(200)
@@ -852,7 +887,7 @@ describe('Direct addresses', () => {
   it('leaves the reactivation of an account it does not know to upstream', async () => {
     upstream = { status: 200, body: { id: 'dep_x', status: 'active' } }
     const res = await request(app)
-      .post('/api/tucopramp/deposits/dep_x/reactivate')
+      .post('/api/tucopramp/direct/deposits/dep_x/reactivate')
       .set('X-TuCOPRamp-Party-Session', 'tps_1')
       .send()
     expect(res.status).toBe(200)
