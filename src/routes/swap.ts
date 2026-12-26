@@ -130,6 +130,24 @@ function noteGuaranteed(swapTx: object, minOut: bigint): void {
   guaranteedOut.set(swapTx, minOut)
 }
 
+// Squid answers quoteOnly requests without a transactionRequest: nothing
+// in them can be executed, so there is no target to check.
+function hasNoTransaction(payload: unknown): boolean {
+  const p = payload as {
+    unvalidatedSwapTransaction?: { to?: unknown; allowanceTarget?: unknown; data?: unknown }
+    details?: { batchCalls?: unknown; permit2?: unknown }
+  }
+  const tx = p.unvalidatedSwapTransaction
+  return (
+    !!tx &&
+    !tx.to &&
+    !tx.allowanceTarget &&
+    (tx.data === undefined || tx.data === '' || tx.data === '0x') &&
+    p.details?.batchCalls == null &&
+    p.details?.permit2 == null
+  )
+}
+
 function swapChainEnabled(): boolean {
   return process.env.SWAP_CHAIN_ENABLED === 'true'
 }
@@ -271,6 +289,17 @@ function shapeResponse(
       worstCaseSellAmount: input.sellAmount,
     },
   }
+}
+
+function squidFeeCost(
+  upstream: SquidRouteResponse,
+  kind: 'integrator' | 'service',
+): string | null {
+  const cost = (upstream.route?.estimate?.feeCosts ?? []).find((c) =>
+    (c.name ?? '').toLowerCase().startsWith(kind),
+  )
+  if (!cost?.amount) return null
+  return cost.token?.symbol ? `${cost.amount} ${cost.token.symbol}` : cost.amount
 }
 
 // Shapes the Fase 2 Uniswap V4 response returned when the executor flag is
@@ -951,10 +980,11 @@ interface QuoteOutcome {
 
 async function runQuote(
   query: Record<string, string>,
-  opts: { emitEvents?: boolean; only?: SwapProvider } = {},
+  opts: { emitEvents?: boolean; only?: SwapProvider; skip?: readonly SwapProvider[] } = {},
 ): Promise<QuoteOutcome> {
   const emitEvents = opts.emitEvents !== false
-  const allows = (provider: SwapProvider): boolean => !opts.only || opts.only === provider
+  const allows = (provider: SwapProvider): boolean =>
+    (!opts.only || opts.only === provider) && !(opts.skip ?? []).includes(provider)
   // Read process.env directly (rather than via the zod-frozen env proxy) so
   // tests can flip the value at runtime; zod already validated at boot.
   const integratorId = process.env.SQUID_INTEGRATOR_ID
@@ -1082,6 +1112,7 @@ async function runQuote(
       BigInt(squidToAmount) > 0n
     const shouldRouteUniswap =
       uniswapExecuteActive &&
+      allows('uniswap-v4') &&
       uniswapResultForDecision !== null &&
       !(uniswapResultForDecision instanceof Error) &&
       uniswapDirection !== null &&
@@ -1112,7 +1143,10 @@ async function runQuote(
     let payload = providerPayload
     if (chainOn) {
       const provider: SwapProvider = shouldRouteUniswap ? 'uniswap-v4' : 'squid'
-      if (!quoteTargetsAllowed(provider, providerPayload, input.sellToken)) {
+      if (
+        !(input.quoteOnly && hasNoTransaction(providerPayload)) &&
+        !quoteTargetsAllowed(provider, providerPayload, input.sellToken)
+      ) {
         throw new SwapTargetNotAllowedError(provider)
       }
       payload = withChainDetails(providerPayload, input, collectFees)
@@ -1159,6 +1193,8 @@ async function runQuote(
           feeValueRequested: collectFees.feeValue,
           feeValueApplied: echoed ?? null,
           feeMatch,
+          integratorFeeCost: squidFeeCost(upstream, 'integrator'),
+          serviceFeeCost: squidFeeCost(upstream, 'service'),
           fromChain: String(input.fromChainId),
           toChain: String(input.toChainId),
           fromToken,
@@ -1503,20 +1539,21 @@ async function runExactOutQuote(query: Record<string, string>): Promise<QuoteOut
   const target = BigInt(parsed.data.buyAmount)
   const { buyAmount, ...rest } = query
 
-  const reverse = await runQuote(
-    {
-      ...rest,
-      sellToken: query.buyToken!,
-      buyToken: query.sellToken!,
-      sellIsNative: query.buyIsNative!,
-      buyIsNative: query.sellIsNative!,
-      sellNetworkId: query.buyNetworkId!,
-      buyNetworkId: query.sellNetworkId!,
-      sellAmount: buyAmount!,
-      quoteOnly: 'true',
-    },
-    { emitEvents: false },
-  )
+  const reverseQuery = {
+    ...rest,
+    sellToken: query.buyToken!,
+    buyToken: query.sellToken!,
+    sellIsNative: query.buyIsNative!,
+    buyIsNative: query.sellIsNative!,
+    sellNetworkId: query.buyNetworkId!,
+    buyNetworkId: query.sellNetworkId!,
+    sellAmount: buyAmount!,
+    quoteOnly: 'true',
+  }
+  // The estimate comes from the other providers first, so Squid's per-address
+  // quote limit is kept for the forward quotes.
+  let reverse = await runQuote(reverseQuery, { emitEvents: false, skip: ['squid'] })
+  if (reverse.status !== 200) reverse = await runQuote(reverseQuery, { emitEvents: false })
   if (reverse.status !== 200) return reverse
   const estimate = readBuyAmount(reverse.body)
   if (estimate === null || estimate === 0n) return exactOutNotCovered()
@@ -1529,10 +1566,14 @@ async function runExactOutQuote(query: Record<string, string>): Promise<QuoteOut
   // never walks the whole chain more than once.
   let pinned: SwapProvider | undefined
   for (let attempt = 0; attempt < EXACT_OUT_MAX_ATTEMPTS; attempt++) {
-    const out = await runQuote(
-      { ...rest, sellAmount: sell.toString() },
-      { emitEvents: false, only: pinned },
-    )
+    const forward = { ...rest, sellAmount: sell.toString() }
+    let out = await runQuote(forward, { emitEvents: false, only: pinned })
+    if (out.status !== 200 && pinned) {
+      // The pinned provider stopped answering (e.g. Squid's rate limit):
+      // the rest of the chain takes over, pinned to whoever answers.
+      out = await runQuote(forward, { emitEvents: false, skip: [pinned] })
+      pinned = undefined
+    }
     if (out.status !== 200) return out
     const guaranteed = readGuaranteedBuyAmount(out.body)
     if (guaranteed === null || guaranteed === 0n) return exactOutNotCovered()
