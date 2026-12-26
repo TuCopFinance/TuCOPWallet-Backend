@@ -16,6 +16,16 @@ import {
   SquidRouteResponse,
   SquidUpstreamError,
 } from '../lib/squid'
+import { quoteTargetsAllowed, type SwapProvider } from '../lib/swapAllowlist'
+import {
+  buildV3SwapCalldata,
+  getUniswapV3Quote,
+  getV3CandidatePaths,
+  V3_MAX_FEE_BIPS,
+  V3_SWAP_ROUTER_02_ADDRESS,
+  V3_TOKEN_DECIMALS,
+  type UniswapV3QuoteResult,
+} from '../lib/uniswapV3'
 import {
   getUniswapV4Quote,
   isUsdtCopmPair,
@@ -88,6 +98,62 @@ function resolveCollectFeesFromEnv(): SquidCollectFees | undefined {
     integratorAddress: fee.address,
     feeType: 'percentage',
     feeValue: fee.percentage,
+  }
+}
+
+function swapChainEnabled(): boolean {
+  return process.env.SWAP_CHAIN_ENABLED === 'true'
+}
+
+class SwapTargetNotAllowedError extends Error {
+  constructor(readonly provider: SwapProvider) {
+    super(`swap target not allowed for ${provider}`)
+  }
+}
+
+const METRIC_ROUTE: Readonly<Record<SwapProvider, string>> = {
+  squid: 'squid',
+  'uniswap-v4': 'uniswap_v4',
+  'uniswap-v3': 'uniswap_v3',
+  mento: 'mento',
+}
+
+function reportTargetNotAllowed(provider: SwapProvider): void {
+  swapQuoteRouteTotal.inc({ route: METRIC_ROUTE[provider], outcome: 'skipped_allowlist' })
+  log.warn(JSON.stringify({ event: 'swap_target_not_allowed', provider }))
+  Sentry.captureMessage('swap_target_not_allowed', {
+    level: 'warning',
+    tags: { event: 'swap_target_not_allowed', provider },
+  })
+}
+
+// Chain-mode additions on top of the provider payload: request echo and
+// how our fee is charged. Read from the payload itself so the block always
+// matches the fee field the wallet already renders.
+function withChainDetails(
+  payload: unknown,
+  input: ValidatedInput,
+  collectFees: SquidCollectFees | undefined,
+): unknown {
+  const p = payload as {
+    unvalidatedSwapTransaction: { appFeePercentageIncludedInPrice?: string }
+    details: Record<string, unknown>
+  }
+  const percentage = p.unvalidatedSwapTransaction.appFeePercentageIncludedInPrice ?? '0'
+  const charged = Number(percentage) > 0 && collectFees !== undefined
+  return {
+    ...p,
+    details: {
+      ...p.details,
+      sellToken: input.sellToken,
+      buyToken: input.buyToken,
+      userAddress: input.userAddress,
+      fee: {
+        percentage: charged ? percentage : '0',
+        collection: charged ? 'in_swap' : 'none',
+        recipient: charged ? collectFees.integratorAddress : null,
+      },
+    },
   }
 }
 
@@ -465,6 +531,123 @@ async function shapeUniswapV4Response(input: {
   }
 }
 
+// Uniswap V3 through SwapRouter02: multicall(deadline, [exactInput, and
+// with a fee, sweepTokenWithFee]). Plain ERC20 approve to the router, so
+// the wallet executes it like a Squid quote (approve allowanceTarget, then
+// to/data/value). Returns null when our fee cannot be charged on this
+// route exactly as shown.
+async function shapeUniswapV3Response(input: {
+  quote: UniswapV3QuoteResult
+  userAddress: `0x${string}`
+  sellToken: `0x${string}`
+  buyToken: `0x${string}`
+  sellAmount: string
+  slippagePercentage: number
+  collectFees: SquidCollectFees | undefined
+}): Promise<unknown | null> {
+  const feeBips =
+    input.collectFees && input.collectFees.feeType === 'percentage'
+      ? Math.max(0, Math.round(input.collectFees.feeValue * 100))
+      : 0
+  if (feeBips > V3_MAX_FEE_BIPS) return null
+  const sellAmountBn = BigInt(input.sellAmount)
+  const slippageBps = Math.max(0, Math.round(input.slippagePercentage * 100))
+  const gross = input.quote.amountOut
+  const grossMinOut = (gross * BigInt(10000 - slippageBps)) / 10000n
+  const keep = BigInt(10000 - feeBips)
+  const netOut = (gross * keep) / 10000n
+  const minBuyAmount = (grossMinOut * keep) / 10000n
+  const deadline = BigInt(Math.floor(Date.now() / 1000)) + 300n
+
+  const data = buildV3SwapCalldata({
+    path: input.quote.path,
+    buyToken: input.buyToken,
+    recipient: input.userAddress,
+    amountIn: sellAmountBn,
+    grossMinOut,
+    deadline,
+    fee:
+      feeBips > 0 && input.collectFees
+        ? {
+            bips: feeBips,
+            recipient: input.collectFees.integratorAddress.toLowerCase() as `0x${string}`,
+          }
+        : null,
+  })
+
+  const sellDecimals = V3_TOKEN_DECIMALS[input.sellToken.toLowerCase()]!
+  const buyDecimals = V3_TOKEN_DECIMALS[input.buyToken.toLowerCase()]!
+  const price =
+    gross === 0n ? '0' : computeExchangeRate(gross, buyDecimals, sellAmountBn, sellDecimals)
+  const guaranteedPrice =
+    minBuyAmount === 0n
+      ? '0'
+      : computeExchangeRate(minBuyAmount, buyDecimals, sellAmountBn, sellDecimals)
+  // QuoterV2 gas covers the pool hops only; the margin covers multicall,
+  // the token pull and the sweep.
+  const gas = (input.quote.gasEstimate + 120000n).toString()
+
+  const swapTx: Record<string, unknown> = {
+    swapType: 'same-chain',
+    chainId: CELO_CHAIN_ID,
+    buyAmount: netOut.toString(),
+    sellAmount: input.sellAmount,
+    buyTokenAddress: input.buyToken,
+    sellTokenAddress: input.sellToken,
+    price,
+    guaranteedPrice,
+    estimatedPriceImpact: null,
+    gas,
+    estimatedGasUse: gas,
+    to: V3_SWAP_ROUTER_02_ADDRESS,
+    value: '0',
+    data,
+    from: input.userAddress,
+    allowanceTarget: V3_SWAP_ROUTER_02_ADDRESS,
+  }
+  if (feeBips > 0) {
+    swapTx.appFeePercentageIncludedInPrice = (feeBips / 100).toString()
+  }
+
+  const details: Record<string, unknown> = {
+    swapProvider: 'uniswap-v3',
+    worstCaseSellAmount: input.sellAmount,
+  }
+
+  let isDelegated = false
+  try {
+    isDelegated = await isEip7702Delegated(input.userAddress)
+  } catch (err) {
+    log.warn('7702 delegation read failed:', err instanceof Error ? err.message : err)
+  }
+  if (isDelegated) {
+    let allowance = 0n
+    try {
+      allowance = await getErc20Allowance(
+        input.sellToken,
+        input.userAddress,
+        V3_SWAP_ROUTER_02_ADDRESS,
+      )
+    } catch (err) {
+      log.warn(
+        'ERC20 allowance read failed, prepending approve defensively:',
+        err instanceof Error ? err.message : err,
+      )
+    }
+    details.batchCalls = [
+      ...buildSafeErc20ApproveCalls(
+        input.sellToken,
+        V3_SWAP_ROUTER_02_ADDRESS,
+        allowance,
+        sellAmountBn,
+      ).map((call) => ({ to: call.to, data: call.data, value: call.value.toString() })),
+      { to: V3_SWAP_ROUTER_02_ADDRESS, data, value: '0' },
+    ]
+  }
+
+  return { unvalidatedSwapTransaction: swapTx, details }
+}
+
 router.get('/api/swap/quote', async (req: Request, res: Response) => {
   // Read process.env directly (rather than via the zod-frozen env proxy) so
   // tests can flip the value at runtime; zod already validated at boot.
@@ -488,9 +671,11 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
   // would actually be charged. Same failure in reverse when flipping off.
   // Two suffixes keep the two states in separate cache buckets.
   const feesOn = process.env.ENABLE_SQUID_INTEGRATOR_FEES === 'true'
+  const chainOn = swapChainEnabled()
   const cacheKey = buildCacheKey('squid', req.path, {
     ...(req.query as Record<string, string>),
     _fees: feesOn ? '1' : '0',
+    ...(chainOn ? { _chain: '1' } : {}),
   })
 
   try {
@@ -593,7 +778,7 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
       (!squidToAmount ||
         BigInt(uniswapResultForDecision.amountOut) > BigInt(squidToAmount))
 
-    const payload = shouldRouteUniswap
+    const providerPayload = shouldRouteUniswap
       ? await shapeUniswapV4Response({
           direction: uniswapDirection!,
           userAddress: input.userAddress as `0x${string}`,
@@ -611,6 +796,15 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
           quoteOnly: input.quoteOnly,
         })
       : shapeResponse(upstream, input, collectFees)
+
+    let payload = providerPayload
+    if (chainOn) {
+      const provider: SwapProvider = shouldRouteUniswap ? 'uniswap-v4' : 'squid'
+      if (!quoteTargetsAllowed(provider, providerPayload, input.sellToken)) {
+        throw new SwapTargetNotAllowedError(provider)
+      }
+      payload = withChainDetails(providerPayload, input, collectFees)
+    }
 
     // Shadow log for the Uniswap V4 comparison. Emit whenever the pair is
     // USDT<->COPm and the flag is on, regardless of whether Squid succeeded
@@ -719,14 +913,18 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
 
     res.json(payload)
   } catch (err) {
-    log.warn('squid upstream error:', err instanceof Error ? err.message : err)
-    reportUpstreamFailure({
-      feature: 'swap',
-      provider: 'squid',
-      action: 'quote',
-      status: err instanceof SquidUpstreamError ? err.status : undefined,
-      err,
-    })
+    if (err instanceof SwapTargetNotAllowedError) {
+      reportTargetNotAllowed(err.provider)
+    } else {
+      log.warn('squid upstream error:', err instanceof Error ? err.message : err)
+      reportUpstreamFailure({
+        feature: 'swap',
+        provider: 'squid',
+        action: 'quote',
+        status: err instanceof SquidUpstreamError ? err.status : undefined,
+        err,
+      })
+    }
     // Resolve the Uniswap quote (was launched in parallel with Squid) so
     // both the shadow log AND the fallback decision see it.
     const uniswapResultOnSquidFail = uniswapQuotePromise
@@ -773,12 +971,62 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
         collectFees,
         quoteOnly: input.quoteOnly,
       })
-      swapQuoteRouteTotal.inc({ route: 'uniswap_v4', outcome: 'fallback' })
-      return res.json(payload)
+      if (!chainOn) {
+        swapQuoteRouteTotal.inc({ route: 'uniswap_v4', outcome: 'fallback' })
+        return res.json(payload)
+      }
+      if (quoteTargetsAllowed('uniswap-v4', payload, input.sellToken)) {
+        swapQuoteRouteTotal.inc({ route: 'uniswap_v4', outcome: 'fallback' })
+        return res.json(withChainDetails(payload, input, collectFees))
+      }
+      reportTargetNotAllowed('uniswap-v4')
     }
+
+    const providersTried: SwapProvider[] = ['squid']
+    if (uniswapExecuteActive) providersTried.push('uniswap-v4')
+
+    const v3Eligible =
+      chainOn &&
+      !input.sellIsNative &&
+      !input.buyIsNative &&
+      input.sellNetworkId === input.buyNetworkId &&
+      input.fromChainId === CELO_CHAIN_ID &&
+      getV3CandidatePaths(input.sellToken, input.buyToken).length > 0
+    if (v3Eligible) {
+      providersTried.push('uniswap-v3')
+      try {
+        const v3Quote = await getUniswapV3Quote(
+          input.sellToken,
+          input.buyToken,
+          BigInt(input.sellAmount),
+        )
+        const v3Payload = v3Quote
+          ? await shapeUniswapV3Response({
+              quote: v3Quote,
+              userAddress: input.userAddress as `0x${string}`,
+              sellToken: input.sellToken as `0x${string}`,
+              buyToken: input.buyToken as `0x${string}`,
+              sellAmount: input.sellAmount,
+              slippagePercentage: input.slippagePercentage,
+              collectFees,
+            })
+          : null
+        if (v3Payload && quoteTargetsAllowed('uniswap-v3', v3Payload, input.sellToken)) {
+          swapQuoteRouteTotal.inc({ route: 'uniswap_v3', outcome: 'fallback' })
+          return res.json(withChainDetails(v3Payload, input, collectFees))
+        }
+        if (v3Payload) reportTargetNotAllowed('uniswap-v3')
+      } catch (v3Err) {
+        log.warn('uniswap v3 fallback failed:', v3Err instanceof Error ? v3Err.message : v3Err)
+      }
+    }
+
     swapQuoteRouteTotal.inc({ route: 'squid', outcome: 'error' })
     if (uniswapExecuteActive) {
       swapQuoteRouteTotal.inc({ route: 'uniswap_v4', outcome: 'error' })
+    }
+    if (v3Eligible) {
+      swapQuoteRouteTotal.inc({ route: 'uniswap_v3', outcome: 'error' })
     }
     // Enriched error envelope for /api/swap/quote when Squid fails and no
     // V4 fallback rescued the request. Machine-parseable fields so the
@@ -794,6 +1042,7 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
       retryAfter: err instanceof SquidUpstreamError ? err.retryAfter : undefined,
       sellToken: input.sellToken,
       buyToken: input.buyToken,
+      providersTried: chainOn ? providersTried : null,
     })
     if (errorEnvelope.retryAfterSeconds) {
       res.setHeader('Retry-After', String(errorEnvelope.retryAfterSeconds))
@@ -817,6 +1066,7 @@ function buildSwapErrorEnvelope(input: {
   retryAfter: string | undefined
   sellToken: string
   buyToken: string
+  providersTried?: SwapProvider[] | null
 }): {
   httpStatus: number
   retryAfterSeconds: number | null
@@ -837,6 +1087,9 @@ function buildSwapErrorEnvelope(input: {
       route: routeLabel,
       fallback_hint: fallbackHint,
       retry_after_seconds: retryAfterSeconds,
+      ...(input.providersTried
+        ? { code: 'swap_unavailable', providers_tried: input.providersTried }
+        : {}),
     },
   }
 }

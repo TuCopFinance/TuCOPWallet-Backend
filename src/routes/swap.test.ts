@@ -31,6 +31,16 @@ jest.mock('../lib/uniswapV4', () => {
   }
 })
 
+const mockGetUniswapV3Quote: jest.Mock = jest.fn()
+jest.mock('../lib/uniswapV3', () => {
+  const actual = jest.requireActual('../lib/uniswapV3')
+  return {
+    ...actual,
+    getUniswapV3Quote: (sell: string, buy: string, amountIn: bigint) =>
+      mockGetUniswapV3Quote(sell, buy, amountIn),
+  }
+})
+
 const mockGetPermit2AllowanceInfo: jest.Mock = jest.fn()
 const mockIsEip7702Delegated: jest.Mock = jest.fn()
 const mockGetErc20Allowance: jest.Mock = jest.fn()
@@ -1058,6 +1068,197 @@ describe('GET /api/swap/quote', () => {
       const res = await request(app).post('/api/swap/build-tx').send(body)
       expect(res.status).toBe(400)
       expect(res.body.error).toMatch(/permit2Signature/i)
+    })
+  })
+
+  describe('swap chain (SWAP_CHAIN_ENABLED)', () => {
+    const SQUID_ROUTER = '0xce16F69375520ab01377ce7B88f5BA8C48F8D666'
+    const V3_ROUTER = '0x5615cdab10dc425a742d643d949a7f474c01abc4'
+    const COLLECTOR = '0x17CD032F61998cD0E8e9AF87c8390b98496b9354'
+    const V3_PATH = ('0x' + USDC.slice(2) + '000064' + USDT.slice(2)) as `0x${string}`
+
+    function squidRouted(target: string): Response {
+      return new Response(
+        JSON.stringify({
+          route: {
+            estimate: {
+              fromAmount: '1000000',
+              toAmount: '998000',
+              toAmountMin: '993000',
+              exchangeRate: '0.998',
+              gasCosts: [{ amount: '0', limit: '200000' }],
+            },
+            transactionRequest: { target, data: '0xabcdef', value: '0', gasLimit: '300000' },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+
+    beforeEach(() => {
+      process.env.SWAP_CHAIN_ENABLED = 'true'
+      mockIsUsdtCopmPair.mockReset()
+      mockIsUsdtCopmPair.mockReturnValue(null)
+      mockGetUniswapV3Quote.mockReset()
+      mockIsEip7702Delegated.mockReset()
+      mockIsEip7702Delegated.mockResolvedValue(false)
+      mockGetErc20Allowance.mockReset()
+    })
+
+    it('flag off: Squid answer passes unchanged, no allowlist, no extra fields', async () => {
+      delete process.env.SWAP_CHAIN_ENABLED
+      fetchSpy.mockResolvedValueOnce(squidResponse())
+      const res = await request(app).get('/api/swap/quote?' + paramsTo())
+      expect(res.status).toBe(200)
+      expect(res.body.details).toEqual({ swapProvider: 'squid', worstCaseSellAmount: '1000000' })
+      expect(mockGetUniswapV3Quote).not.toHaveBeenCalled()
+    })
+
+    it('Squid on the allowlist: served with echo and fee block (fee off)', async () => {
+      fetchSpy.mockResolvedValueOnce(squidRouted(SQUID_ROUTER))
+      const res = await request(app).get('/api/swap/quote?' + paramsTo())
+      expect(res.status).toBe(200)
+      expect(res.body.details).toMatchObject({
+        swapProvider: 'squid',
+        sellToken: USDC,
+        buyToken: USDT,
+        userAddress: USER,
+        fee: { percentage: '0', collection: 'none', recipient: null },
+      })
+      expect(mockGetUniswapV3Quote).not.toHaveBeenCalled()
+    })
+
+    it('Squid on the allowlist with the fee on: fee block names the collector', async () => {
+      process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
+      process.env.SQUID_INTEGRATOR_FEE_ADDRESS = COLLECTOR
+      process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = '0.5'
+      fetchSpy.mockResolvedValueOnce(squidRouted(SQUID_ROUTER))
+      const res = await request(app).get('/api/swap/quote?' + paramsTo())
+      expect(res.body.details.fee).toEqual({
+        percentage: '0.5',
+        collection: 'in_swap',
+        recipient: COLLECTOR,
+      })
+    })
+
+    // Kept before the Squid 502 cases: five 502s in a row open the shared
+    // Squid breaker and later Squid calls would not reach fetch.
+    it('chain-on answers are cached apart from chain-off ones', async () => {
+      useRedis = true
+      mockRedisGet.mockResolvedValue(null)
+      fetchSpy.mockResolvedValueOnce(squidRouted(SQUID_ROUTER))
+      await request(app).get('/api/swap/quote?' + paramsTo())
+      const keyOn = mockRedisSet.mock.calls[0]?.[0] as string
+      delete process.env.SWAP_CHAIN_ENABLED
+      fetchSpy.mockResolvedValueOnce(squidRouted(SQUID_ROUTER))
+      await request(app).get('/api/swap/quote?' + paramsTo())
+      const keyOff = mockRedisSet.mock.calls[1]?.[0] as string
+      expect(keyOn).toBeDefined()
+      expect(keyOff).toBeDefined()
+      expect(keyOn).not.toBe(keyOff)
+    })
+
+    it('Squid target off the allowlist: refused, Uniswap V3 serves with the fee inside the swap', async () => {
+      process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
+      process.env.SQUID_INTEGRATOR_FEE_ADDRESS = COLLECTOR
+      process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = '0.5'
+      mockGetUniswapV3Quote.mockResolvedValueOnce({
+        path: V3_PATH,
+        amountOut: 999_000n,
+        gasEstimate: 80_000n,
+      })
+      fetchSpy.mockResolvedValueOnce(squidRouted(SWAP_TARGET))
+      const skippedBefore = await routeCount('squid', 'skipped_allowlist')
+      const v3Before = await routeCount('uniswap_v3', 'fallback')
+
+      const res = await request(app).get('/api/swap/quote?' + paramsTo())
+
+      expect(res.status).toBe(200)
+      const tx = res.body.unvalidatedSwapTransaction
+      expect(res.body.details.swapProvider).toBe('uniswap-v3')
+      expect(tx.to).toBe(V3_ROUTER)
+      expect(tx.allowanceTarget).toBe(V3_ROUTER)
+      expect(tx.data).toMatch(/^0x5ae401dc/)
+      expect(tx.buyAmount).toBe('994005')
+      expect(tx.appFeePercentageIncludedInPrice).toBe('0.5')
+      expect(tx.gas).toBe('200000')
+      expect(res.body.details.fee.collection).toBe('in_swap')
+      expect(res.body.details).not.toHaveProperty('batchCalls')
+      expect(mockGetUniswapV3Quote).toHaveBeenCalledWith(USDC, USDT, 1_000_000n)
+      expect(await routeCount('squid', 'skipped_allowlist')).toBe(skippedBefore + 1)
+      expect(await routeCount('uniswap_v3', 'fallback')).toBe(v3Before + 1)
+    })
+
+    it('V3 for a 7702 wallet: batchCalls approve the router then call it', async () => {
+      mockIsEip7702Delegated.mockResolvedValue(true)
+      mockGetErc20Allowance.mockResolvedValue(0n)
+      mockGetUniswapV3Quote.mockResolvedValueOnce({
+        path: V3_PATH,
+        amountOut: 999_000n,
+        gasEstimate: 80_000n,
+      })
+      fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+
+      const res = await request(app).get('/api/swap/quote?' + paramsTo())
+
+      expect(res.status).toBe(200)
+      const calls = res.body.details.batchCalls
+      expect(calls).toHaveLength(2)
+      expect(calls[0].to).toBe(USDC)
+      expect(calls[0].data.slice(0, 10)).toBe('0x095ea7b3')
+      expect(calls[0].data.slice(34, 74)).toBe(V3_ROUTER.slice(2))
+      expect(calls[1]).toEqual({ to: V3_ROUTER, data: res.body.unvalidatedSwapTransaction.data, value: '0' })
+      expect(mockGetErc20Allowance).toHaveBeenCalledWith(USDC, USER, V3_ROUTER)
+    })
+
+    it('a fee above what sweepTokenWithFee allows: V3 is not served', async () => {
+      process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
+      process.env.SQUID_INTEGRATOR_FEE_ADDRESS = COLLECTOR
+      process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = '2'
+      mockGetUniswapV3Quote.mockResolvedValueOnce({
+        path: V3_PATH,
+        amountOut: 999_000n,
+        gasEstimate: 80_000n,
+      })
+      fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+      const res = await request(app).get('/api/swap/quote?' + paramsTo())
+      expect(res.status).toBe(502)
+      expect(res.body.providers_tried).toEqual(['squid', 'uniswap-v3'])
+    })
+
+    it('every provider fails: same 502 body plus code and providers_tried', async () => {
+      mockGetUniswapV3Quote.mockResolvedValueOnce(null)
+      fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+      const v3ErrBefore = await routeCount('uniswap_v3', 'error')
+
+      const res = await request(app).get('/api/swap/quote?' + paramsTo())
+
+      expect(res.status).toBe(502)
+      expect(res.body).toMatchObject({
+        error: 'squid_unavailable',
+        route: 'USDC->USDT',
+        code: 'swap_unavailable',
+        providers_tried: ['squid', 'uniswap-v3'],
+      })
+      expect(await routeCount('uniswap_v3', 'error')).toBe(v3ErrBefore + 1)
+    })
+
+    it('a pair with no V3 route (COPm): V3 is not asked', async () => {
+      fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+      const res = await request(app).get(
+        '/api/swap/quote?' + paramsTo({ sellToken: COPM, buyToken: USDC }),
+      )
+      expect(res.status).toBe(502)
+      expect(res.body.providers_tried).toEqual(['squid'])
+      expect(mockGetUniswapV3Quote).not.toHaveBeenCalled()
+    })
+
+    it('a V3 quoter error falls through to the error envelope', async () => {
+      mockGetUniswapV3Quote.mockRejectedValueOnce(new Error('rpc down'))
+      fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+      const res = await request(app).get('/api/swap/quote?' + paramsTo())
+      expect(res.status).toBe(502)
+      expect(res.body.code).toBe('swap_unavailable')
     })
   })
 })

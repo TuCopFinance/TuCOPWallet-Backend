@@ -179,6 +179,16 @@ const envSchema = z.object({
     .default('false')
     .transform((v) => v === 'true'),
 
+  // Swap provider chain (Squid -> Uniswap V4/V3 -> Mento). When true, every
+  // quote is checked against the per-provider contract allowlist (fail
+  // closed), Uniswap V3 serves pairs Squid could not, and the response and
+  // error bodies gain the chain fields. Off = today's wire shape.
+  SWAP_CHAIN_ENABLED: z
+    .string()
+    .optional()
+    .default('false')
+    .transform((v) => v === 'true'),
+
   // Upstream providers (optional; routes 503 when their feature is hit
   // without the corresponding key)
   COINMARKETCAP_API_KEY: z.string().optional(),
