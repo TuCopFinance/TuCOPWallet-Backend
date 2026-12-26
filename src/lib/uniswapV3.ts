@@ -59,6 +59,13 @@ export function encodeV3Path(tokens: string[], fees: number[]): `0x${string}` {
   return concatHex(parts)
 }
 
+export function v3SingleHopPath(a: string, b: string): `0x${string}` | null {
+  const x = a.toLowerCase()
+  const y = b.toLowerCase()
+  const fee = poolFee(x, y)
+  return fee === null ? null : encodeV3Path([x, y], [fee])
+}
+
 export function getV3CandidatePaths(sellToken: string, buyToken: string): `0x${string}`[] {
   const sell = sellToken.toLowerCase()
   const buy = buyToken.toLowerCase()
@@ -99,7 +106,7 @@ export interface UniswapV3QuoteResult {
   gasEstimate: bigint
 }
 
-async function quotePath(
+export async function quoteV3Path(
   path: `0x${string}`,
   amountIn: bigint,
 ): Promise<UniswapV3QuoteResult> {
@@ -127,7 +134,7 @@ export async function getUniswapV3Quote(
 ): Promise<UniswapV3QuoteResult | null> {
   const paths = getV3CandidatePaths(sellToken, buyToken)
   if (paths.length === 0 || amountIn <= 0n) return null
-  const settled = await Promise.allSettled(paths.map((p) => quotePath(p, amountIn)))
+  const settled = await Promise.allSettled(paths.map((p) => quoteV3Path(p, amountIn)))
   let best: UniswapV3QuoteResult | null = null
   for (const s of settled) {
     if (s.status === 'rejected') {

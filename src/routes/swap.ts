@@ -18,6 +18,14 @@ import {
 } from '../lib/squid'
 import { quoteTargetsAllowed, type SwapProvider } from '../lib/swapAllowlist'
 import {
+  buildMixedSwapCalldata,
+  getMixedQuote,
+  getMixedRoute,
+  MIXED_MAX_FEE_BIPS,
+  type MixedQuoteResult,
+  type MixedRoute,
+} from '../lib/uniswapMixed'
+import {
   buildV3SwapCalldata,
   getUniswapV3Quote,
   getV3CandidatePaths,
@@ -33,6 +41,7 @@ import {
 } from '../lib/uniswapV4'
 import {
   buildEip7702BatchedSwapCalls,
+  buildPermit2ApproveCalldata,
   buildPermit2TypedData,
   buildSafeErc20ApproveCalls,
   CELO_CHAIN_ID,
@@ -648,6 +657,134 @@ async function shapeUniswapV3Response(input: {
   return { unvalidatedSwapTransaction: swapTx, details }
 }
 
+const COPM_ADDRESS = '0x8a567e2ae79ca692bd748ab832081c45de4041ea'
+
+// COPm <-> USDC/USDm/XAUt0 through the V4 USDT/COPm pool and one V3 USDT
+// pool in a single Universal Router call. Offered to EIP-7702 wallets
+// only (batchCalls with Permit2.approve, no typed-data signature);
+// returns null for other wallets and when the fee can't be charged as shown.
+async function shapeMixedResponse(input: {
+  route: MixedRoute
+  quote: MixedQuoteResult
+  userAddress: `0x${string}`
+  sellToken: `0x${string}`
+  buyToken: `0x${string}`
+  sellAmount: string
+  slippagePercentage: number
+  collectFees: SquidCollectFees | undefined
+}): Promise<unknown | null> {
+  const feeBips =
+    input.collectFees && input.collectFees.feeType === 'percentage'
+      ? Math.max(0, Math.round(input.collectFees.feeValue * 100))
+      : 0
+  if (feeBips > MIXED_MAX_FEE_BIPS) return null
+  let isDelegated = false
+  try {
+    isDelegated = await isEip7702Delegated(input.userAddress)
+  } catch (err) {
+    log.warn('7702 delegation read failed:', err instanceof Error ? err.message : err)
+  }
+  if (!isDelegated) return null
+
+  const sellAmountBn = BigInt(input.sellAmount)
+  const slippageBps = Math.max(0, Math.round(input.slippagePercentage * 100))
+  const gross = input.quote.amountOut
+  const grossMinOut = (gross * BigInt(10000 - slippageBps)) / 10000n
+  const keep = BigInt(10000 - feeBips)
+  const netOut = (gross * keep) / 10000n
+  const minBuyAmount = (grossMinOut * keep) / 10000n
+  const nowSec = BigInt(Math.floor(Date.now() / 1000))
+
+  const data = buildMixedSwapCalldata({
+    route: input.route,
+    buyToken: input.buyToken,
+    recipient: input.userAddress,
+    amountIn: sellAmountBn,
+    grossMinOut,
+    deadline: nowSec + 300n,
+    fee:
+      feeBips > 0 && input.collectFees
+        ? {
+            bips: feeBips,
+            recipient: input.collectFees.integratorAddress.toLowerCase() as `0x${string}`,
+          }
+        : null,
+  })
+
+  const decimalsOf = (t: string): number =>
+    t.toLowerCase() === COPM_ADDRESS ? 18 : V3_TOKEN_DECIMALS[t.toLowerCase()]!
+  const sellDecimals = decimalsOf(input.sellToken)
+  const buyDecimals = decimalsOf(input.buyToken)
+  const price =
+    gross === 0n ? '0' : computeExchangeRate(gross, buyDecimals, sellAmountBn, sellDecimals)
+  const guaranteedPrice =
+    minBuyAmount === 0n
+      ? '0'
+      : computeExchangeRate(minBuyAmount, buyDecimals, sellAmountBn, sellDecimals)
+  const gas = (input.quote.gasEstimate + 150000n).toString()
+
+  let erc20Allowance = 0n
+  try {
+    erc20Allowance = await getErc20Allowance(input.sellToken, input.userAddress, PERMIT2_ADDRESS)
+  } catch (err) {
+    log.warn(
+      'ERC20 allowance read failed, prepending approve defensively:',
+      err instanceof Error ? err.message : err,
+    )
+  }
+  const approveExpiration = Number(nowSec + 365n * 24n * 3600n)
+
+  const swapTx: Record<string, unknown> = {
+    swapType: 'same-chain',
+    chainId: CELO_CHAIN_ID,
+    buyAmount: netOut.toString(),
+    sellAmount: input.sellAmount,
+    buyTokenAddress: input.buyToken,
+    sellTokenAddress: input.sellToken,
+    price,
+    guaranteedPrice,
+    estimatedPriceImpact: null,
+    gas,
+    estimatedGasUse: gas,
+    to: UNIVERSAL_ROUTER_ADDRESS,
+    value: '0',
+    // Same sentinel as the V4 delegated branch: execute details.batchCalls.
+    data: '0x',
+    from: input.userAddress,
+    allowanceTarget: PERMIT2_ADDRESS,
+  }
+  if (feeBips > 0) {
+    swapTx.appFeePercentageIncludedInPrice = (feeBips / 100).toString()
+  }
+
+  return {
+    unvalidatedSwapTransaction: swapTx,
+    details: {
+      swapProvider: 'uniswap-v4',
+      worstCaseSellAmount: input.sellAmount,
+      batchCalls: [
+        ...buildSafeErc20ApproveCalls(
+          input.sellToken,
+          PERMIT2_ADDRESS,
+          erc20Allowance,
+          sellAmountBn,
+        ).map((call) => ({ to: call.to, data: call.data, value: call.value.toString() })),
+        {
+          to: PERMIT2_ADDRESS,
+          data: buildPermit2ApproveCalldata(
+            input.sellToken,
+            UNIVERSAL_ROUTER_ADDRESS,
+            sellAmountBn,
+            approveExpiration,
+          ),
+          value: '0',
+        },
+        { to: UNIVERSAL_ROUTER_ADDRESS, data, value: '0' },
+      ],
+    },
+  }
+}
+
 router.get('/api/swap/quote', async (req: Request, res: Response) => {
   // Read process.env directly (rather than via the zod-frozen env proxy) so
   // tests can flip the value at runtime; zod already validated at boot.
@@ -1021,12 +1158,52 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
       }
     }
 
+    const mixedRoute =
+      chainOn &&
+      !input.sellIsNative &&
+      !input.buyIsNative &&
+      input.sellNetworkId === input.buyNetworkId &&
+      input.fromChainId === CELO_CHAIN_ID
+        ? getMixedRoute(input.sellToken, input.buyToken)
+        : null
+    if (mixedRoute) {
+      if (!providersTried.includes('uniswap-v4')) providersTried.push('uniswap-v4')
+      try {
+        const mixedQuote = await getMixedQuote(mixedRoute, BigInt(input.sellAmount))
+        const mixedPayload = mixedQuote
+          ? await shapeMixedResponse({
+              route: mixedRoute,
+              quote: mixedQuote,
+              userAddress: input.userAddress as `0x${string}`,
+              sellToken: input.sellToken as `0x${string}`,
+              buyToken: input.buyToken as `0x${string}`,
+              sellAmount: input.sellAmount,
+              slippagePercentage: input.slippagePercentage,
+              collectFees,
+            })
+          : null
+        if (mixedPayload && quoteTargetsAllowed('uniswap-v4', mixedPayload, input.sellToken)) {
+          swapQuoteRouteTotal.inc({ route: 'uniswap_v4_v3', outcome: 'fallback' })
+          return res.json(withChainDetails(mixedPayload, input, collectFees))
+        }
+        if (mixedPayload) reportTargetNotAllowed('uniswap-v4')
+      } catch (mixedErr) {
+        log.warn(
+          'uniswap v4+v3 fallback failed:',
+          mixedErr instanceof Error ? mixedErr.message : mixedErr,
+        )
+      }
+    }
+
     swapQuoteRouteTotal.inc({ route: 'squid', outcome: 'error' })
     if (uniswapExecuteActive) {
       swapQuoteRouteTotal.inc({ route: 'uniswap_v4', outcome: 'error' })
     }
     if (v3Eligible) {
       swapQuoteRouteTotal.inc({ route: 'uniswap_v3', outcome: 'error' })
+    }
+    if (mixedRoute) {
+      swapQuoteRouteTotal.inc({ route: 'uniswap_v4_v3', outcome: 'error' })
     }
     // Enriched error envelope for /api/swap/quote when Squid fails and no
     // V4 fallback rescued the request. Machine-parseable fields so the
