@@ -83,6 +83,10 @@ describe('logger scrub of data args', () => {
       expect(out).toContain('[nested]')
       expect(out).not.toContain(WALLET)
       expect(loop.wallet).toBe(WALLET)
+      spy.mockClear()
+      const shared = { wallet: WALLET }
+      log.warn('shared', { a: shared, b: shared })
+      expect(written(spy)).not.toContain('[circular]')
     } finally {
       spy.mockRestore()
     }

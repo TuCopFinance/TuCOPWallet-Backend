@@ -22,7 +22,17 @@ function scrubArg(arg: unknown, depth = 0, seen: WeakSet<object> = new WeakSet()
   if (typeof arg !== 'object' || arg === null) return arg
   if (seen.has(arg)) return '[circular]'
   if (depth >= MAX_SCRUB_DEPTH) return '[nested]'
+  // Only the current path is tracked, so an object shared by two branches
+  // prints both times and only a real cycle is cut.
   seen.add(arg)
+  try {
+    return scrubObject(arg, depth, seen)
+  } finally {
+    seen.delete(arg)
+  }
+}
+
+function scrubObject(arg: object, depth: number, seen: WeakSet<object>): unknown {
   if (arg instanceof Error) return scrubError(arg, depth, seen)
   if (arg instanceof Date) return arg
   if (ArrayBuffer.isView(arg)) return `[binary ${arg.byteLength} bytes]`
