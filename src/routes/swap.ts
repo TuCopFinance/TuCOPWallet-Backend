@@ -294,12 +294,16 @@ function shapeResponse(
 function squidFeeCost(
   upstream: SquidRouteResponse,
   kind: 'integrator' | 'service',
-): string | null {
+): { amount: string; symbol: string | null; decimals: number | null } | null {
   const cost = (upstream.route?.estimate?.feeCosts ?? []).find((c) =>
     (c.name ?? '').toLowerCase().startsWith(kind),
   )
   if (!cost?.amount) return null
-  return cost.token?.symbol ? `${cost.amount} ${cost.token.symbol}` : cost.amount
+  return {
+    amount: cost.amount,
+    symbol: cost.token?.symbol ?? null,
+    decimals: typeof cost.token?.decimals === 'number' ? cost.token.decimals : null,
+  }
 }
 
 // Shapes the Fase 2 Uniswap V4 response returned when the executor flag is
@@ -1191,8 +1195,6 @@ async function runQuote(
           integratorAddress: collectFees.integratorAddress,
           feeType: collectFees.feeType,
           feeValueRequested: collectFees.feeValue,
-          feeValueApplied: echoed ?? null,
-          feeMatch,
           integratorFeeCost: squidFeeCost(upstream, 'integrator'),
           serviceFeeCost: squidFeeCost(upstream, 'service'),
           fromChain: String(input.fromChainId),
