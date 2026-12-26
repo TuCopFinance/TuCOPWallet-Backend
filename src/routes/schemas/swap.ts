@@ -40,6 +40,7 @@ export const swapQuoteQuerySchema = z
     userAddress: zHexAddressLower,
     slippagePercentage: zSlippage.optional().default(0.5),
     quoteOnly: zBoolString.optional().default(false),
+    atomicBatch: zBoolString.optional().default(false),
   })
   // Strict mode: any extra key triggers a "Unrecognized key" issue, which the
   // route handler converts to the canonical "unknown param" 400.
