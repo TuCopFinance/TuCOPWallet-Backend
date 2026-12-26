@@ -9,6 +9,7 @@ import {
   buildV4SwapCalldataNoPermit,
   CELO_CHAIN_ID,
   PERMIT2_ADDRESS,
+  readIntegratorFee,
   UNIVERSAL_ROUTER_ADDRESS,
 } from './uniswapV4Executor'
 import { POOL_USDT_COPM } from './uniswapV4'
@@ -237,6 +238,40 @@ describe('buildV4SwapCalldata (envelope shape)', () => {
     ) as [`0x${string}`, `0x${string}`[]]
     expect(actions).toBe('0x060c0f')
     expect(params).toHaveLength(3)
+  })
+
+  it.each([
+    ['missing', undefined],
+    ['zero', '0'],
+    ['above 5%', '6'],
+    ['not a number', 'abc'],
+  ])('omits TAKE_PORTION when the flag is on but the percentage is %s', (_label, pct) => {
+    process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
+    process.env.SQUID_INTEGRATOR_FEE_ADDRESS = FEE_RECIPIENT
+    if (pct === undefined) delete process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE
+    else process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = pct
+    try {
+      const tx = buildV4SwapCalldata({
+        direction: 'USDT_TO_COPM',
+        recipient: USER,
+        sellAmount: 1_000_000n,
+        minBuyAmount: 3_000_000_000_000_000_000_000n,
+        deadline: 1_700_000_030n,
+        permit2Signature: DUMMY_SIG,
+        permitDetails: { token: USDT, amount: 1_000_000n, expiration: 1_800_000_000, nonce: 0 },
+        permitSigDeadline: 1_700_000_030n,
+      })
+      const { args } = decodeFunctionData({ abi: EXECUTE_ABI, data: tx.data })
+      const [, inputs] = args as unknown as [`0x${string}`, `0x${string}`[], bigint]
+      const [actions] = decodeAbiParameters([{ type: 'bytes' }, { type: 'bytes[]' }], inputs[1]!) as [
+        `0x${string}`,
+        `0x${string}`[],
+      ]
+      expect(actions).toBe('0x060c0f')
+      expect(readIntegratorFee()).toBeNull()
+    } finally {
+      delete process.env.ENABLE_SQUID_INTEGRATOR_FEES
+    }
   })
 
   it('omits TAKE_PORTION when fee env vars are unset', () => {

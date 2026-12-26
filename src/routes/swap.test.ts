@@ -512,6 +512,25 @@ describe('GET /api/swap/quote', () => {
       })
     })
 
+    it.each([
+      ['missing', undefined],
+      ['out of range', '6'],
+    ])('flag ON with the address set but the percentage %s: no fee requested or shown', async (_label, pct) => {
+      process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
+      process.env.SQUID_INTEGRATOR_FEE_ADDRESS = FEE_ADDRESS
+      if (pct !== undefined) process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = pct
+      fetchSpy.mockResolvedValueOnce(squidResponse())
+
+      const res = await request(app).get('/api/swap/quote?' + paramsTo())
+
+      expect(res.status).toBe(200)
+      expect(res.body.unvalidatedSwapTransaction).not.toHaveProperty(
+        'appFeePercentageIncludedInPrice',
+      )
+      const body = JSON.parse(fetchSpy.mock.calls[0]?.[1]?.body as string)
+      expect(body).not.toHaveProperty('collectFees')
+    })
+
     it('flag ON but Squid did NOT echo appFeePercentageIncludedInPrice: falls back to requested percentage', async () => {
       // Squid may omit the echo field for routes that could not honor the
       // integrator fee (e.g. an intermediate hop that does not support it).

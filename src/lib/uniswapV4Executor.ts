@@ -69,34 +69,32 @@ const ACT_SETTLE_ALL = 0x0c
 const ACT_TAKE_ALL = 0x0f
 const ACT_TAKE_PORTION = 0x10
 
-// Integrator fee on Uniswap V4 output, in bips. 50 = 0.5%. Matches the
-// SQUID_INTEGRATOR_FEE_PERCENTAGE convention (0.5% total to user, ~half to
-// integrator). The Uniswap path routes the full 50 bps to the integrator
-// address (no split with the router). Env-driven; falls back to 50 if unset.
-function getIntegratorFeeBips(): number {
-  const raw = process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE
-  const parsed = raw ? Number(raw) : NaN
-  // Squid uses "0.5" for 0.5%; Uniswap TAKE_PORTION uses bips (50 for 0.5%).
-  // Multiply by 100 to convert (0.5% -> 50 bips). Clamp to [1, 500] as a
-  // sanity guard; a misconfigured value should not empty the trade.
-  if (!Number.isFinite(parsed) || parsed <= 0) return 50
-  const bips = Math.round(parsed * 100)
-  if (bips < 1 || bips > 500) return 50
-  return bips
+export interface IntegratorFee {
+  address: `0x${string}`
+  recipient: `0x${string}`
+  percentage: number
+  bips: number
 }
 
-// Fee recipient. Reused from the Squid integrator env so both routing paths
-// deposit fees into the same address for reconciliation. Returns null when
-// the fee flag is off or the address is unset, in which case the executor
-// skips the TAKE_PORTION action and the user receives the full output. The
-// flag is the same one the quote reads, so the fee charged here is always
-// the one the quote showed.
-function getFeeRecipient(): `0x${string}` | null {
+// The one reading of the integrator fee env, shared by the quote (Squid
+// collectFees and the fee shown) and the V4 calldata, so the fee charged is
+// always the fee shown. Any missing or out-of-range value means no fee
+// anywhere. Percentage uses the Squid convention ("0.5" = 0.5% = 50 bips).
+export function readIntegratorFee(): IntegratorFee | null {
   if (process.env.ENABLE_SQUID_INTEGRATOR_FEES !== 'true') return null
-  const raw = process.env.SQUID_INTEGRATOR_FEE_ADDRESS
-  if (!raw) return null
-  if (!isHex(raw) || raw.length !== 42) return null
-  return raw.toLowerCase() as `0x${string}`
+  const address = process.env.SQUID_INTEGRATOR_FEE_ADDRESS
+  if (!address || !isHex(address) || address.length !== 42) return null
+  const raw = process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE
+  const percentage = raw ? Number(raw) : NaN
+  if (!Number.isFinite(percentage) || percentage <= 0) return null
+  const bips = Math.round(percentage * 100)
+  if (bips < 1 || bips > 500) return null
+  return {
+    address: address as `0x${string}`,
+    recipient: address.toLowerCase() as `0x${string}`,
+    percentage,
+    bips,
+  }
 }
 
 // -----------------------------------------------------------------------
@@ -383,9 +381,10 @@ function buildV4SwapInput(
   const outputCurrency = zeroForOne
     ? POOL_USDT_COPM.currency1
     : POOL_USDT_COPM.currency0
-  const feeBips = getIntegratorFeeBips()
-  const feeRecipient = getFeeRecipient()
-  const collectFee = feeRecipient !== null
+  const fee = readIntegratorFee()
+  const collectFee = fee !== null
+  const feeBips = fee?.bips ?? 0
+  const feeRecipient = fee?.recipient ?? null
 
   const poolMinOut = collectFee
     ? (minBuyAmount * 10000n + (10000n - BigInt(feeBips) - 1n)) /

@@ -30,6 +30,7 @@ import {
   getPermit2AllowanceInfo,
   isEip7702Delegated,
   PERMIT2_ADDRESS,
+  readIntegratorFee,
   UNIVERSAL_ROUTER_ADDRESS,
 } from '../lib/uniswapV4Executor'
 import { firstZodIssueAsError } from './schemas/common'
@@ -77,26 +78,16 @@ function validate(req: Request): { ok: true; input: ValidatedInput } | { ok: fal
   }
 }
 
-// Reads the 3 integrator-fee env vars each call (via process.env directly,
-// not the cached env schema) so tests can override per-test without a module
-// cache reset. A Railway env-var change auto-triggers a rolling redeploy
-// (~2-5 min, zero downtime); the new container comes up with the new values.
-// Not an in-process hot-reload (process.env is set at container start and
-// stays fixed for the lifetime of that container). Returns undefined when
-// the kill switch is off, which makes the caller skip both the request-side
-// collectFees payload AND the response-side appFeePercentageIncludedInPrice
-// mapping. Env-var validation in lib/env.ts guarantees that when the flag
-// is on, address + percentage are both present and well-formed, so this
-// helper does not need runtime defensiveness beyond the flag check.
+// Same fee reading as the V4 calldata (readIntegratorFee), so the fee
+// requested from Squid, the fee shown and the fee V4 takes never differ.
+// Read per call so tests can flip the env without a module reset.
 function resolveCollectFeesFromEnv(): SquidCollectFees | undefined {
-  if (process.env.ENABLE_SQUID_INTEGRATOR_FEES !== 'true') return undefined
-  const address = process.env.SQUID_INTEGRATOR_FEE_ADDRESS
-  const percentage = process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE
-  if (!address || !percentage) return undefined
+  const fee = readIntegratorFee()
+  if (!fee) return undefined
   return {
-    integratorAddress: address as `0x${string}`,
+    integratorAddress: fee.address,
     feeType: 'percentage',
-    feeValue: Number(percentage),
+    feeValue: fee.percentage,
   }
 }
 
