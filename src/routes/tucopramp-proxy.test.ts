@@ -1519,3 +1519,21 @@ describe("money calls in Sentry", () => {
     });
   });
 });
+
+describe("own routes under the proxy prefix", () => {
+  it.each([
+    ["GET", "/api/tucopramp/client-limits/"],
+    ["GET", "/api/tucopramp/client-payments/"],
+    ["POST", "/api/tucopramp/device/challenge/"],
+    ["POST", "/api/tucopramp/device/session/"],
+    ["GET", "/api/tucopramp/p2p/orders/ord_1/proof-file/"],
+  ])("%s %s with a trailing slash is refused", async (method, path) => {
+    const res =
+      method === "GET"
+        ? await request(app).get(path)
+        : await request(app).post(path).set("Content-Type", "application/json").send("{}");
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("invalid_path");
+    expect(captured).toHaveLength(0);
+  });
+});
