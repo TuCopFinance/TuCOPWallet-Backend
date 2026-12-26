@@ -71,7 +71,7 @@ import {
   type Response as ExpressResponse,
 } from "express";
 import express from "express";
-import { deviceGateFor } from "../device-attestation/gate";
+import { deviceGateFor, sendDeviceRejection } from "../device-attestation/gate";
 import { devicePartyGateFor } from "../device-attestation/party-binding";
 import deviceRouter from "../device-attestation/routes";
 import { publicClientIp } from "../lib/clientIp";
@@ -402,7 +402,7 @@ router.get(
     });
     if (deviceReject) {
       setErrorTags(res, { action: "device_gate" });
-      return sendError(res, deviceReject.status, deviceReject.code);
+      return sendDeviceRejection(res, deviceReject);
     }
     return proofFileHandler(req, res, { upstream: cfg.upstream, key: cfg.key });
   },
@@ -634,7 +634,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
       : null);
   if (partyReject) {
     setErrorTags(res, { action: "device_gate" });
-    return sendError(res, partyReject.status, partyReject.code);
+    return sendDeviceRejection(res, partyReject);
   }
 
   // Per-client levels (src/tucopramp-limits). Enforced only with the flag on;
