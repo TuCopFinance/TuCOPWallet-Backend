@@ -11,12 +11,38 @@ export type Logger = Record<Level, LogFn>
 
 const noop: LogFn = () => {}
 
+const MAX_SCRUB_DEPTH = 6
+
 // Error text from RPC libraries often embeds call params, including user
 // wallets, so addresses are pseudonymised here rather than at each call site.
-function scrubArg(arg: unknown): unknown {
+// Data args are rebuilt as plain values: whatever console would print of them
+// goes through the same scrub.
+function scrubArg(arg: unknown, depth = 0, seen: WeakSet<object> = new WeakSet()): unknown {
   if (typeof arg === 'string') return pseudonymizeAddresses(arg)
-  if (arg instanceof Error) return pseudonymizeAddresses(arg.stack ?? `${arg.name}: ${arg.message}`)
-  return arg
+  if (typeof arg !== 'object' || arg === null) return arg
+  if (seen.has(arg)) return '[circular]'
+  if (depth >= MAX_SCRUB_DEPTH) return '[nested]'
+  seen.add(arg)
+  if (arg instanceof Error) return scrubError(arg, depth, seen)
+  if (arg instanceof Date) return arg
+  if (ArrayBuffer.isView(arg)) return `[binary ${arg.byteLength} bytes]`
+  if (Array.isArray(arg)) return arg.map((v) => scrubArg(v, depth + 1, seen))
+  if (arg instanceof Map) return [...arg.entries()].map((e) => scrubArg(e, depth + 1, seen))
+  if (arg instanceof Set) return [...arg.values()].map((v) => scrubArg(v, depth + 1, seen))
+  const proto = Object.getPrototypeOf(arg) as unknown
+  if (proto !== Object.prototype && proto !== null) return pseudonymizeAddresses(String(arg))
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(arg)) {
+    out[pseudonymizeAddresses(key)] = scrubArg(value, depth + 1, seen)
+  }
+  return out
+}
+
+function scrubError(err: Error, depth: number, seen: WeakSet<object>): string {
+  const text = pseudonymizeAddresses(err.stack ?? `${err.name}: ${err.message}`)
+  if (err.cause === undefined) return text
+  const cause = scrubArg(err.cause, depth + 1, seen)
+  return `${text}\nCaused by: ${typeof cause === 'string' ? cause : JSON.stringify(cause)}`
 }
 
 export function createLogger(namespace: string): Logger {
@@ -28,7 +54,7 @@ export function createLogger(namespace: string): Logger {
     const target =
       level === 'warn' ? console.warn : level === 'error' ? console.error : console.log
     return ((...rawArgs: unknown[]) => {
-      const args = rawArgs.map(scrubArg)
+      const args = rawArgs.map((arg) => scrubArg(arg))
       const requestId = getRequestId()
       if (requestId) {
         target.call(console, tag, `[request_id=${requestId}]`, ...args)

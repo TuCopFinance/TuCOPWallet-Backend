@@ -78,9 +78,9 @@ export function markCaptured(res: Response): void {
 const THROTTLE_MS = 60_000
 const lastSentAt = new Map<string, number>()
 
-function shouldSend(key: string, now = Date.now()): boolean {
+function shouldSend(key: string, now = Date.now(), windowMs = THROTTLE_MS): boolean {
   const last = lastSentAt.get(key)
-  if (last !== undefined && now - last < THROTTLE_MS) return false
+  if (last !== undefined && now - last < windowMs) return false
   lastSentAt.set(key, now)
   return true
 }
@@ -136,6 +136,8 @@ export interface UpstreamFailure {
   requestId?: string
   level?: 'warning' | 'error'
   tags?: Record<string, string>
+  // For failures that every user hits alike until someone acts on them.
+  windowMs?: number
 }
 
 // Upstream failures that the route absorbs (fallback served, partial
@@ -144,7 +146,7 @@ export interface UpstreamFailure {
 // while an upstream is down.
 export function reportUpstreamFailure(f: UpstreamFailure): void {
   const status = f.status !== undefined ? String(f.status) : 'error'
-  if (!shouldSend(`upstream:${f.feature}:${f.provider}:${f.action}:${status}`)) return
+  if (!shouldSend(`upstream:${f.feature}:${f.provider}:${f.action}:${status}`, Date.now(), f.windowMs)) return
   const detail = f.err instanceof Error ? scrubString(f.err.message).slice(0, 500) : undefined
   Sentry.captureMessage(`upstream_failure ${f.provider} ${f.action}`, {
     level: f.level ?? 'warning',

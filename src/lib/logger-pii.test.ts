@@ -31,3 +31,60 @@ describe('logger address scrub', () => {
     }
   })
 })
+
+describe('logger scrub of data args', () => {
+  function written(spy: jest.SpyInstance): string {
+    return spy.mock.calls.flat().map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')
+  }
+
+  it('pseudonymises addresses inside objects, arrays, keys and the 0X spelling', () => {
+    const spy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const upper = '0X' + 'B'.repeat(40)
+      const log = createLogger('scrub-test') as unknown as { warn: (...a: unknown[]) => void }
+      log.warn('ctx', { wallet: WALLET, list: [{ to: upper }], [WALLET]: 1, nested: new Map([['k', WALLET]]) })
+      log.warn(`seen ${upper}`)
+      const out = written(spy)
+      expect(out).not.toContain(WALLET)
+      expect(out).not.toMatch(/0X[bB]{40}/)
+      expect(out).toContain(hashWalletAddress(WALLET) as string)
+      expect(out).toContain(hashWalletAddress(upper) as string)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it("keeps an error's cause, scrubbed", () => {
+    const spy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const log = createLogger('scrub-test')
+      const err = new Error('outer', { cause: new Error(`inner for ${WALLET}`) })
+      log.warn('failed', err as unknown)
+      const out = written(spy)
+      expect(out).toContain('Caused by: Error: inner for')
+      expect(out).not.toContain(WALLET)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('stops on cycles and deep nesting, and leaves the caller object untouched', () => {
+    const spy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const log = createLogger('scrub-test')
+      const loop: Record<string, unknown> = { wallet: WALLET }
+      loop.self = loop
+      let deep: Record<string, unknown> = { wallet: WALLET }
+      for (let i = 0; i < 10; i++) deep = { next: deep }
+      log.warn('loop', loop)
+      log.warn('deep', deep)
+      const out = written(spy)
+      expect(out).toContain('[circular]')
+      expect(out).toContain('[nested]')
+      expect(out).not.toContain(WALLET)
+      expect(loop.wallet).toBe(WALLET)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+})

@@ -74,6 +74,7 @@ import express from "express";
 import { deviceGateFor } from "../device-attestation/gate";
 import { devicePartyGateFor } from "../device-attestation/party-binding";
 import deviceRouter from "../device-attestation/routes";
+import { reportLimitsFailure } from "../tucopramp-limits/report";
 import { publicClientIp } from "../lib/clientIp";
 import { getDb } from "../lib/db";
 import { env } from "../lib/env";
@@ -243,6 +244,7 @@ const PROXY_ROUTE_PATTERNS = PROXY_UPSTREAM_PREFIXES.flatMap((prefix) => [
   `${PROXY_PATH_PREFIX}${prefix}/*`,
 ]);
 const UPSTREAM_TIMEOUT_MS = 30_000;
+const INTEGRATOR_REPORT_WINDOW_MS = 10 * 60 * 1000;
 // Cap raw body at 10 MB. Multipart proof uploads (bank receipt
 // photos) empirically fit under 5 MB; 10 leaves headroom for future
 // endpoints. Sits well below Railway's 32 MB request cap.
@@ -700,6 +702,12 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     const db = getDb();
     if (!db) {
       setErrorTags(res, { action: "client_limits" });
+      reportLimitsFailure(
+        "tucopramp_client_limits_unavailable",
+        new Error("no database configured"),
+        { action: "client_limits" },
+      );
+      markCaptured(res);
       return sendError(res, 503, "client_limits_unavailable", {
         message: "client limits unavailable",
       });
@@ -837,6 +845,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
         status: upstreamCode,
         requestId,
         level: "warning",
+        windowMs: INTEGRATOR_REPORT_WINDOW_MS,
         ...(scope ? { tags: { missing_scope: scope } } : {}),
       });
     } else if (operation && upstreamRes.status >= 400 && upstreamRes.status < 500) {
