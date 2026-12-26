@@ -187,6 +187,8 @@ When `sellNetworkId !== buyNetworkId`, the `unvalidatedSwapTransaction` object a
 
 The optional `appFeePercentageIncludedInPrice` field (added 2026-08-05) is a decimal string like `"0.5"` representing the percentage the upstream aggregator already deducted from `buyAmount`. Field is present only when the integrator-fee feature is active; consumers should render it as a fee line but MUST NOT subtract it from `buyAmount` a second time (the amount is already net).
 
+Provider chain (optional, off by default): when enabled on the backend, a quote may also come from Uniswap V3 (`details.swapProvider: "uniswap-v3"`). Its `to` and `allowanceTarget` are the Uniswap SwapRouter02, and it executes like a Squid quote (ERC20 approve to `allowanceTarget`, then `to`/`data`/`value`); EIP-7702 wallets may get `details.batchCalls` instead. In this mode `details` also carries `sellToken`, `buyToken`, `userAddress` (echo of the request) and `fee: { percentage, collection, recipient }`, where `collection` is `"in_swap"` or `"none"`. The backend only returns contracts on its per-provider allowlist. When no provider can quote, the error body keeps the fields below and adds `code: "swap_unavailable"` and `providers_tried`.
+
 **Error responses:**
 
 - `400` `{ "error": "invalid <field>" }` / `{ "error": "unknown param" }` / `{ "error": "unsupported sellNetworkId" }` / `{ "error": "unsupported buyNetworkId" }`
