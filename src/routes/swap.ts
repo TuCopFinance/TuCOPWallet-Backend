@@ -1073,12 +1073,19 @@ async function runQuote(
     // does not. No price comparison: V4's amountOut is before our fee while
     // Squid's toAmount is after it, so comparing them favours V4.
     const squidToAmount = upstream.route?.estimate?.toAmount
+    const squidPriced =
+      typeof squidToAmount === 'string' &&
+      /^\d+$/.test(squidToAmount) &&
+      BigInt(squidToAmount) > 0n
     const shouldRouteUniswap =
       uniswapExecuteActive &&
       uniswapResultForDecision !== null &&
       !(uniswapResultForDecision instanceof Error) &&
       uniswapDirection !== null &&
-      !squidToAmount
+      !squidPriced
+    if (!squidPriced && !shouldRouteUniswap) {
+      throw new Error('squid returned no price')
+    }
 
     const providerPayload = shouldRouteUniswap
       ? await shapeUniswapV4Response({

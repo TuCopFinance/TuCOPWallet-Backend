@@ -810,6 +810,26 @@ describe('GET /api/swap/quote', () => {
       expect(res.body.unvalidatedSwapTransaction.buyAmount).toBe('5000000000000000000000')
     })
 
+    it('active flag ON + Squid prices zero: Uniswap V4 serves', async () => {
+      process.env.SWAP_FALLBACK_UNISWAP_V4_ENABLED = 'true'
+      process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE = 'true'
+      mockGetUniswapV4Quote.mockResolvedValueOnce({
+        amountOut: 6484000000000000000000n,
+        gasEstimate: 36719n,
+      })
+      fetchSpy.mockResolvedValueOnce(squidResponse({ toAmount: '0' }))
+      const res = await request(app).get('/api/swap/quote?' + usdtCopmParams())
+      expect(res.status).toBe(200)
+      expect(res.body.details.swapProvider).toBe('uniswap-v4')
+    })
+
+    it('Squid prices zero and no fallback can quote: error, not a zero quote', async () => {
+      fetchSpy.mockResolvedValueOnce(squidResponse({ toAmount: '0' }))
+      const res = await request(app).get('/api/swap/quote?' + paramsTo())
+      expect(res.status).toBeGreaterThanOrEqual(500)
+      expect(res.body.unvalidatedSwapTransaction).toBeUndefined()
+    })
+
     it('active flag ON + Squid fails: returns uniswap-v4 provider + permit2 payload', async () => {
       process.env.SWAP_FALLBACK_UNISWAP_V4_ENABLED = 'true'
       process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE = 'true'
