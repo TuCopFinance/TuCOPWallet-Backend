@@ -1138,6 +1138,64 @@ describe('GET /api/swap/quote', () => {
       expect(mockGetUniswapV3Quote).not.toHaveBeenCalled()
     })
 
+    describe('exact output (buyAmount)', () => {
+      function exactOut(buyAmount: string, extra: Record<string, string> = {}): string {
+        const q = new URLSearchParams(paramsTo(extra))
+        q.delete('sellAmount')
+        q.set('buyAmount', buyAmount)
+        return q.toString()
+      }
+      function sentFromAmount(call: number): string {
+        const init = fetchSpy.mock.calls[call]?.[1] as { body?: string } | undefined
+        return JSON.parse(init?.body ?? '{}').fromAmount
+      }
+
+      it('sizes sellAmount from the reverse quote and echoes the target', async () => {
+        fetchSpy.mockResolvedValueOnce(squidRouted(SQUID_ROUTER))
+        fetchSpy.mockResolvedValueOnce(squidRouted(SQUID_ROUTER))
+        const res = await request(app).get('/api/swap/quote?' + exactOut('990000'))
+        expect(res.status).toBe(200)
+        expect(fetchSpy).toHaveBeenCalledTimes(2)
+        expect(sentFromAmount(0)).toBe('990000')
+        // 998000 * (10000 + 50 slippage + 0 fee + 20 pad) / 10000 + 1
+        expect(sentFromAmount(1)).toBe('1004987')
+        expect(res.body.details).toMatchObject({
+          swapProvider: 'squid',
+          guaranteedBuyAmount: '993000',
+          requestedBuyAmount: '990000',
+        })
+      })
+
+      it('fails closed when the guaranteed output never covers buyAmount', async () => {
+        for (let i = 0; i < 5; i++) fetchSpy.mockResolvedValueOnce(squidRouted(SQUID_ROUTER))
+        const res = await request(app).get('/api/swap/quote?' + exactOut('995000'))
+        expect(res.status).toBe(502)
+        expect(res.body).toMatchObject({ error: 'exact_out_not_covered', code: 'swap_unavailable' })
+        expect(fetchSpy).toHaveBeenCalledTimes(5)
+      })
+
+      it('rejects buyAmount together with sellAmount', async () => {
+        const q = paramsTo() + '&buyAmount=990000'
+        const res = await request(app).get('/api/swap/quote?' + q)
+        expect(res.status).toBe(400)
+        expect(fetchSpy).not.toHaveBeenCalled()
+      })
+
+      it('rejects a malformed buyAmount', async () => {
+        const res = await request(app).get('/api/swap/quote?' + exactOut('01'))
+        expect(res.status).toBe(400)
+        expect(res.body.error).toMatch(/buyAmount/)
+        expect(fetchSpy).not.toHaveBeenCalled()
+      })
+
+      it('chain off: buyAmount is refused', async () => {
+        delete process.env.SWAP_CHAIN_ENABLED
+        const res = await request(app).get('/api/swap/quote?' + exactOut('990000'))
+        expect(res.status).toBe(400)
+        expect(fetchSpy).not.toHaveBeenCalled()
+      })
+    })
+
     it('Squid on the allowlist: served with echo and fee block (fee off)', async () => {
       fetchSpy.mockResolvedValueOnce(squidRouted(SQUID_ROUTER))
       const res = await request(app).get('/api/swap/quote?' + paramsTo())
