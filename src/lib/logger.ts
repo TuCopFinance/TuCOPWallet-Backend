@@ -27,6 +27,10 @@ function scrubArg(arg: unknown, depth = 0, seen: WeakSet<object> = new WeakSet()
   seen.add(arg)
   try {
     return scrubObject(arg, depth, seen)
+  } catch {
+    // A throwing getter or proxy trap must not make logging throw, and its
+    // error text is never printed.
+    return '[unreadable]'
   } finally {
     seen.delete(arg)
   }
@@ -42,7 +46,13 @@ function scrubObject(arg: object, depth: number, seen: WeakSet<object>): unknown
   const proto = Object.getPrototypeOf(arg) as unknown
   if (proto !== Object.prototype && proto !== null) return pseudonymizeAddresses(String(arg))
   const out: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(arg)) {
+  for (const key of Object.keys(arg)) {
+    let value: unknown
+    try {
+      value = (arg as Record<string, unknown>)[key]
+    } catch {
+      value = '[unreadable]'
+    }
     out[pseudonymizeAddresses(key)] = scrubArg(value, depth + 1, seen)
   }
   return out

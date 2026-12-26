@@ -91,4 +91,32 @@ describe('logger scrub of data args', () => {
       spy.mockRestore()
     }
   })
+
+  it('never throws on a throwing getter or proxy, and never prints its error', () => {
+    const spy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const log = createLogger('scrub-test') as unknown as { warn: (...a: unknown[]) => void }
+      const getter = {
+        ok: 1,
+        get bad(): never {
+          throw new Error(`boom ${WALLET}`)
+        },
+      }
+      const trap = new Proxy(
+        {},
+        {
+          ownKeys() {
+            throw new Error(`trap ${WALLET}`)
+          },
+        },
+      )
+      expect(() => log.warn('getter', getter, { inner: trap })).not.toThrow()
+      const out = written(spy)
+      expect(out).toContain('[unreadable]')
+      expect(out).toContain('"ok":1')
+      expect(out).not.toContain(WALLET)
+    } finally {
+      spy.mockRestore()
+    }
+  })
 })
