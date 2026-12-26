@@ -64,6 +64,7 @@ import {
 } from '../lib/uniswapV4Executor'
 import { firstZodIssueAsError } from './schemas/common'
 import {
+  swapQuoteExactOutQuerySchema,
   swapQuoteQuerySchema,
   type SwapQuoteInput,
 } from './schemas/swap'
@@ -82,11 +83,11 @@ interface ValidatedInput extends SwapQuoteInput {
   toChainId: number
 }
 
-function validate(req: Request): { ok: true; input: ValidatedInput } | { ok: false; error: string } {
+function validate(query: unknown): { ok: true; input: ValidatedInput } | { ok: false; error: string } {
   // zod strict() rejects unknown query params. Convert "Unrecognized key"
   // issues to the canonical "unknown param" message so the response shape
   // matches the pre-zod behaviour (no echo of param name).
-  const parsed = swapQuoteQuerySchema.safeParse(req.query)
+  const parsed = swapQuoteQuerySchema.safeParse(query)
   if (!parsed.success) {
     const firstIssue = parsed.error.issues[0]
     if (firstIssue?.code === 'unrecognized_keys') {
@@ -120,6 +121,15 @@ function resolveCollectFeesFromEnv(): SquidCollectFees | undefined {
   }
 }
 
+// Minimum the user receives (after slippage and our fee), keyed by the
+// quote's unvalidatedSwapTransaction object. Chain mode echoes it as
+// details.guaranteedBuyAmount; exact-out sizing reads it from there.
+const guaranteedOut = new WeakMap<object, bigint>()
+
+function noteGuaranteed(swapTx: object, minOut: bigint): void {
+  guaranteedOut.set(swapTx, minOut)
+}
+
 function swapChainEnabled(): boolean {
   return process.env.SWAP_CHAIN_ENABLED === 'true'
 }
@@ -129,6 +139,9 @@ class SwapTargetNotAllowedError extends Error {
     super(`swap target not allowed for ${provider}`)
   }
 }
+
+// Thrown when a pinned quote skips Squid; not an upstream failure.
+class SquidSkippedError extends Error {}
 
 const METRIC_ROUTE: Readonly<Record<SwapProvider, string>> = {
   squid: 'squid',
@@ -158,6 +171,7 @@ function withChainDetails(
     unvalidatedSwapTransaction: { appFeePercentageIncludedInPrice?: string }
     details: Record<string, unknown>
   }
+  const guaranteed = guaranteedOut.get(p.unvalidatedSwapTransaction)
   const percentage = p.unvalidatedSwapTransaction.appFeePercentageIncludedInPrice ?? '0'
   const charged = Number(percentage) > 0 && collectFees !== undefined
   const chargedAs = p.details.swapProvider === 'mento' ? 'separate_call' : 'in_swap'
@@ -168,6 +182,7 @@ function withChainDetails(
       sellToken: input.sellToken,
       buyToken: input.buyToken,
       userAddress: input.userAddress,
+      guaranteedBuyAmount: guaranteed === undefined ? null : guaranteed.toString(),
       fee: {
         percentage: charged ? percentage : '0',
         collection: charged ? chargedAs : 'none',
@@ -248,6 +263,7 @@ function shapeResponse(
   // holds for same-decimal pairs and breaks by 10^(sellDec - buyDec)
   // on cross-decimal pairs. Wallet-side approve() should size on this
   // field.
+  if (toAmountMin && /^\d+$/.test(toAmountMin)) noteGuaranteed(swapTx, BigInt(toAmountMin))
   return {
     unvalidatedSwapTransaction: swapTx,
     details: {
@@ -474,7 +490,8 @@ async function shapeUniswapV4Response(input: {
       sellAmountBn,
     )
 
-    return {
+    noteGuaranteed(swapTx, minBuyAmount)
+  return {
       unvalidatedSwapTransaction: swapTx,
       details: {
         swapProvider: 'uniswap-v4',
@@ -515,6 +532,7 @@ async function shapeUniswapV4Response(input: {
   // -----------------------------------------------------------------
   // Non-delegated branch: Permit2 signature + /api/swap/build-tx flow.
   // -----------------------------------------------------------------
+  noteGuaranteed(swapTx, minBuyAmount)
   return {
     unvalidatedSwapTransaction: swapTx,
     details: {
@@ -665,6 +683,7 @@ async function shapeUniswapV3Response(input: {
     ]
   }
 
+  noteGuaranteed(swapTx, minBuyAmount)
   return { unvalidatedSwapTransaction: swapTx, details }
 }
 
@@ -785,6 +804,7 @@ async function shapeMentoResponse(input: {
     ]
   }
 
+  noteGuaranteed(swapTx, minOut)
   return { unvalidatedSwapTransaction: swapTx, details }
 }
 
@@ -891,6 +911,7 @@ async function shapeMixedResponse(input: {
     swapTx.appFeePercentageIncludedInPrice = (feeBips / 100).toString()
   }
 
+  noteGuaranteed(swapTx, minBuyAmount)
   return {
     unvalidatedSwapTransaction: swapTx,
     details: {
@@ -919,17 +940,28 @@ async function shapeMixedResponse(input: {
   }
 }
 
-router.get('/api/swap/quote', async (req: Request, res: Response) => {
+interface QuoteOutcome {
+  status: number
+  body: unknown
+  retryAfter?: string
+}
+
+async function runQuote(
+  query: Record<string, string>,
+  opts: { emitEvents?: boolean; only?: SwapProvider } = {},
+): Promise<QuoteOutcome> {
+  const emitEvents = opts.emitEvents !== false
+  const allows = (provider: SwapProvider): boolean => !opts.only || opts.only === provider
   // Read process.env directly (rather than via the zod-frozen env proxy) so
   // tests can flip the value at runtime; zod already validated at boot.
   const integratorId = process.env.SQUID_INTEGRATOR_ID
   if (!integratorId) {
-    return res.status(503).json({ error: 'squid integrator id not configured' })
+    return { status: 503, body: { error: 'squid integrator id not configured' } }
   }
 
-  const v = validate(req)
+  const v = validate(query)
   if (!v.ok) {
-    return res.status(400).json({ error: v.error })
+    return { status: 400, body: { error: v.error } }
   }
   const { input } = v
 
@@ -943,8 +975,8 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
   // Two suffixes keep the two states in separate cache buckets.
   const feesOn = process.env.ENABLE_SQUID_INTEGRATOR_FEES === 'true'
   const chainOn = swapChainEnabled()
-  const cacheKey = buildCacheKey('squid', req.path, {
-    ...(req.query as Record<string, string>),
+  const cacheKey = buildCacheKey('squid', '/api/swap/quote', {
+    ...query,
     _fees: feesOn ? '1' : '0',
     ...(chainOn ? { _chain: '1' } : {}),
   })
@@ -961,7 +993,7 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
       // volume (understated by the cache-hit ratio, ~30s TTL). The
       // `cached: 'true'` metadata field lets the Statsig console
       // segment fresh vs cached volume.
-      logStatsigEvent({
+      if (emitEvents) logStatsigEvent({
         walletAddress: input.userAddress,
         event: 'swap_quote_returned',
         value: cachedPayload.unvalidatedSwapTransaction?.buyAmount ?? '0',
@@ -976,7 +1008,7 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
           cached: 'true',
         },
       })
-      return res.json(cachedPayload)
+      return { status: 200, body: cachedPayload }
     }
   } catch (err) {
     log.warn('redis read failed:', err instanceof Error ? err.message : err)
@@ -1013,6 +1045,7 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
     : null
 
   try {
+    if (!allows('squid')) throw new SquidSkippedError()
     const upstream = await squidRoute(
       {
         fromAddress: input.userAddress,
@@ -1036,18 +1069,16 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
       ? await uniswapQuotePromise
       : null
 
-    // Fase 2 decision: when the executor flag is active AND Uniswap has a
-    // valid quote AND (Squid failed to price OR Uniswap gave more output),
-    // reshape the response to route through Uniswap. Otherwise fall through
-    // to the Squid payload as before.
+    // Squid serves whenever it prices the route; Uniswap V4 only when it
+    // does not. No price comparison: V4's amountOut is before our fee while
+    // Squid's toAmount is after it, so comparing them favours V4.
     const squidToAmount = upstream.route?.estimate?.toAmount
     const shouldRouteUniswap =
       uniswapExecuteActive &&
       uniswapResultForDecision !== null &&
       !(uniswapResultForDecision instanceof Error) &&
       uniswapDirection !== null &&
-      (!squidToAmount ||
-        BigInt(uniswapResultForDecision.amountOut) > BigInt(squidToAmount))
+      !squidToAmount
 
     const providerPayload = shouldRouteUniswap
       ? await shapeUniswapV4Response({
@@ -1166,7 +1197,7 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
       log.warn('redis write failed:', err instanceof Error ? err.message : err)
     }
 
-    logStatsigEvent({
+    if (emitEvents) logStatsigEvent({
       walletAddress: input.userAddress,
       event: 'swap_quote_returned',
       value: upstream.route?.estimate?.toAmount ?? '0',
@@ -1182,10 +1213,12 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
       },
     })
 
-    res.json(payload)
+    return { status: 200, body: payload }
   } catch (err) {
     if (err instanceof SwapTargetNotAllowedError) {
       reportTargetNotAllowed(err.provider)
+    } else if (err instanceof SquidSkippedError) {
+      // pinned to another provider
     } else {
       log.warn('squid upstream error:', err instanceof Error ? err.message : err)
       reportUpstreamFailure({
@@ -1226,6 +1259,7 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
     // primary user-benefit of the executor: weekend swaps stop 502ing.
     if (
       uniswapExecuteActive &&
+      allows('uniswap-v4') &&
       uniswapResultOnSquidFail !== null &&
       !(uniswapResultOnSquidFail instanceof Error) &&
       uniswapDirection !== null
@@ -1244,11 +1278,11 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
       })
       if (!chainOn) {
         swapQuoteRouteTotal.inc({ route: 'uniswap_v4', outcome: 'fallback' })
-        return res.json(payload)
+        return { status: 200, body: payload }
       }
       if (quoteTargetsAllowed('uniswap-v4', payload, input.sellToken)) {
         swapQuoteRouteTotal.inc({ route: 'uniswap_v4', outcome: 'fallback' })
-        return res.json(withChainDetails(payload, input, collectFees))
+        return { status: 200, body: withChainDetails(payload, input, collectFees) }
       }
       reportTargetNotAllowed('uniswap-v4')
     }
@@ -1258,6 +1292,7 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
 
     const v3Eligible =
       chainOn &&
+      allows('uniswap-v3') &&
       !input.sellIsNative &&
       !input.buyIsNative &&
       input.sellNetworkId === input.buyNetworkId &&
@@ -1284,7 +1319,7 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
           : null
         if (v3Payload && quoteTargetsAllowed('uniswap-v3', v3Payload, input.sellToken)) {
           swapQuoteRouteTotal.inc({ route: 'uniswap_v3', outcome: 'fallback' })
-          return res.json(withChainDetails(v3Payload, input, collectFees))
+          return { status: 200, body: withChainDetails(v3Payload, input, collectFees) }
         }
         if (v3Payload) reportTargetNotAllowed('uniswap-v3')
       } catch (v3Err) {
@@ -1294,6 +1329,7 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
 
     const mixedRoute =
       chainOn &&
+      allows('uniswap-v4') &&
       !input.sellIsNative &&
       !input.buyIsNative &&
       input.sellNetworkId === input.buyNetworkId &&
@@ -1318,7 +1354,7 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
           : null
         if (mixedPayload && quoteTargetsAllowed('uniswap-v4', mixedPayload, input.sellToken)) {
           swapQuoteRouteTotal.inc({ route: 'uniswap_v4_v3', outcome: 'fallback' })
-          return res.json(withChainDetails(mixedPayload, input, collectFees))
+          return { status: 200, body: withChainDetails(mixedPayload, input, collectFees) }
         }
         if (mixedPayload) reportTargetNotAllowed('uniswap-v4')
       } catch (mixedErr) {
@@ -1331,6 +1367,7 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
 
     const mentoRoute =
       chainOn &&
+      allows('mento') &&
       !input.sellIsNative &&
       !input.buyIsNative &&
       input.sellNetworkId === input.buyNetworkId &&
@@ -1360,7 +1397,7 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
           )
         ) {
           swapQuoteRouteTotal.inc({ route: 'mento', outcome: 'fallback' })
-          return res.json(withChainDetails(mentoPayload, input, collectFees))
+          return { status: 200, body: withChainDetails(mentoPayload, input, collectFees) }
         }
         if (mentoPayload) reportTargetNotAllowed('mento')
       } catch (mentoErr) {
@@ -1397,11 +1434,134 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
       buyToken: input.buyToken,
       providersTried: chainOn ? providersTried : null,
     })
-    if (errorEnvelope.retryAfterSeconds) {
-      res.setHeader('Retry-After', String(errorEnvelope.retryAfterSeconds))
+    return {
+      status: errorEnvelope.httpStatus,
+      body: errorEnvelope.body,
+      retryAfter: errorEnvelope.retryAfterSeconds
+        ? String(errorEnvelope.retryAfterSeconds)
+        : undefined,
     }
-    return res.status(errorEnvelope.httpStatus).json(errorEnvelope.body)
   }
+}
+
+const EXACT_OUT_MAX_ATTEMPTS = 4
+// Headroom on each re-size so a quote that moves a little between attempts
+// still covers the target.
+const EXACT_OUT_PAD_BPS = 20n
+
+function exactOutNotCovered(): QuoteOutcome {
+  return {
+    status: 502,
+    body: {
+      error: 'exact_out_not_covered',
+      message: 'could not size sellAmount to guarantee the requested buyAmount',
+      code: 'swap_unavailable',
+    },
+  }
+}
+
+function readBuyAmount(body: unknown): bigint | null {
+  const v = (body as { unvalidatedSwapTransaction?: { buyAmount?: unknown } })
+    .unvalidatedSwapTransaction?.buyAmount
+  return typeof v === 'string' && /^\d+$/.test(v) ? BigInt(v) : null
+}
+
+function readGuaranteedBuyAmount(body: unknown): bigint | null {
+  const v = (body as { details?: { guaranteedBuyAmount?: unknown } }).details
+    ?.guaranteedBuyAmount
+  return typeof v === 'string' && /^\d+$/.test(v) ? BigInt(v) : null
+}
+
+// Exact output (chain mode only): estimate the sell side from the reverse
+// quote, then re-quote exact-in until the guaranteed output covers
+// buyAmount. Fails closed when it can't be covered.
+async function runExactOutQuote(query: Record<string, string>): Promise<QuoteOutcome> {
+  if (query.sellAmount !== undefined) {
+    return { status: 400, body: { error: 'use sellAmount or buyAmount, not both' } }
+  }
+  if (!swapChainEnabled()) {
+    return { status: 400, body: { error: 'buyAmount not supported' } }
+  }
+  const parsed = swapQuoteExactOutQuerySchema.safeParse(query)
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0]
+    if (firstIssue?.code === 'unrecognized_keys') {
+      return { status: 400, body: { error: 'unknown param' } }
+    }
+    return { status: 400, body: { error: firstZodIssueAsError(parsed.error) } }
+  }
+  const target = BigInt(parsed.data.buyAmount)
+  const { buyAmount, ...rest } = query
+
+  const reverse = await runQuote(
+    {
+      ...rest,
+      sellToken: query.buyToken!,
+      buyToken: query.sellToken!,
+      sellIsNative: query.buyIsNative!,
+      buyIsNative: query.sellIsNative!,
+      sellNetworkId: query.buyNetworkId!,
+      buyNetworkId: query.sellNetworkId!,
+      sellAmount: buyAmount!,
+      quoteOnly: 'true',
+    },
+    { emitEvents: false },
+  )
+  if (reverse.status !== 200) return reverse
+  const estimate = readBuyAmount(reverse.body)
+  if (estimate === null || estimate === 0n) return exactOutNotCovered()
+
+  const slippageBps = BigInt(Math.max(0, Math.round(parsed.data.slippagePercentage * 100)))
+  const feeBips = BigInt(readIntegratorFee()?.bips ?? 0)
+  let sell = (estimate * (10000n + slippageBps + feeBips + EXACT_OUT_PAD_BPS)) / 10000n + 1n
+
+  // Re-quotes stay on the provider that answered first, so one request
+  // never walks the whole chain more than once.
+  let pinned: SwapProvider | undefined
+  for (let attempt = 0; attempt < EXACT_OUT_MAX_ATTEMPTS; attempt++) {
+    const out = await runQuote(
+      { ...rest, sellAmount: sell.toString() },
+      { emitEvents: false, only: pinned },
+    )
+    if (out.status !== 200) return out
+    const guaranteed = readGuaranteedBuyAmount(out.body)
+    if (guaranteed === null || guaranteed === 0n) return exactOutNotCovered()
+    const body = out.body as {
+      unvalidatedSwapTransaction?: { buyAmount?: string }
+      details?: Record<string, unknown>
+    }
+    pinned ??= body.details?.swapProvider as SwapProvider | undefined
+    if (guaranteed >= target) {
+      logStatsigEvent({
+        walletAddress: parsed.data.userAddress,
+        event: 'swap_quote_returned',
+        value: body.unvalidatedSwapTransaction?.buyAmount ?? '0',
+        metadata: {
+          provider: pinned ?? 'unknown',
+          sellToken: parsed.data.sellToken,
+          buyToken: parsed.data.buyToken,
+          sellAmount: sell.toString(),
+          quoteOnly: parsed.data.quoteOnly,
+          cached: 'false',
+          exactOut: 'true',
+        },
+      })
+      return {
+        status: 200,
+        body: { ...body, details: { ...body.details, requestedBuyAmount: target.toString() } },
+      }
+    }
+    sell = (sell * target * (10000n + EXACT_OUT_PAD_BPS)) / (guaranteed * 10000n) + 1n
+  }
+  return exactOutNotCovered()
+}
+
+router.get('/api/swap/quote', async (req: Request, res: Response) => {
+  const query = req.query as Record<string, string>
+  const outcome =
+    query.buyAmount !== undefined ? await runExactOutQuote(query) : await runQuote(query)
+  if (outcome.retryAfter) res.setHeader('Retry-After', outcome.retryAfter)
+  return res.status(outcome.status).json(outcome.body)
 })
 
 // Enriched-error envelope builder. Pure function so it can be unit tested

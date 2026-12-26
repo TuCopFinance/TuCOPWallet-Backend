@@ -48,6 +48,18 @@ export const swapQuoteQuerySchema = z
 
 export type SwapQuoteInput = z.infer<typeof swapQuoteQuerySchema>
 
+// Exact output: the wallet names the amount it must receive and the backend
+// sizes sellAmount. Same params otherwise.
+export const swapQuoteExactOutQuerySchema = swapQuoteQuerySchema
+  .omit({ sellAmount: true })
+  .extend({
+    buyAmount: z
+      .string()
+      .regex(/^[1-9]\d*$/, { message: 'invalid buyAmount' })
+      .max(MAX_SELL_AMOUNT_DIGITS, { message: 'invalid buyAmount' }),
+  })
+  .strict()
+
 // ----------------------------------------------------------------------------
 // POST /api/swap/build-tx (Fase 2 Uniswap V4 executor)
 // ----------------------------------------------------------------------------
