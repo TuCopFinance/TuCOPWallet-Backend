@@ -50,7 +50,11 @@ export const RELEASED_STATUSES: ReadonlyArray<string> = [
   'canceled',
   'refunded',
 ]
-export const COMPLETED_STATUSES: ReadonlyArray<string> = ['COMPLETED', 'completed', 'received']
+export const COMPLETED_STATUSES: ReadonlyArray<string> = ['COMPLETED', 'completed']
+// A Direct deposit is charged when the payment is received, and the USDC is
+// delivered later (completed). Received already holds no open slot, but only
+// a delivered one proves a wallet or counts toward a level.
+const SETTLED_STATUSES: ReadonlyArray<string> = [...COMPLETED_STATUSES, 'received']
 // A reservation older than this was left behind by a request that never
 // finished (process restart mid-call) and stops counting.
 const STALE_RESERVATION_MS = 10 * 60 * 1000
@@ -200,7 +204,7 @@ export async function loadUsage(
       day,
       month,
       RELEASED_STATUSES,
-      COMPLETED_STATUSES,
+      SETTLED_STATUSES,
       staleBefore,
       unconfirmedBefore,
       lateProofAfter,
@@ -940,17 +944,21 @@ async function recordStatusIncident(db: Queryable, change: StatusChange): Promis
 
 // Webhooks can arrive out of order; an older status never overwrites a newer.
 // One that arrives before the operation is recorded is parked, not dropped.
+// Any status can follow any other, a final one included: upstream reopens
+// orders. A notice with the same status again carries a corrected amount.
 export async function updateOperationStatus(
   db: Queryable,
   operationId: string,
   status: string,
   at: Date,
+  amountUnits: bigint | null = null,
 ): Promise<StatusChange | null> {
   const { rows } = await db.query<{ client_key: string; service: Service }>(
-    `UPDATE ramp_client_operations SET status = $2, status_at = $3
+    `UPDATE ramp_client_operations SET status = $2, status_at = $3,
+            amount_units = coalesce($4::numeric, amount_units)
       WHERE operation_id = $1 AND (status_at IS NULL OR status_at <= $3)
       RETURNING client_key, service`,
-    [operationId, status, at],
+    [operationId, status, at, amountUnits === null ? null : amountUnits.toString()],
   )
   const row = rows[0]
   if (row) {
