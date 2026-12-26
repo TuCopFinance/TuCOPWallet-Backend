@@ -135,7 +135,7 @@ function noteGuaranteed(swapTx: object, minOut: bigint): void {
 function hasNoTransaction(payload: unknown): boolean {
   const p = payload as {
     unvalidatedSwapTransaction?: { to?: unknown; allowanceTarget?: unknown; data?: unknown }
-    details?: { batchCalls?: unknown }
+    details?: { batchCalls?: unknown; permit2?: unknown }
   }
   const tx = p.unvalidatedSwapTransaction
   return (
@@ -143,7 +143,8 @@ function hasNoTransaction(payload: unknown): boolean {
     !tx.to &&
     !tx.allowanceTarget &&
     (tx.data === undefined || tx.data === '' || tx.data === '0x') &&
-    p.details?.batchCalls === undefined
+    p.details?.batchCalls == null &&
+    p.details?.permit2 == null
   )
 }
 
@@ -1111,6 +1112,7 @@ async function runQuote(
       BigInt(squidToAmount) > 0n
     const shouldRouteUniswap =
       uniswapExecuteActive &&
+      allows('uniswap-v4') &&
       uniswapResultForDecision !== null &&
       !(uniswapResultForDecision instanceof Error) &&
       uniswapDirection !== null &&
