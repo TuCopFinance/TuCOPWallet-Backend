@@ -72,6 +72,31 @@ suite('late proof on an expired purchase', () => {
     expect((await loadUsage(pool, 'doc:l5', 'p2p_offramp', at(60))).month).toBe(0n)
   })
 
+  it('takes a corrected amount sent with the same status, once', async () => {
+    await order('doc:c1', 'c1')
+    await updateOperationStatus(pool, 'c1', 'AWAITING_REVIEW', at(10), 100000n)
+    await updateOperationStatus(pool, 'c1', 'AWAITING_REVIEW', at(20), 80000n)
+    const usage = await loadUsage(pool, 'doc:c1', 'p2p_onramp', at(30))
+    expect(usage.month).toBe(80000n)
+    await updateOperationStatus(pool, 'c1', 'AWAITING_REVIEW', at(15), 120000n)
+    expect((await loadUsage(pool, 'doc:c1', 'p2p_onramp', at(30))).month).toBe(80000n)
+  })
+
+  it('keeps the amount when a notice carries none', async () => {
+    await order('doc:c2', 'c2')
+    await updateOperationStatus(pool, 'c2', 'AWAITING_REVIEW', at(10))
+    expect((await loadUsage(pool, 'doc:c2', 'p2p_onramp', at(30))).month).toBe(100000n)
+  })
+
+  it('follows a completed order that upstream reopens and closes again', async () => {
+    await order('doc:c3', 'c3')
+    await updateOperationStatus(pool, 'c3', 'COMPLETED', at(10))
+    await updateOperationStatus(pool, 'c3', 'CANCELLED', at(20))
+    expect((await loadUsage(pool, 'doc:c3', 'p2p_onramp', at(30))).month).toBe(0n)
+    await updateOperationStatus(pool, 'c3', 'COMPLETED', at(40), 90000n)
+    expect((await loadUsage(pool, 'doc:c3', 'p2p_onramp', at(50))).month).toBe(90000n)
+  })
+
   it('still frees a cancelled purchase at once', async () => {
     await order('doc:l6', 'l6')
     await updateOperationStatus(pool, 'l6', 'CANCELLED', at(30))

@@ -405,6 +405,35 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((r) => setTimeout(r, ms))
 }
 
+const TIP_RETRY_DELAYS_MS: readonly number[] = [2_000, 10_000, 30_000]
+
+// A row whose /watch never got past the tip read keeps cursor NULL; after
+// this long nothing is running for it, so the boot sweep takes it.
+const STUCK_INIT_AGE_SECONDS = 300
+
+async function getTipWithRetry(
+  executor: FallbackExecutor,
+  delaysMs: readonly number[],
+  address: string,
+): Promise<bigint | null> {
+  let attempt = 0
+  for (;;) {
+    try {
+      return await rpcGetBlockNumber(executor)
+    } catch (err) {
+      const wait = delaysMs[attempt]
+      attempt += 1
+      if (wait === undefined) {
+        log.error(
+          `failed to get tip for initial backfill of ${hashWalletAddress(address)} after ${attempt} attempts: ${err instanceof Error ? err.message : String(err)}`,
+        )
+        return null
+      }
+      await sleep(wait)
+    }
+  }
+}
+
 async function refreshBlocksRemainingGauge(db: Pool): Promise<void> {
   try {
     const { rows } = await db.query<{ remaining: string | null }>(
@@ -431,6 +460,7 @@ export interface RunBackfillOptions {
   // walletCreatedAtIso via `walletCreatedAtToFromBlock`. Cap enforced
   // internally via SAFETY_MAX_BACKFILL_BLOCKS.
   walletCreatedAtIso?: string
+  tipRetryDelaysMsOverride?: readonly number[]
 }
 
 // Celo L2 migration (block 31056500, ~2025-03-26). Pre-migration blocks
@@ -519,15 +549,12 @@ export async function runBackfillLoopForAddress(
   const depth = BigInt(options.depthBlocksOverride ?? env.TX_INDEXER_BACKFILL_BLOCKS)
 
   // Initialize window if this is the first attempt for the address.
-  let tip: bigint
-  try {
-    tip = await rpcGetBlockNumber(executor)
-  } catch (err) {
-    log.error(
-      `failed to get tip for initial backfill of ${hashWalletAddress(userLower)}: ${err instanceof Error ? err.message : String(err)}`,
-    )
-    return
-  }
+  const tip = await getTipWithRetry(
+    executor,
+    options.tipRetryDelaysMsOverride ?? TIP_RETRY_DELAYS_MS,
+    userLower,
+  )
+  if (tip == null) return
   const window = await initializeBackfillWindowIfNeeded(
     db,
     userLower,
@@ -671,9 +698,10 @@ export function triggerBackfill(
 }
 
 // Boot-time resume. Called from server.ts after startIndexer(). Picks up
-// every row where backfill_completed_at IS NULL AND backfill_cursor_block IS
-// NOT NULL and re-launches the loop. Guards against redeploys / restarts
-// killing multi-hour backfills.
+// every unfinished row that either has a window, or was started long enough
+// ago that its window should exist by now (the tip read failed before the
+// window was written). Guards against redeploys / restarts killing
+// multi-hour backfills.
 export async function resumePendingBackfills(
   db: Pool,
   options: RunBackfillOptions = {},
@@ -685,8 +713,15 @@ export async function resumePendingBackfills(
   const { rows } = await db.query<{ address: string }>(
     `SELECT address FROM watched_address
       WHERE backfill_completed_at IS NULL
-        AND backfill_cursor_block IS NOT NULL
-        AND backfill_end_block IS NOT NULL`,
+        AND (
+          (backfill_cursor_block IS NOT NULL AND backfill_end_block IS NOT NULL)
+          OR (
+            backfill_cursor_block IS NULL
+            AND backfill_started_at IS NOT NULL
+            AND backfill_started_at < now() - make_interval(secs => $1)
+          )
+        )`,
+    [STUCK_INIT_AGE_SECONDS],
   )
   let started = 0
   for (const r of rows) {
