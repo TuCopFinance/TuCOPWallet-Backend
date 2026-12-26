@@ -1,5 +1,11 @@
 import request from 'supertest'
 import { app } from '../app'
+import { swapQuoteRouteTotal } from '../lib/metrics'
+
+async function routeCount(route: string, outcome: string): Promise<number> {
+  const metric = await swapQuoteRouteTotal.get()
+  return metric.values.find((v) => v.labels.route === route && v.labels.outcome === outcome)?.value ?? 0
+}
 
 const mockRedisGet = jest.fn()
 const mockRedisSet = jest.fn()
@@ -506,6 +512,25 @@ describe('GET /api/swap/quote', () => {
       })
     })
 
+    it.each([
+      ['missing', undefined],
+      ['out of range', '6'],
+    ])('flag ON with the address set but the percentage %s: no fee requested or shown', async (_label, pct) => {
+      process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
+      process.env.SQUID_INTEGRATOR_FEE_ADDRESS = FEE_ADDRESS
+      if (pct !== undefined) process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = pct
+      fetchSpy.mockResolvedValueOnce(squidResponse())
+
+      const res = await request(app).get('/api/swap/quote?' + paramsTo())
+
+      expect(res.status).toBe(200)
+      expect(res.body.unvalidatedSwapTransaction).not.toHaveProperty(
+        'appFeePercentageIncludedInPrice',
+      )
+      const body = JSON.parse(fetchSpy.mock.calls[0]?.[1]?.body as string)
+      expect(body).not.toHaveProperty('collectFees')
+    })
+
     it('flag ON but Squid did NOT echo appFeePercentageIncludedInPrice: falls back to requested percentage', async () => {
       // Squid may omit the echo field for routes that could not honor the
       // integrator fee (e.g. an intermediate hop that does not support it).
@@ -752,9 +777,11 @@ describe('GET /api/swap/quote', () => {
         squidResponse({ toAmount: '5000000000000000000000' }),
       )
 
+      const before = await routeCount('uniswap_v4', 'ok')
       const res = await request(app).get('/api/swap/quote?' + usdtCopmParams())
 
       expect(res.status).toBe(200)
+      expect(await routeCount('uniswap_v4', 'ok')).toBe(before + 1)
       expect(res.body.details.swapProvider).toBe('uniswap-v4')
       expect(res.body.details.worstCaseSellAmount).toBe('2000000')
       expect(res.body.unvalidatedSwapTransaction.data).toBe('0x')
@@ -819,9 +846,11 @@ describe('GET /api/swap/quote', () => {
         squidResponse({ toAmount: '5000000000000000000000' }),
       )
 
+      const before = await routeCount('squid', 'ok')
       const res = await request(app).get('/api/swap/quote?' + usdtCopmParams())
 
       expect(res.status).toBe(200)
+      expect(await routeCount('squid', 'ok')).toBe(before + 1)
       expect(res.body.details.swapProvider).toBe('squid')
     })
 
@@ -834,10 +863,27 @@ describe('GET /api/swap/quote', () => {
       })
       fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
 
+      const before = await routeCount('uniswap_v4', 'fallback')
       const res = await request(app).get('/api/swap/quote?' + usdtCopmParams())
 
       expect(res.status).toBe(200)
+      expect(await routeCount('uniswap_v4', 'fallback')).toBe(before + 1)
       expect(res.body.details.swapProvider).toBe('uniswap-v4')
+    })
+
+    it('active flag ON + Squid 502 + Uniswap fails: counts both routes as errors', async () => {
+      process.env.SWAP_FALLBACK_UNISWAP_V4_ENABLED = 'true'
+      process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE = 'true'
+      mockGetUniswapV4Quote.mockRejectedValueOnce(new Error('quoter down'))
+      fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+
+      const squidBefore = await routeCount('squid', 'error')
+      const v4Before = await routeCount('uniswap_v4', 'error')
+      const res = await request(app).get('/api/swap/quote?' + usdtCopmParams())
+
+      expect(res.status).toBeGreaterThanOrEqual(500)
+      expect(await routeCount('squid', 'error')).toBe(squidBefore + 1)
+      expect(await routeCount('uniswap_v4', 'error')).toBe(v4Before + 1)
     })
 
     it('active flag OFF (shadow ON): even if Uniswap wins, returns Squid', async () => {

@@ -168,6 +168,16 @@ export const celoRpcEndpointUsedTotal = new Counter({
   registers: [metricsRegistry],
 })
 
+// Which route served a swap quote. route: squid|uniswap_v4. outcome: ok
+// (served), fallback (uniswap_v4 served after squid failed), error (no quote
+// from that route). Cached answers are not counted.
+export const swapQuoteRouteTotal = new Counter({
+  name: 'swap_quote_route_total',
+  help: 'Swap quotes by serving route and outcome',
+  labelNames: ['route', 'outcome'],
+  registers: [metricsRegistry],
+})
+
 // Squid upstream outcomes. Labels: outcome (ok|429|5xx|breaker_open|
 // timeout|other). Grafana alert when 5xx or breaker_open rate exceeds
 // baseline.
