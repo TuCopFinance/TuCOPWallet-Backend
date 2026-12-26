@@ -318,7 +318,7 @@ describe('buildWithdrawTxs', () => {
 
   it('throws POSITION_ALREADY_CLOSED when on-chain closed flag is true', async () => {
     const rpc = buildWithdrawRpc({ closed: true })
-    const { db } = buildDb([{ position_id: '42' }])
+    const { db, queries } = buildDb([{ position_id: '42' }])
     await expect(
       buildWithdrawTxs({
         address: USER,
@@ -327,6 +327,23 @@ describe('buildWithdrawTxs', () => {
         db,
       }),
     ).rejects.toThrow('POSITION_ALREADY_CLOSED')
+    const heal = queries.find((q) => q.sql.startsWith('UPDATE neeru_positions SET closed = TRUE'))
+    expect(heal?.params).toEqual(['42'])
+  })
+
+  it('still answers POSITION_ALREADY_CLOSED when marking the row closed fails', async () => {
+    const rpc = buildWithdrawRpc({ closed: true })
+    let calls = 0
+    const db = {
+      query: async () => {
+        calls += 1
+        if (calls > 1) throw new Error('db down')
+        return { rows: [{ position_id: '42' }], rowCount: 1 }
+      },
+    } as never
+    await expect(buildWithdrawTxs({ address: USER, positionId: '42', rpc, db })).rejects.toThrow(
+      'POSITION_ALREADY_CLOSED',
+    )
   })
 
   it('rejects a non-numeric positionId', async () => {
