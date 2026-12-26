@@ -54,6 +54,7 @@ function orderEnvelope(
     kind: string
     status: string
     updated_at: string
+    gross_amount_cop: unknown
   }> = {},
 ): string {
   return JSON.stringify({
@@ -69,6 +70,7 @@ function orderEnvelope(
       tx_hash: null,
       refund_tx_hash: null,
       updated_at: overrides.updated_at ?? '2026-11-07T05:00:00.000Z',
+      ...('gross_amount_cop' in overrides ? { gross_amount_cop: overrides.gross_amount_cop } : {}),
     },
   })
 }
@@ -487,7 +489,21 @@ describe('POST /api/tucopramp/webhooks/p2p client limits accounting', () => {
       '8f14e45f-ceea-467a-9f0b-6c3a1f2d4e55',
       'COMPLETED',
       new Date('2026-11-07T05:00:00.000Z'),
+      null,
     )
+  })
+
+  it.each([
+    [250000, 250000n],
+    [250000.4, 250001n],
+    ['250000', null],
+    [0, null],
+    [-5, null],
+    [null, null],
+  ])('passes the order amount %p on as %p', async (gross, units) => {
+    const body = orderEnvelope({ status: 'AWAITING_REVIEW', gross_amount_cop: gross })
+    await post(body, signedHeaders(body))
+    expect(mockUpdateOperationStatus.mock.calls[0]![4]).toBe(units)
   })
 
   it('stores the receipt and moves the status in one transaction', async () => {

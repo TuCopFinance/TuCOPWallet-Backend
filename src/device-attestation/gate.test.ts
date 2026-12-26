@@ -222,6 +222,7 @@ describe('opening a device session', () => {
     const { body } = await request(app).post('/api/tucopramp/device/challenge')
     const res = await openSession(body.challenge)
     expect([res.status, res.body.code]).toEqual([503, 'device_check_unavailable'])
+    expect(res.headers['retry-after']).toBe('600')
   })
 
   it('says it is not needed while off or without a secret', async () => {
@@ -379,6 +380,7 @@ describe('binding a session to a party', () => {
     setEnv({ DEVICE_ATTESTATION_MODE: 'enforce' })
     const res = await direct(session(), 'tps_a')
     expect([res.status, res.body.code]).toEqual([503, 'device_check_unavailable'])
+    expect(res.headers['retry-after']).toBe('600')
   })
 
   it('notes a party whose wallets do not include the session wallet, without refusing', async () => {

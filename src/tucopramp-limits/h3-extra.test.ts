@@ -66,6 +66,21 @@ suite('H3 parked statuses', () => {
     expect(s.services.p2p_onramp?.open_operations?.current).toBe(0)
   })
 
+  it('a corrected amount parked before confirm replaces the confirmed amount', async () => {
+    const key = 'doc:h3amt'
+    await updateOperationStatus(pool, 'ord_amt', 'PENDING_PAYMENT', at(2), 250_000n)
+    await updateOperationStatus(pool, 'ord_amt', 'PAID', at(3))
+    const held = await reserve(pool, key, 'p2p_onramp', 400_000n, NOW)
+    if (!held.ok) throw new Error('reserve failed')
+    await confirm(pool, held.reservationId, 'ord_amt', 400_000n, 'CREATED', at(1))
+    const { rows } = await pool.query(
+      'SELECT status, amount_units::text AS amount FROM ramp_client_operations WHERE operation_id = $1',
+      ['ord_amt'],
+    )
+    expect(rows[0]).toEqual({ status: 'PAID', amount: '250000' })
+    expect(await parked()).toBe(0)
+  })
+
   it('a parked status older than the confirmed one does not win, and is cleared', async () => {
     const key = 'doc:h3b'
     await updateOperationStatus(pool, 'ord_b', 'PENDING_PAYMENT', at(1))
