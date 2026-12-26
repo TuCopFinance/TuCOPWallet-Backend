@@ -1,3 +1,4 @@
+import { MENTO_ROUTER_ADDRESS } from './mento'
 import { V3_SWAP_ROUTER_02_ADDRESS } from './uniswapV3'
 import { PERMIT2_ADDRESS, UNIVERSAL_ROUTER_ADDRESS } from './uniswapV4Executor'
 
@@ -13,7 +14,7 @@ const ALLOWED_TARGETS: Readonly<Record<SwapProvider, ReadonlySet<string>>> = {
     PERMIT2_ADDRESS.toLowerCase(),
   ]),
   'uniswap-v3': new Set([V3_SWAP_ROUTER_02_ADDRESS.toLowerCase()]),
-  mento: new Set(),
+  mento: new Set([MENTO_ROUTER_ADDRESS.toLowerCase()]),
 }
 
 interface QuotePayloadShape {
@@ -22,19 +23,22 @@ interface QuotePayloadShape {
 }
 
 const APPROVE_SELECTOR = '0x095ea7b3'
+const TRANSFER_SELECTOR = '0xa9059cbb'
 
-function approveSpender(data: unknown): string | null {
+function firstAddressArg(data: unknown, selector: string): string | null {
   if (typeof data !== 'string' || data.length !== 138) return null
-  if (data.slice(0, 10).toLowerCase() !== APPROVE_SELECTOR) return null
+  if (data.slice(0, 10).toLowerCase() !== selector) return null
   return '0x' + data.slice(34, 74).toLowerCase()
 }
 
 // The sell token itself is allowed only as the target of an approve call
-// in batchCalls whose spender is on the same provider's list.
+// in batchCalls whose spender is on the same provider's list, or, for
+// mento, a transfer to our fee recipient.
 export function quoteTargetsAllowed(
   provider: SwapProvider,
   payload: unknown,
   sellToken: string,
+  feeRecipient?: string,
 ): boolean {
   const allowed = ALLOWED_TARGETS[provider]
   const p = payload as QuotePayloadShape
@@ -46,8 +50,17 @@ export function quoteTargetsAllowed(
   for (const call of p.details?.batchCalls ?? []) {
     if (isAllowed(call.to)) continue
     if (typeof call.to === 'string' && call.to.toLowerCase() === sell) {
-      const spender = approveSpender(call.data)
+      const spender = firstAddressArg(call.data, APPROVE_SELECTOR)
       if (spender !== null && allowed.has(spender)) continue
+      const payee = firstAddressArg(call.data, TRANSFER_SELECTOR)
+      if (
+        provider === 'mento' &&
+        payee !== null &&
+        feeRecipient !== undefined &&
+        payee === feeRecipient.toLowerCase()
+      ) {
+        continue
+      }
     }
     return false
   }

@@ -50,6 +50,15 @@ jest.mock('../lib/uniswapMixed', () => {
   }
 })
 
+const mockGetMentoQuote: jest.Mock = jest.fn()
+jest.mock('../lib/mento', () => {
+  const actual = jest.requireActual('../lib/mento')
+  return {
+    ...actual,
+    getMentoQuote: (route: unknown, amountIn: bigint) => mockGetMentoQuote(route, amountIn),
+  }
+})
+
 const mockGetPermit2AllowanceInfo: jest.Mock = jest.fn()
 const mockIsEip7702Delegated: jest.Mock = jest.fn()
 const mockGetErc20Allowance: jest.Mock = jest.fn()
@@ -1086,6 +1095,7 @@ describe('GET /api/swap/quote', () => {
     const COLLECTOR = '0x17CD032F61998cD0E8e9AF87c8390b98496b9354'
     const UNIVERSAL_ROUTER = '0x8b844f885672f333bc0042cb669255f93a4c1e6b'
     const PERMIT2 = '0x000000000022d473030f116ddee9f6b43ac78ba3'
+    const MENTO_ROUTER = '0x4861840C2EfB2b98312B0aE34d86fD73E8f9B6f6'
     const V3_PATH = ('0x' + USDC.slice(2) + '000064' + USDT.slice(2)) as `0x${string}`
 
     function squidRouted(target: string): Response {
@@ -1112,6 +1122,8 @@ describe('GET /api/swap/quote', () => {
       mockIsUsdtCopmPair.mockReturnValue(null)
       mockGetUniswapV3Quote.mockReset()
       mockGetMixedQuote.mockReset()
+      mockGetMentoQuote.mockReset()
+      mockGetMentoQuote.mockResolvedValue(null)
       mockIsEip7702Delegated.mockReset()
       mockIsEip7702Delegated.mockResolvedValue(false)
       mockGetErc20Allowance.mockReset()
@@ -1235,7 +1247,128 @@ describe('GET /api/swap/quote', () => {
       fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
       const res = await request(app).get('/api/swap/quote?' + paramsTo())
       expect(res.status).toBe(502)
-      expect(res.body.providers_tried).toEqual(['squid', 'uniswap-v3'])
+      expect(res.body.providers_tried).toEqual(['squid', 'uniswap-v3', 'mento'])
+    })
+
+    describe('Mento (last provider)', () => {
+      function feeOn(): void {
+        process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
+        process.env.SQUID_INTEGRATOR_FEE_ADDRESS = COLLECTOR
+        process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = '0.5'
+      }
+
+      it('USDC -> USDT, wallet without 7702: one Router call, no fee', async () => {
+        feeOn()
+        mockGetMentoQuote.mockResolvedValueOnce({ amountOut: 999_500n })
+        fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+        const before = await routeCount('mento', 'fallback')
+
+        const res = await request(app).get('/api/swap/quote?' + paramsTo())
+
+        expect(res.status).toBe(200)
+        const tx = res.body.unvalidatedSwapTransaction
+        expect(res.body.details.swapProvider).toBe('mento')
+        expect(tx.to).toBe(MENTO_ROUTER)
+        expect(tx.allowanceTarget).toBe(MENTO_ROUTER)
+        expect(tx.buyAmount).toBe('999500')
+        expect(tx).not.toHaveProperty('appFeePercentageIncludedInPrice')
+        expect(res.body.details.fee).toEqual({ percentage: '0', collection: 'none', recipient: null })
+        expect(res.body.details.feeCall).toBeNull()
+        expect(res.body.details).not.toHaveProperty('batchCalls')
+        const [route, amountIn] = mockGetMentoQuote.mock.calls[0] as [Array<{ from: string; to: string }>, bigint]
+        expect(amountIn).toBe(1_000_000n)
+        expect(route.map((h) => [h.from.toLowerCase(), h.to.toLowerCase()])).toEqual([
+          [USDC, USDM],
+          [USDM, USDT],
+        ])
+        expect(await routeCount('mento', 'fallback')).toBe(before + 1)
+      })
+
+      it('7702 wallet with atomicBatch=true: fee transfer, approve and swap in one batch', async () => {
+        feeOn()
+        mockIsEip7702Delegated.mockResolvedValue(true)
+        mockGetErc20Allowance.mockResolvedValue(0n)
+        mockGetMentoQuote.mockResolvedValueOnce({ amountOut: 994_500n })
+        fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+
+        const res = await request(app).get(
+          '/api/swap/quote?' + paramsTo({ atomicBatch: 'true' }),
+        )
+
+        expect(res.status).toBe(200)
+        const tx = res.body.unvalidatedSwapTransaction
+        expect(tx.appFeePercentageIncludedInPrice).toBe('0.5')
+        expect(tx.buyAmount).toBe('994500')
+        expect(mockGetMentoQuote.mock.calls[0]![1]).toBe(995_000n)
+        expect(res.body.details.fee).toEqual({
+          percentage: '0.5',
+          collection: 'separate_call',
+          recipient: COLLECTOR,
+        })
+        const feeCall = res.body.details.feeCall
+        expect(feeCall.to).toBe(USDC)
+        expect(feeCall.data.slice(0, 10)).toBe('0xa9059cbb')
+        expect(feeCall.data.slice(34, 74)).toBe(COLLECTOR.slice(2).toLowerCase())
+        expect(BigInt('0x' + feeCall.data.slice(74))).toBe(5_000n)
+        const calls = res.body.details.batchCalls
+        expect(calls.map((c: { to: string }) => c.to)).toEqual([USDC, USDC, MENTO_ROUTER])
+        expect(calls[0]).toEqual(feeCall)
+        expect(calls[1].data.slice(0, 10)).toBe('0x095ea7b3')
+        expect(calls[1].data.slice(34, 74)).toBe(MENTO_ROUTER.slice(2).toLowerCase())
+        expect(BigInt('0x' + calls[1].data.slice(74))).toBe(995_000n)
+        expect(calls[2]).toEqual({ to: MENTO_ROUTER, data: tx.data, value: '0' })
+        expect(mockGetErc20Allowance).toHaveBeenCalledWith(USDC, USER, MENTO_ROUTER)
+      })
+
+      it('7702 wallet without atomicBatch: batch without fee', async () => {
+        feeOn()
+        mockIsEip7702Delegated.mockResolvedValue(true)
+        mockGetErc20Allowance.mockResolvedValue(10n ** 12n)
+        mockGetMentoQuote.mockResolvedValueOnce({ amountOut: 999_500n })
+        fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+
+        const res = await request(app).get('/api/swap/quote?' + paramsTo())
+
+        expect(res.status).toBe(200)
+        expect(res.body.details.fee.collection).toBe('none')
+        expect(res.body.details.feeCall).toBeNull()
+        expect(mockGetMentoQuote.mock.calls[0]![1]).toBe(1_000_000n)
+        expect(res.body.details.batchCalls.map((c: { to: string }) => c.to)).toEqual([MENTO_ROUTER])
+      })
+
+      it('atomicBatch=true from a wallet without 7702: still no fee', async () => {
+        feeOn()
+        mockGetMentoQuote.mockResolvedValueOnce({ amountOut: 999_500n })
+        fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+        const res = await request(app).get(
+          '/api/swap/quote?' + paramsTo({ atomicBatch: 'true' }),
+        )
+        expect(res.status).toBe(200)
+        expect(res.body.details.feeCall).toBeNull()
+        expect(mockGetMentoQuote.mock.calls[0]![1]).toBe(1_000_000n)
+      })
+
+      it('Mento cannot price (oracle): 502 with mento in providers_tried and the error metric', async () => {
+        fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+        const before = await routeCount('mento', 'error')
+        const res = await request(app).get(
+          '/api/swap/quote?' + paramsTo({ sellToken: USDT, buyToken: COPM }),
+        )
+        expect(res.status).toBe(502)
+        expect(res.body.providers_tried).toEqual(['squid', 'mento'])
+        expect(await routeCount('mento', 'error')).toBe(before + 1)
+      })
+
+      it('a pair Mento does not list (XAUt0) is not asked', async () => {
+        const XAUT0 = '0xaf37e8b6c9ed7f6318979f56fc287d76c30847ff'
+        fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+        const res = await request(app).get(
+          '/api/swap/quote?' + paramsTo({ sellToken: USDC, buyToken: XAUT0 }),
+        )
+        expect(res.status).toBe(502)
+        expect(res.body.providers_tried).not.toContain('mento')
+        expect(mockGetMentoQuote).not.toHaveBeenCalled()
+      })
     })
 
     it('every provider fails: same 502 body plus code and providers_tried', async () => {
@@ -1250,7 +1383,7 @@ describe('GET /api/swap/quote', () => {
         error: 'squid_unavailable',
         route: 'USDC->USDT',
         code: 'swap_unavailable',
-        providers_tried: ['squid', 'uniswap-v3'],
+        providers_tried: ['squid', 'uniswap-v3', 'mento'],
       })
       expect(await routeCount('uniswap_v3', 'error')).toBe(v3ErrBefore + 1)
     })
@@ -1262,7 +1395,7 @@ describe('GET /api/swap/quote', () => {
         '/api/swap/quote?' + paramsTo({ sellToken: COPM, buyToken: USDC }),
       )
       expect(res.status).toBe(502)
-      expect(res.body.providers_tried).toEqual(['squid', 'uniswap-v4'])
+      expect(res.body.providers_tried).toEqual(['squid', 'uniswap-v4', 'mento'])
       expect(mockGetUniswapV3Quote).not.toHaveBeenCalled()
     })
 
@@ -1307,7 +1440,7 @@ describe('GET /api/swap/quote', () => {
         '/api/swap/quote?' + paramsTo({ sellToken: USDT, buyToken: COPM }),
       )
       expect(res.status).toBe(502)
-      expect(res.body.providers_tried).toEqual(['squid'])
+      expect(res.body.providers_tried).toEqual(['squid', 'mento'])
       expect(mockGetMixedQuote).not.toHaveBeenCalled()
     })
 

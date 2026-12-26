@@ -16,6 +16,16 @@ import {
   SquidRouteResponse,
   SquidUpstreamError,
 } from '../lib/squid'
+import {
+  buildErc20TransferCalldata,
+  buildMentoSwapCalldata,
+  getMentoQuote,
+  getMentoRoute,
+  MENTO_MAX_FEE_BIPS,
+  MENTO_ROUTER_ADDRESS,
+  MENTO_TOKEN_DECIMALS,
+  type MentoHop,
+} from '../lib/mento'
 import { quoteTargetsAllowed, type SwapProvider } from '../lib/swapAllowlist'
 import {
   buildMixedSwapCalldata,
@@ -150,6 +160,7 @@ function withChainDetails(
   }
   const percentage = p.unvalidatedSwapTransaction.appFeePercentageIncludedInPrice ?? '0'
   const charged = Number(percentage) > 0 && collectFees !== undefined
+  const chargedAs = p.details.swapProvider === 'mento' ? 'separate_call' : 'in_swap'
   return {
     ...p,
     details: {
@@ -159,7 +170,7 @@ function withChainDetails(
       userAddress: input.userAddress,
       fee: {
         percentage: charged ? percentage : '0',
-        collection: charged ? 'in_swap' : 'none',
+        collection: charged ? chargedAs : 'none',
         recipient: charged ? collectFees.integratorAddress : null,
       },
     },
@@ -651,6 +662,126 @@ async function shapeUniswapV3Response(input: {
         sellAmountBn,
       ).map((call) => ({ to: call.to, data: call.data, value: call.value.toString() })),
       { to: V3_SWAP_ROUTER_02_ADDRESS, data, value: '0' },
+    ]
+  }
+
+  return { unvalidatedSwapTransaction: swapTx, details }
+}
+
+// Mento Router swaps (USDm, USDC, USDT, COPm). Mento has no fee hook, so our
+// fee is a transfer of the sell token to the fee recipient, and it is only
+// charged when the wallet asks for an atomic batch (atomicBatch=true) and
+// is EIP-7702 delegated: the transfer and the swap then succeed or revert
+// together. Otherwise the quote carries no fee.
+async function shapeMentoResponse(input: {
+  route: readonly MentoHop[]
+  userAddress: `0x${string}`
+  sellToken: `0x${string}`
+  buyToken: `0x${string}`
+  sellAmount: string
+  slippagePercentage: number
+  collectFees: SquidCollectFees | undefined
+  atomicBatch: boolean
+}): Promise<unknown | null> {
+  const sellAmountBn = BigInt(input.sellAmount)
+  const feeBips =
+    input.collectFees && input.collectFees.feeType === 'percentage'
+      ? Math.max(0, Math.round(input.collectFees.feeValue * 100))
+      : 0
+
+  let isDelegated = false
+  try {
+    isDelegated = await isEip7702Delegated(input.userAddress)
+  } catch (err) {
+    log.warn('7702 delegation read failed:', err instanceof Error ? err.message : err)
+  }
+  const chargeFee =
+    input.atomicBatch &&
+    isDelegated &&
+    input.collectFees !== undefined &&
+    feeBips > 0 &&
+    feeBips <= MENTO_MAX_FEE_BIPS
+  const feeAmount = chargeFee ? (sellAmountBn * BigInt(feeBips)) / 10000n : 0n
+  const swapIn = sellAmountBn - feeAmount
+  if (swapIn <= 0n) return null
+
+  const quote = await getMentoQuote(input.route, swapIn)
+  if (!quote) return null
+  const slippageBps = Math.max(0, Math.round(input.slippagePercentage * 100))
+  const minOut = (quote.amountOut * BigInt(10000 - slippageBps)) / 10000n
+  const deadline = BigInt(Math.floor(Date.now() / 1000)) + 300n
+  const data = buildMentoSwapCalldata({
+    route: input.route,
+    amountIn: swapIn,
+    minOut,
+    recipient: input.userAddress,
+    deadline,
+  })
+
+  const sellDecimals = MENTO_TOKEN_DECIMALS[input.sellToken.toLowerCase()]!
+  const buyDecimals = MENTO_TOKEN_DECIMALS[input.buyToken.toLowerCase()]!
+  const price = computeExchangeRate(quote.amountOut, buyDecimals, sellAmountBn, sellDecimals)
+  const guaranteedPrice =
+    minOut === 0n ? '0' : computeExchangeRate(minOut, buyDecimals, sellAmountBn, sellDecimals)
+  // getAmountsOut has no gas figure; measured swaps cost well under this.
+  const gas = (220000n * BigInt(input.route.length) + 60000n).toString()
+
+  const swapTx: Record<string, unknown> = {
+    swapType: 'same-chain',
+    chainId: CELO_CHAIN_ID,
+    buyAmount: quote.amountOut.toString(),
+    sellAmount: input.sellAmount,
+    buyTokenAddress: input.buyToken,
+    sellTokenAddress: input.sellToken,
+    price,
+    guaranteedPrice,
+    estimatedPriceImpact: null,
+    gas,
+    estimatedGasUse: gas,
+    to: MENTO_ROUTER_ADDRESS,
+    value: '0',
+    data,
+    from: input.userAddress,
+    allowanceTarget: MENTO_ROUTER_ADDRESS,
+  }
+  const details: Record<string, unknown> = {
+    swapProvider: 'mento',
+    worstCaseSellAmount: input.sellAmount,
+    feeCall: null,
+  }
+
+  const feeCall =
+    chargeFee && input.collectFees
+      ? {
+          to: input.sellToken,
+          data: buildErc20TransferCalldata(
+            input.collectFees.integratorAddress as `0x${string}`,
+            feeAmount,
+          ),
+          value: '0',
+        }
+      : null
+  if (feeCall) {
+    swapTx.appFeePercentageIncludedInPrice = (feeBips / 100).toString()
+    details.feeCall = feeCall
+  }
+
+  if (isDelegated) {
+    let allowance = 0n
+    try {
+      allowance = await getErc20Allowance(input.sellToken, input.userAddress, MENTO_ROUTER_ADDRESS)
+    } catch (err) {
+      log.warn(
+        'ERC20 allowance read failed, prepending approve defensively:',
+        err instanceof Error ? err.message : err,
+      )
+    }
+    details.batchCalls = [
+      ...(feeCall ? [feeCall] : []),
+      ...buildSafeErc20ApproveCalls(input.sellToken, MENTO_ROUTER_ADDRESS, allowance, swapIn).map(
+        (call) => ({ to: call.to, data: call.data, value: call.value.toString() }),
+      ),
+      { to: MENTO_ROUTER_ADDRESS, data, value: '0' },
     ]
   }
 
@@ -1198,6 +1329,45 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
       }
     }
 
+    const mentoRoute =
+      chainOn &&
+      !input.sellIsNative &&
+      !input.buyIsNative &&
+      input.sellNetworkId === input.buyNetworkId &&
+      input.fromChainId === CELO_CHAIN_ID
+        ? getMentoRoute(input.sellToken, input.buyToken)
+        : null
+    if (mentoRoute) {
+      providersTried.push('mento')
+      try {
+        const mentoPayload = await shapeMentoResponse({
+          route: mentoRoute,
+          userAddress: input.userAddress as `0x${string}`,
+          sellToken: input.sellToken as `0x${string}`,
+          buyToken: input.buyToken as `0x${string}`,
+          sellAmount: input.sellAmount,
+          slippagePercentage: input.slippagePercentage,
+          collectFees,
+          atomicBatch: input.atomicBatch,
+        })
+        if (
+          mentoPayload &&
+          quoteTargetsAllowed(
+            'mento',
+            mentoPayload,
+            input.sellToken,
+            collectFees?.integratorAddress,
+          )
+        ) {
+          swapQuoteRouteTotal.inc({ route: 'mento', outcome: 'fallback' })
+          return res.json(withChainDetails(mentoPayload, input, collectFees))
+        }
+        if (mentoPayload) reportTargetNotAllowed('mento')
+      } catch (mentoErr) {
+        log.warn('mento fallback failed:', mentoErr instanceof Error ? mentoErr.message : mentoErr)
+      }
+    }
+
     swapQuoteRouteTotal.inc({ route: 'squid', outcome: 'error' })
     if (uniswapExecuteActive) {
       swapQuoteRouteTotal.inc({ route: 'uniswap_v4', outcome: 'error' })
@@ -1207,6 +1377,9 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
     }
     if (mixedRoute) {
       swapQuoteRouteTotal.inc({ route: 'uniswap_v4_v3', outcome: 'error' })
+    }
+    if (mentoRoute) {
+      swapQuoteRouteTotal.inc({ route: 'mento', outcome: 'error' })
     }
     // Enriched error envelope for /api/swap/quote when Squid fails and no
     // V4 fallback rescued the request. Machine-parseable fields so the
