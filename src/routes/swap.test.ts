@@ -794,22 +794,36 @@ describe('GET /api/swap/quote', () => {
       delete process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE
     })
 
-    it('active flag ON + Uniswap wins price: returns uniswap-v4 provider + permit2 payload', async () => {
+    it('active flag ON + Uniswap quotes more but Squid prices: Squid serves', async () => {
       process.env.SWAP_FALLBACK_UNISWAP_V4_ENABLED = 'true'
       process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE = 'true'
       mockGetUniswapV4Quote.mockResolvedValueOnce({
-        amountOut: 6484000000000000000000n, // more than Squid
+        amountOut: 6484000000000000000000n,
         gasEstimate: 36719n,
       })
       fetchSpy.mockResolvedValueOnce(
         squidResponse({ toAmount: '5000000000000000000000' }),
       )
+      const res = await request(app).get('/api/swap/quote?' + usdtCopmParams())
+      expect(res.status).toBe(200)
+      expect(res.body.details.swapProvider).toBe('squid')
+      expect(res.body.unvalidatedSwapTransaction.buyAmount).toBe('5000000000000000000000')
+    })
 
-      const before = await routeCount('uniswap_v4', 'ok')
+    it('active flag ON + Squid fails: returns uniswap-v4 provider + permit2 payload', async () => {
+      process.env.SWAP_FALLBACK_UNISWAP_V4_ENABLED = 'true'
+      process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE = 'true'
+      mockGetUniswapV4Quote.mockResolvedValueOnce({
+        amountOut: 6484000000000000000000n,
+        gasEstimate: 36719n,
+      })
+      fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+
+      const before = await routeCount('uniswap_v4', 'fallback')
       const res = await request(app).get('/api/swap/quote?' + usdtCopmParams())
 
       expect(res.status).toBe(200)
-      expect(await routeCount('uniswap_v4', 'ok')).toBe(before + 1)
+      expect(await routeCount('uniswap_v4', 'fallback')).toBe(before + 1)
       expect(res.body.details.swapProvider).toBe('uniswap-v4')
       expect(res.body.details.worstCaseSellAmount).toBe('2000000')
       expect(res.body.unvalidatedSwapTransaction.data).toBe('0x')

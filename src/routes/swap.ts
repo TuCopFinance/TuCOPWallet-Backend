@@ -1069,18 +1069,16 @@ async function runQuote(
       ? await uniswapQuotePromise
       : null
 
-    // Fase 2 decision: when the executor flag is active AND Uniswap has a
-    // valid quote AND (Squid failed to price OR Uniswap gave more output),
-    // reshape the response to route through Uniswap. Otherwise fall through
-    // to the Squid payload as before.
+    // Squid serves whenever it prices the route; Uniswap V4 only when it
+    // does not. No price comparison: V4's amountOut is before our fee while
+    // Squid's toAmount is after it, so comparing them favours V4.
     const squidToAmount = upstream.route?.estimate?.toAmount
     const shouldRouteUniswap =
       uniswapExecuteActive &&
       uniswapResultForDecision !== null &&
       !(uniswapResultForDecision instanceof Error) &&
       uniswapDirection !== null &&
-      (!squidToAmount ||
-        BigInt(uniswapResultForDecision.amountOut) > BigInt(squidToAmount))
+      !squidToAmount
 
     const providerPayload = shouldRouteUniswap
       ? await shapeUniswapV4Response({
