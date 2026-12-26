@@ -236,15 +236,6 @@ export const tucoprampWebhookEventsTotal = new Counter({
   registers: [metricsRegistry],
 })
 
-// Pay quotes from older app builds whose amount_cop was renamed to
-// destination_amount before forwarding (src/routes/tucopramp-quote-bridge.ts).
-// The bridge can go once this stays flat.
-export const tucoprampQuoteBridgeTotal = new Counter({
-  name: 'tucopramp_quote_bridge_total',
-  help: 'Pay quotes forwarded with amount_cop renamed to destination_amount',
-  registers: [metricsRegistry],
-})
-
 // Device attestation in front of the ramp proxy. outcome: passed, rejected,
 // would_reject (report mode), session_issued. reason is a fixed code.
 export const deviceGateTotal = new Counter({

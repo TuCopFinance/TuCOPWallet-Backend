@@ -298,6 +298,32 @@ describe("ALL /api/tucopramp/p2p/*", () => {
     expect(res.headers["content-type"]).toMatch(/^application\/json/);
   });
 
+  it.each([
+    ["client_order_not_available", "application/json; charset=utf-8"],
+    ["person_limit_exceeded", "application/problem+json"],
+    ["deposit_locked_by_admin", "application/json"],
+  ])("passes an upstream 409 %s through untouched", async (code, type) => {
+    const raw = JSON.stringify({ code, message: "from upstream", limit: null });
+    nextUpstreamResponse = {
+      status: 409,
+      body: Buffer.from(raw),
+      headers: { "Content-Type": type },
+    };
+    const res = await request(app)
+      .post("/api/tucopramp/p2p/orders")
+      .set("Content-Type", "application/json")
+      .send({ orderId: "ord_new" })
+      .buffer(true)
+      .parse((r, cb) => {
+        let text = "";
+        r.on("data", (chunk: Buffer) => (text += chunk.toString("utf8")));
+        r.on("end", () => cb(null, text));
+      });
+    expect(res.status).toBe(409);
+    expect(res.body).toBe(raw);
+    expect(res.headers["content-type"]).toBe(type);
+  });
+
   it("T6: missing consumer key returns proxy_misconfigured (guard against silent-degrade)", async () => {
     setEnv({ TUCOPRAMP_CONSUMER_KEY_PROD: undefined });
     const res = await request(app)
@@ -386,7 +412,7 @@ describe("ALL /api/tucopramp/p2p/*", () => {
 describe("ALL /api/tucopramp platform routes (Bridge-backed ramp)", () => {
   it("forwards a party session request with its session header + the consumer key", async () => {
     const res = await request(app)
-      .get("/api/tucopramp/parties/me")
+      .get("/api/tucopramp/direct/parties/me")
       .set("X-TuCOPRamp-Party-Session", "tps_session_token");
     expect(res.status).toBe(200);
     expect(captured).toHaveLength(1);
@@ -405,7 +431,7 @@ describe("ALL /api/tucopramp platform routes (Bridge-backed ramp)", () => {
     // own OpenAPI marks the response header deprecated. Forwarding it
     // suggested a pinning behaviour that never existed.
     const res = await request(app)
-      .get("/api/tucopramp/withdrawals/wdr_1")
+      .get("/api/tucopramp/direct/withdrawals/wdr_1")
       .set("X-TuCOPRamp-Party-Session", "tps_session_token")
       .set("TuCOPRamp-Version", "2026-10-08");
     expect(res.status).toBe(200);
@@ -422,9 +448,9 @@ describe("ALL /api/tucopramp platform routes (Bridge-backed ramp)", () => {
     ["GET", "/payments/op_1"],
     ["POST", "/withdrawals"],
     ["GET", "/deposits/dep_1"],
-  ])("%s %s reaches upstream under /direct", async (method, path) => {
+  ])("%s /direct%s reaches upstream at the same path", async (method, path) => {
     const verb = method.toLowerCase() as "get" | "post";
-    const call = request(app)[verb](`/api/tucopramp${path}`);
+    const call = request(app)[verb](`/api/tucopramp/direct${path}`);
     const req = call.set("X-TuCOPRamp-Party-Session", "tps_session_token");
     const res =
       method === "POST"
@@ -448,7 +474,7 @@ describe("ALL /api/tucopramp platform routes (Bridge-backed ramp)", () => {
     "%s %s without a party session never reaches upstream with the consumer key",
     async (method, path) => {
       const req = request(app)[method.toLowerCase() as "get" | "post"](
-        `/api/tucopramp${path}`,
+        `/api/tucopramp/direct${path}`,
       );
       const res =
         method === "POST"
@@ -462,7 +488,7 @@ describe("ALL /api/tucopramp platform routes (Bridge-backed ramp)", () => {
 
   it("revokes a party session through DELETE /sessions/current", async () => {
     const res = await request(app)
-      .delete("/api/tucopramp/sessions/current")
+      .delete("/api/tucopramp/direct/sessions/current")
       .set("X-TuCOPRamp-Party-Session", "tps_session_token");
     expect(res.status).toBe(200);
     expect(captured[0]!.url).toBe(
@@ -557,12 +583,8 @@ describe("upstream prefix allowlist (unversioned)", () => {
     expect(captured[0]!.url).toBe("https://api.ramp.tucop.xyz/p2p/banks");
   });
 
-  it.each(
-    ["", "/ramp", "/direct"].flatMap((root) =>
-      platform.map(([p, session]) => [root, p, session] as const),
-    ),
-  )(
-    "%s%s forwards upstream under /direct",
+  it.each(platform.map(([p, session]) => ["/direct", p, session] as const))(
+    "%s%s forwards upstream at the same path",
     async (root, path, needsSession) => {
       const call = request(app).get(`/api/tucopramp${root}${path}`);
       const res = needsSession
@@ -599,9 +621,9 @@ describe("upstream prefix allowlist (unversioned)", () => {
     },
   );
 
-  it("keeps the query string when it rewrites to /direct", async () => {
+  it("keeps the query string", async () => {
     await request(app)
-      .get("/api/tucopramp/ramp/destinations?limit=5")
+      .get("/api/tucopramp/direct/destinations?limit=5")
       .set("X-TuCOPRamp-Party-Session", "tps_session_token");
     expect(captured[0]!.url).toBe(
       "https://api.ramp.tucop.xyz/direct/destinations?limit=5",
@@ -609,27 +631,26 @@ describe("upstream prefix allowlist (unversioned)", () => {
   });
 });
 
-describe("/ramp platform routes", () => {
-  it.each(["/ramp/parties/me", "/ramp/withdrawals", "/ramp/deposits/dep_1"])(
-    "%s needs the caller's party session",
-    async (path) => {
-      const res = await request(app).get(`/api/tucopramp${path}`);
-      expect(res.status).toBe(401);
-      expect(res.body.code).toBe("party_session_required");
-      expect(captured).toHaveLength(0);
-    },
-  );
+describe("platform routes outside /direct", () => {
+  it.each([
+    ["GET", "/ramp/parties/me"],
+    ["POST", "/ramp/quotes"],
+    ["GET", "/ramp/withdrawals"],
+    ["GET", "/parties/me"],
+    ["POST", "/payments"],
+    ["POST", "/sessions/wallet"],
+    ["GET", "/document-types"],
+  ])("%s %s is not proxied", async (method, path) => {
+    const call =
+      method === "GET"
+        ? request(app).get(`/api/tucopramp${path}`)
+        : request(app).post(`/api/tucopramp${path}`).set("Content-Type", "application/json").send("{}");
+    const res = await call.set("X-TuCOPRamp-Party-Session", "tps_session_token");
+    expect(res.status).toBe(404);
+    expect(captured).toHaveLength(0);
+  });
 
-  it.each(["/ramp/limits", "/ramp/rates", "/ramp/unknown"])(
-    "%s is not proxied",
-    async (path) => {
-      const res = await request(app).get(`/api/tucopramp${path}`);
-      expect(res.status).toBe(404);
-      expect(captured).toHaveLength(0);
-    },
-  );
-
-  it("echoes the deprecation headers upstream sends on a bare path", async () => {
+  it("echoes the deprecation headers upstream sends", async () => {
     nextUpstreamResponse = {
       status: 200,
       body: Buffer.from("{}"),
@@ -642,7 +663,7 @@ describe("/ramp platform routes", () => {
       },
     };
     const res = await request(app)
-      .get("/api/tucopramp/parties/me")
+      .get("/api/tucopramp/direct/parties/me")
       .set("X-TuCOPRamp-Party-Session", "tps_session_token");
     expect(res.headers["deprecation"]).toBe("true");
     expect(res.headers["sunset"]).toBe("Wed, 16 Dec 2026 00:00:00 GMT");
@@ -702,7 +723,7 @@ describe("X-TuCOPRamp-Client-IP", () => {
 
   it("forwards it on platform routes too, not just the session ones", async () => {
     const res = await request(app)
-      .get("/api/tucopramp/withdrawals/wdr_1")
+      .get("/api/tucopramp/direct/withdrawals/wdr_1")
       .set("X-TuCOPRamp-Party-Session", "tps_session_token")
       .set("X-Forwarded-For", "1.1.1.1");
     expect(res.status).toBe(200);
@@ -997,7 +1018,7 @@ describe("GET /document-types", () => {
     // Upstream serves this catalogue behind the key only. Requiring a party
     // session here would make it unreachable before a session exists, which
     // is exactly when the wallet needs it to render the document picker.
-    const res = await request(app).get("/api/tucopramp/document-types");
+    const res = await request(app).get("/api/tucopramp/direct/document-types");
     expect(res.status).toBe(200);
     expect(captured).toHaveLength(1);
     expect(captured[0]!.url).toBe(
@@ -1009,7 +1030,7 @@ describe("GET /document-types", () => {
   });
 
   it("forwards a country query string byte-identically", async () => {
-    const res = await request(app).get("/api/tucopramp/document-types?country=CO");
+    const res = await request(app).get("/api/tucopramp/direct/document-types?country=CO");
     expect(res.status).toBe(200);
     expect(captured[0]!.url).toBe(
       "https://api.ramp.tucop.xyz/direct/document-types?country=CO",
@@ -1026,7 +1047,7 @@ describe("GET /document-types", () => {
         ETag: 'W/"doctypes-1"',
       },
     };
-    const res = await request(app).get("/api/tucopramp/document-types");
+    const res = await request(app).get("/api/tucopramp/direct/document-types");
     expect(res.status).toBe(200);
     expect(res.headers["cache-control"]).toBe("public, max-age=3600");
     expect(res.headers["etag"]).toBe('W/"doctypes-1"');
@@ -1155,7 +1176,7 @@ describe("dot segments and encoded separators (path traversal)", () => {
   });
 
   it("does not hold the query string to the path rule", async () => {
-    const res = await raw("GET", "/api/tucopramp/document-types?country=C%4F&x=a%20b");
+    const res = await raw("GET", "/api/tucopramp/direct/document-types?country=C%4F&x=a%20b");
     expect(res.status).toBe(200);
     expect(captured[0]!.url).toBe(
       "https://api.ramp.tucop.xyz/direct/document-types?country=C%4F&x=a%20b",
@@ -1184,70 +1205,6 @@ describe("dot segments and encoded separators (path traversal)", () => {
     });
     expect(res.status).toBe(400);
     expect(captured).toHaveLength(0);
-  });
-});
-
-describe("pay quote amount_cop bridge", () => {
-  const oldQuote = {
-    product: "pay",
-    destination_id: "dst_1",
-    amount_cop: { amount: "50000", asset: "COP" },
-  };
-
-  it("forwards amount_cop as destination_amount, with a matching length", async () => {
-    const res = await request(app)
-      .post("/api/tucopramp/direct/quotes")
-      .set("X-TuCOPRamp-Party-Session", "tps_session_token")
-      .set("Content-Type", "application/json")
-      .send(JSON.stringify(oldQuote));
-    expect(res.status).toBe(200);
-    const sent = captured[0]!.init.body!;
-    expect(JSON.parse(sent.toString())).toEqual({
-      product: "pay",
-      destination_id: "dst_1",
-      destination_amount: { amount: "50000", asset: "COP" },
-    });
-    expect(captured[0]!.init.headers!.get("Content-Length")).toBe(
-      String(sent.length),
-    );
-  });
-
-  it("never touches a body a wallet signature covers", async () => {
-    const body = JSON.stringify(oldQuote);
-    const res = await request(app)
-      .post("/api/tucopramp/direct/quotes")
-      .set("X-TuCOPRamp-Party-Session", "tps_session_token")
-      .set("X-Wallet-Signature", "0xsig")
-      .set("Content-Type", "application/json")
-      .send(body);
-    expect(res.status).toBe(200);
-    expect(captured[0]!.init.body!.toString()).toBe(body);
-  });
-
-  it("forwards a new-style quote byte for byte", async () => {
-    const body = JSON.stringify({
-      product: "pay",
-      destination_id: "dst_1",
-      destination_amount: { amount: "50000", asset: "COP" },
-    });
-    const res = await request(app)
-      .post("/api/tucopramp/direct/quotes")
-      .set("X-TuCOPRamp-Party-Session", "tps_session_token")
-      .set("Content-Type", "application/json")
-      .send(body);
-    expect(res.status).toBe(200);
-    expect(captured[0]!.init.body!.toString()).toBe(body);
-  });
-
-  it("leaves other routes alone", async () => {
-    const body = JSON.stringify(oldQuote);
-    const res = await request(app)
-      .post("/api/tucopramp/direct/payments")
-      .set("X-TuCOPRamp-Party-Session", "tps_session_token")
-      .set("Content-Type", "application/json")
-      .send(body);
-    expect(res.status).toBe(200);
-    expect(captured[0]!.init.body!.toString()).toBe(body);
   });
 });
 
