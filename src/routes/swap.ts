@@ -681,6 +681,8 @@ async function shapeUniswapV3Response(input: {
       ).map((call) => ({ to: call.to, data: call.data, value: call.value.toString() })),
       { to: V3_SWAP_ROUTER_02_ADDRESS, data, value: '0' },
     ]
+    // Same sentinel as V4: the wallet runs batchCalls, never `data`.
+    swapTx.data = '0x'
   }
 
   noteGuaranteed(swapTx, minBuyAmount)
@@ -802,6 +804,7 @@ async function shapeMentoResponse(input: {
       ),
       { to: MENTO_ROUTER_ADDRESS, data, value: '0' },
     ]
+    swapTx.data = '0x'
   }
 
   noteGuaranteed(swapTx, minOut)
@@ -1073,12 +1076,19 @@ async function runQuote(
     // does not. No price comparison: V4's amountOut is before our fee while
     // Squid's toAmount is after it, so comparing them favours V4.
     const squidToAmount = upstream.route?.estimate?.toAmount
+    const squidPriced =
+      typeof squidToAmount === 'string' &&
+      /^\d+$/.test(squidToAmount) &&
+      BigInt(squidToAmount) > 0n
     const shouldRouteUniswap =
       uniswapExecuteActive &&
       uniswapResultForDecision !== null &&
       !(uniswapResultForDecision instanceof Error) &&
       uniswapDirection !== null &&
-      !squidToAmount
+      !squidPriced
+    if (!squidPriced && !shouldRouteUniswap) {
+      throw new Error('squid returned no price')
+    }
 
     const providerPayload = shouldRouteUniswap
       ? await shapeUniswapV4Response({
