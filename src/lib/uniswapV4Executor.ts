@@ -87,9 +87,12 @@ function getIntegratorFeeBips(): number {
 
 // Fee recipient. Reused from the Squid integrator env so both routing paths
 // deposit fees into the same address for reconciliation. Returns null when
-// unset, in which case the executor skips the TAKE_PORTION action and the
-// user receives the full output (no fee collected on Uniswap side either).
+// the fee flag is off or the address is unset, in which case the executor
+// skips the TAKE_PORTION action and the user receives the full output. The
+// flag is the same one the quote reads, so the fee charged here is always
+// the one the quote showed.
 function getFeeRecipient(): `0x${string}` | null {
+  if (process.env.ENABLE_SQUID_INTEGRATOR_FEES !== 'true') return null
   const raw = process.env.SQUID_INTEGRATOR_FEE_ADDRESS
   if (!raw) return null
   if (!isHex(raw) || raw.length !== 42) return null

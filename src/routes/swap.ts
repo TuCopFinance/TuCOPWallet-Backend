@@ -7,6 +7,7 @@ import { createLogger } from '../lib/logger'
 import { NATIVE_TOKEN_SENTINEL, networkIdToChainId } from '../lib/networks'
 import { buildCacheKey } from '../lib/query'
 import { getRedis } from '../lib/redis'
+import { swapQuoteRouteTotal } from '../lib/metrics'
 import { logStatsigEvent } from '../lib/statsig'
 import { Sentry } from '../lib/sentry'
 import {
@@ -701,6 +702,8 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
       }
     }
 
+    swapQuoteRouteTotal.inc({ route: shouldRouteUniswap ? 'uniswap_v4' : 'squid', outcome: 'ok' })
+
     try {
       await cache?.set(cacheKey, JSON.stringify(payload), 'EX', CACHE_TTL_SECONDS)
     } catch (err) {
@@ -779,7 +782,12 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
         collectFees,
         quoteOnly: input.quoteOnly,
       })
+      swapQuoteRouteTotal.inc({ route: 'uniswap_v4', outcome: 'fallback' })
       return res.json(payload)
+    }
+    swapQuoteRouteTotal.inc({ route: 'squid', outcome: 'error' })
+    if (uniswapExecuteActive) {
+      swapQuoteRouteTotal.inc({ route: 'uniswap_v4', outcome: 'error' })
     }
     // Enriched error envelope for /api/swap/quote when Squid fails and no
     // V4 fallback rescued the request. Machine-parseable fields so the
