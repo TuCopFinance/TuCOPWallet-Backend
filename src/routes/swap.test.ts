@@ -1214,15 +1214,49 @@ describe('GET /api/swap/quote', () => {
           amountOut: 999_000n,
           gasEstimate: 80_000n,
         })
-        fetchSpy.mockResolvedValueOnce(squidRouted(SQUID_ROUTER))
         fetchSpy.mockResolvedValueOnce(squidRouted(SWAP_TARGET))
         const res = await request(app).get('/api/swap/quote?' + exactOut('999500'))
         expect(res.status).toBe(502)
         expect(res.body.error).toBe('exact_out_not_covered')
-        // reverse quote + first forward quote only; re-quotes skip Squid
-        expect(fetchSpy).toHaveBeenCalledTimes(2)
-        expect(mockGetUniswapV3Quote).toHaveBeenCalledTimes(4)
+        // V3 gives the reverse estimate; only the first forward quote asks Squid
+        expect(fetchSpy).toHaveBeenCalledTimes(1)
+        expect(mockGetUniswapV3Quote).toHaveBeenCalledTimes(5)
         expect(mockGetMentoQuote).not.toHaveBeenCalled()
+      })
+
+      it('reverse estimate does not use Squid when another provider quotes it', async () => {
+        mockGetUniswapV3Quote.mockResolvedValue({
+          path: V3_PATH,
+          amountOut: 1_100_000n,
+          gasEstimate: 80_000n,
+        })
+        fetchSpy.mockResolvedValueOnce(squidRouted(SQUID_ROUTER))
+        const res = await request(app).get('/api/swap/quote?' + exactOut('990000'))
+        expect(res.status).toBe(200)
+        expect(fetchSpy).toHaveBeenCalledTimes(1)
+        expect(res.body.details.swapProvider).toBe('squid')
+        expect(mockGetUniswapV3Quote.mock.calls[0]).toEqual([USDT, USDC, 990_000n])
+      })
+
+      it('pinned Squid hits its rate limit: the rest of the chain serves the re-quote', async () => {
+        mockGetUniswapV3Quote.mockResolvedValue({
+          path: V3_PATH,
+          amountOut: 1_100_000n,
+          gasEstimate: 80_000n,
+        })
+        fetchSpy.mockResolvedValueOnce(squidRouted(SQUID_ROUTER))
+        fetchSpy.mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: 'Too many quote requests for this address', retryAfter: 1 }), {
+            status: 429,
+            headers: { 'content-type': 'application/json', 'retry-after': '1' },
+          }),
+        )
+        const res = await request(app).get('/api/swap/quote?' + exactOut('995000'))
+        expect(res.status).toBe(200)
+        expect(fetchSpy).toHaveBeenCalledTimes(2)
+        expect(res.body.details.swapProvider).toBe('uniswap-v3')
+        expect(BigInt(res.body.details.guaranteedBuyAmount)).toBeGreaterThanOrEqual(995_000n)
+        expect(res.body.details.requestedBuyAmount).toBe('995000')
       })
 
       it('rejects buyAmount together with sellAmount', async () => {
@@ -1245,6 +1279,37 @@ describe('GET /api/swap/quote', () => {
         expect(res.status).toBe(400)
         expect(fetchSpy).not.toHaveBeenCalled()
       })
+    })
+
+    it('quoteOnly Squid answer without a transaction is served, not refused', async () => {
+      fetchSpy.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            route: {
+              estimate: {
+                fromAmount: '1000000',
+                toAmount: '998000',
+                toAmountMin: '993000',
+                exchangeRate: '0.998',
+                gasCosts: [{ amount: '0', limit: '200000' }],
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      const res = await request(app).get('/api/swap/quote?' + paramsTo({ quoteOnly: 'true' }))
+      expect(res.status).toBe(200)
+      expect(res.body.details.swapProvider).toBe('squid')
+      expect(res.body.unvalidatedSwapTransaction.to).toBe('')
+      expect(mockGetUniswapV3Quote).not.toHaveBeenCalled()
+    })
+
+    it('a Squid answer with an off-list target is still refused when quoteOnly', async () => {
+      mockGetUniswapV3Quote.mockResolvedValueOnce(null)
+      fetchSpy.mockResolvedValueOnce(squidRouted(SWAP_TARGET))
+      const res = await request(app).get('/api/swap/quote?' + paramsTo({ quoteOnly: 'true' }))
+      expect(res.body.details?.swapProvider).not.toBe('squid')
     })
 
     it('Squid on the allowlist: served with echo and fee block (fee off)', async () => {
