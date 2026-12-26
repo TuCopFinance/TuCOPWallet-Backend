@@ -798,6 +798,7 @@ export async function confirm(
       status,
       at: hold.created_at,
       statusAt: statusAt ?? undefined,
+      wallet: hold.wallet_address,
     })
   }
   await dropRetriedHolds(db, hold)
@@ -854,14 +855,17 @@ export async function recordOperation(
     // A deposit reported in fiat: the amount, and the rate that turned it into
     // `amount` (null when there was none yet and `amount` is 0 for now).
     fiat?: { amount: string; currency: string; rate: string | null; rateAt: Date | null }
+    // The signing wallet of a P2P hold, so an unproven wallet's operation
+    // stays out of the document's total.
+    wallet?: string | null
   },
 ): Promise<void> {
   await ensureClient(db, args.clientKey)
   await db.query(
     `INSERT INTO ramp_client_operations
        (operation_id, client_key, service, amount_units, status, status_at, created_at,
-        fiat_amount, fiat_currency, fx_rate, fx_rate_at)
-     VALUES ($1, $2, $3, $4, $5, $7, coalesce($6, now()), $8::numeric, $9, $10::numeric, $11)
+        fiat_amount, fiat_currency, fx_rate, fx_rate_at, wallet_address)
+     VALUES ($1, $2, $3, $4, $5, $7, coalesce($6, now()), $8::numeric, $9, $10::numeric, $11, $12)
      ON CONFLICT (operation_id) DO NOTHING`,
     [
       args.operationId,
@@ -875,6 +879,7 @@ export async function recordOperation(
       args.fiat?.currency ?? null,
       args.fiat?.rate ?? null,
       args.fiat?.rateAt ?? null,
+      args.wallet ?? null,
     ],
   )
   await applyPendingStatus(db, args.operationId)

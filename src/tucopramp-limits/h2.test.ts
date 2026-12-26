@@ -127,6 +127,49 @@ suite('P2P wallets must prove themselves', () => {
     expect(pool2).toEqual({ day: 500000n, month: 500000n, open: 1 })
   })
 
+  it("keeps an unproven wallet's order out of the document when its hold is gone at confirm", async () => {
+    await ensureClient(pool, DOC)
+    await pool.query('UPDATE ramp_clients SET manual_level = 3 WHERE client_key = $1', [DOC])
+    ok(await order(OWNER, 500000, NOW, { complete: true }))
+    const held = await reserve(pool, DOC, 'p2p_onramp', 400000n, at(1), { wallet: SQUATTER })
+    if (!held.ok) throw new Error('reserve refused')
+    // The hold disappears between confirm's read and its update.
+    const racy = {
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('SET operation_id = $2')) {
+          await pool.query('DELETE FROM ramp_client_operations WHERE operation_id = $1', [held.reservationId])
+        }
+        return pool.query(sql, params)
+      },
+    } as unknown as Pool
+    await confirm(racy, held.reservationId, 'ord_gone', 400000n, 'CREATED', at(1))
+    const { rows } = await pool.query('SELECT wallet_address FROM ramp_client_operations WHERE operation_id = $1', [
+      'ord_gone',
+    ])
+    expect(rows[0]?.wallet_address).toBe(SQUATTER)
+    expect((await loadUsage(pool, DOC, 'p2p_onramp', at(2))).day).toBe(500000n)
+    expect((await loadUsage(pool, DOC, 'p2p_onramp', at(2), 'unproven')).day).toBe(400000n)
+  })
+
+  it("an unproven wallet's expired purchase waiting for a late receipt stays out of the owner's limits", async () => {
+    await ensureClient(pool, DOC)
+    await pool.query('UPDATE ramp_clients SET manual_level = 3 WHERE client_key = $1', [DOC])
+    ok(await order(OWNER, 500000, NOW, { complete: true }))
+    const late = ok(await order(SQUATTER, 400000, at(1)))
+    await updateOperationStatus(pool, late, 'EXPIRED', at(30))
+    expect((await loadUsage(pool, DOC, 'p2p_onramp', at(60))).day).toBe(500000n)
+    expect((await loadUsage(pool, DOC, 'p2p_onramp', at(60), 'unproven')).day).toBe(400000n)
+    expect(await check(pool, DOC, 'p2p_onramp', 1000000n, at(60), { wallet: OWNER })).toBeNull()
+  })
+
+  it("an unproven wallet's completed purchase counts in the document", async () => {
+    await ensureClient(pool, DOC)
+    await pool.query('UPDATE ramp_clients SET manual_level = 3 WHERE client_key = $1', [DOC])
+    ok(await order(OWNER, 500000, NOW, { complete: true }))
+    ok(await order(SQUATTER, 400000, at(1), { complete: true }))
+    expect((await loadUsage(pool, DOC, 'p2p_onramp', at(2))).day).toBe(900000n)
+  })
+
   it('unproven wallets together go over the document by at most one level-1 order', async () => {
     // Level 3: 1,000,000 per order, 3,000,000 a day, one open order.
     // Level 1: 500,000 per order.
