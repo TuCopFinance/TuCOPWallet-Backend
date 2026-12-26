@@ -1336,11 +1336,13 @@ describe('GET /api/swap/quote', () => {
 
       expect(res.status).toBe(200)
       const calls = res.body.details.batchCalls
+      expect(res.body.unvalidatedSwapTransaction.data).toBe('0x')
+      expect(res.body.unvalidatedSwapTransaction.to).toBe(V3_ROUTER)
       expect(calls).toHaveLength(2)
       expect(calls[0].to).toBe(USDC)
       expect(calls[0].data.slice(0, 10)).toBe('0x095ea7b3')
       expect(calls[0].data.slice(34, 74)).toBe(V3_ROUTER.slice(2))
-      expect(calls[1]).toEqual({ to: V3_ROUTER, data: res.body.unvalidatedSwapTransaction.data, value: '0' })
+      expect(calls[1]).toEqual({ to: V3_ROUTER, data: expect.stringMatching(/^0x5ae401dc/), value: '0' })
       expect(mockGetErc20Allowance).toHaveBeenCalledWith(USDC, USER, V3_ROUTER)
     })
 
@@ -1384,6 +1386,7 @@ describe('GET /api/swap/quote', () => {
         expect(res.body.details.fee).toEqual({ percentage: '0', collection: 'none', recipient: null })
         expect(res.body.details.feeCall).toBeNull()
         expect(res.body.details).not.toHaveProperty('batchCalls')
+        expect(tx.data).not.toBe('0x')
         const [route, amountIn] = mockGetMentoQuote.mock.calls[0] as [Array<{ from: string; to: string }>, bigint]
         expect(amountIn).toBe(1_000_000n)
         expect(route.map((h) => [h.from.toLowerCase(), h.to.toLowerCase()])).toEqual([
@@ -1420,12 +1423,14 @@ describe('GET /api/swap/quote', () => {
         expect(feeCall.data.slice(34, 74)).toBe(COLLECTOR.slice(2).toLowerCase())
         expect(BigInt('0x' + feeCall.data.slice(74))).toBe(5_000n)
         const calls = res.body.details.batchCalls
+        expect(res.body.unvalidatedSwapTransaction.data).toBe('0x')
+        expect(res.body.unvalidatedSwapTransaction.to).toBe(MENTO_ROUTER)
         expect(calls.map((c: { to: string }) => c.to)).toEqual([USDC, USDC, MENTO_ROUTER])
         expect(calls[0]).toEqual(feeCall)
         expect(calls[1].data.slice(0, 10)).toBe('0x095ea7b3')
         expect(calls[1].data.slice(34, 74)).toBe(MENTO_ROUTER.slice(2).toLowerCase())
         expect(BigInt('0x' + calls[1].data.slice(74))).toBe(995_000n)
-        expect(calls[2]).toEqual({ to: MENTO_ROUTER, data: tx.data, value: '0' })
+        expect(calls[2]).toEqual({ to: MENTO_ROUTER, data: expect.stringMatching(/^0x3375aa2a/), value: '0' })
         expect(mockGetErc20Allowance).toHaveBeenCalledWith(USDC, USER, MENTO_ROUTER)
       })
 
@@ -1443,6 +1448,7 @@ describe('GET /api/swap/quote', () => {
         expect(res.body.details.feeCall).toBeNull()
         expect(mockGetMentoQuote.mock.calls[0]![1]).toBe(1_000_000n)
         expect(res.body.details.batchCalls.map((c: { to: string }) => c.to)).toEqual([MENTO_ROUTER])
+        expect(res.body.unvalidatedSwapTransaction.data).toBe('0x')
       })
 
       it('atomicBatch=true from a wallet without 7702: still no fee', async () => {

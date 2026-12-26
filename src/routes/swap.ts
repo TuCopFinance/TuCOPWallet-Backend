@@ -681,6 +681,8 @@ async function shapeUniswapV3Response(input: {
       ).map((call) => ({ to: call.to, data: call.data, value: call.value.toString() })),
       { to: V3_SWAP_ROUTER_02_ADDRESS, data, value: '0' },
     ]
+    // Same sentinel as V4: the wallet runs batchCalls, never `data`.
+    swapTx.data = '0x'
   }
 
   noteGuaranteed(swapTx, minBuyAmount)
@@ -802,6 +804,7 @@ async function shapeMentoResponse(input: {
       ),
       { to: MENTO_ROUTER_ADDRESS, data, value: '0' },
     ]
+    swapTx.data = '0x'
   }
 
   noteGuaranteed(swapTx, minOut)
