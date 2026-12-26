@@ -140,6 +140,9 @@ class SwapTargetNotAllowedError extends Error {
   }
 }
 
+// Thrown when a pinned quote skips Squid; not an upstream failure.
+class SquidSkippedError extends Error {}
+
 const METRIC_ROUTE: Readonly<Record<SwapProvider, string>> = {
   squid: 'squid',
   'uniswap-v4': 'uniswap_v4',
@@ -945,9 +948,10 @@ interface QuoteOutcome {
 
 async function runQuote(
   query: Record<string, string>,
-  opts: { emitEvents?: boolean } = {},
+  opts: { emitEvents?: boolean; only?: SwapProvider } = {},
 ): Promise<QuoteOutcome> {
   const emitEvents = opts.emitEvents !== false
+  const allows = (provider: SwapProvider): boolean => !opts.only || opts.only === provider
   // Read process.env directly (rather than via the zod-frozen env proxy) so
   // tests can flip the value at runtime; zod already validated at boot.
   const integratorId = process.env.SQUID_INTEGRATOR_ID
@@ -1041,6 +1045,7 @@ async function runQuote(
     : null
 
   try {
+    if (!allows('squid')) throw new SquidSkippedError()
     const upstream = await squidRoute(
       {
         fromAddress: input.userAddress,
@@ -1214,6 +1219,8 @@ async function runQuote(
   } catch (err) {
     if (err instanceof SwapTargetNotAllowedError) {
       reportTargetNotAllowed(err.provider)
+    } else if (err instanceof SquidSkippedError) {
+      // pinned to another provider
     } else {
       log.warn('squid upstream error:', err instanceof Error ? err.message : err)
       reportUpstreamFailure({
@@ -1254,6 +1261,7 @@ async function runQuote(
     // primary user-benefit of the executor: weekend swaps stop 502ing.
     if (
       uniswapExecuteActive &&
+      allows('uniswap-v4') &&
       uniswapResultOnSquidFail !== null &&
       !(uniswapResultOnSquidFail instanceof Error) &&
       uniswapDirection !== null
@@ -1286,6 +1294,7 @@ async function runQuote(
 
     const v3Eligible =
       chainOn &&
+      allows('uniswap-v3') &&
       !input.sellIsNative &&
       !input.buyIsNative &&
       input.sellNetworkId === input.buyNetworkId &&
@@ -1322,6 +1331,7 @@ async function runQuote(
 
     const mixedRoute =
       chainOn &&
+      allows('uniswap-v4') &&
       !input.sellIsNative &&
       !input.buyIsNative &&
       input.sellNetworkId === input.buyNetworkId &&
@@ -1359,6 +1369,7 @@ async function runQuote(
 
     const mentoRoute =
       chainOn &&
+      allows('mento') &&
       !input.sellIsNative &&
       !input.buyIsNative &&
       input.sellNetworkId === input.buyNetworkId &&
@@ -1506,13 +1517,37 @@ async function runExactOutQuote(query: Record<string, string>): Promise<QuoteOut
   const feeBips = BigInt(readIntegratorFee()?.bips ?? 0)
   let sell = (estimate * (10000n + slippageBps + feeBips + EXACT_OUT_PAD_BPS)) / 10000n + 1n
 
+  // Re-quotes stay on the provider that answered first, so one request
+  // never walks the whole chain more than once.
+  let pinned: SwapProvider | undefined
   for (let attempt = 0; attempt < EXACT_OUT_MAX_ATTEMPTS; attempt++) {
-    const out = await runQuote({ ...rest, sellAmount: sell.toString() })
+    const out = await runQuote(
+      { ...rest, sellAmount: sell.toString() },
+      { emitEvents: false, only: pinned },
+    )
     if (out.status !== 200) return out
     const guaranteed = readGuaranteedBuyAmount(out.body)
     if (guaranteed === null || guaranteed === 0n) return exactOutNotCovered()
+    const body = out.body as {
+      unvalidatedSwapTransaction?: { buyAmount?: string }
+      details?: Record<string, unknown>
+    }
+    pinned ??= body.details?.swapProvider as SwapProvider | undefined
     if (guaranteed >= target) {
-      const body = out.body as { details?: Record<string, unknown> }
+      logStatsigEvent({
+        walletAddress: parsed.data.userAddress,
+        event: 'swap_quote_returned',
+        value: body.unvalidatedSwapTransaction?.buyAmount ?? '0',
+        metadata: {
+          provider: pinned ?? 'unknown',
+          sellToken: parsed.data.sellToken,
+          buyToken: parsed.data.buyToken,
+          sellAmount: sell.toString(),
+          quoteOnly: parsed.data.quoteOnly,
+          cached: 'false',
+          exactOut: 'true',
+        },
+      })
       return {
         status: 200,
         body: { ...body, details: { ...body.details, requestedBuyAmount: target.toString() } },

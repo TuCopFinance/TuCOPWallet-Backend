@@ -1174,6 +1174,23 @@ describe('GET /api/swap/quote', () => {
         expect(fetchSpy).toHaveBeenCalledTimes(5)
       })
 
+      it('re-quotes stay on the provider that answered first', async () => {
+        mockGetUniswapV3Quote.mockResolvedValue({
+          path: V3_PATH,
+          amountOut: 999_000n,
+          gasEstimate: 80_000n,
+        })
+        fetchSpy.mockResolvedValueOnce(squidRouted(SQUID_ROUTER))
+        fetchSpy.mockResolvedValueOnce(squidRouted(SWAP_TARGET))
+        const res = await request(app).get('/api/swap/quote?' + exactOut('999500'))
+        expect(res.status).toBe(502)
+        expect(res.body.error).toBe('exact_out_not_covered')
+        // reverse quote + first forward quote only; re-quotes skip Squid
+        expect(fetchSpy).toHaveBeenCalledTimes(2)
+        expect(mockGetUniswapV3Quote).toHaveBeenCalledTimes(4)
+        expect(mockGetMentoQuote).not.toHaveBeenCalled()
+      })
+
       it('rejects buyAmount together with sellAmount', async () => {
         const q = paramsTo() + '&buyAmount=990000'
         const res = await request(app).get('/api/swap/quote?' + q)
