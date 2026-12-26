@@ -50,7 +50,11 @@ export const RELEASED_STATUSES: ReadonlyArray<string> = [
   'canceled',
   'refunded',
 ]
-export const COMPLETED_STATUSES: ReadonlyArray<string> = ['COMPLETED', 'completed', 'received']
+export const COMPLETED_STATUSES: ReadonlyArray<string> = ['COMPLETED', 'completed']
+// A Direct deposit is charged when the payment is received, and the USDC is
+// delivered later (completed). Received already holds no open slot, but only
+// a delivered one proves a wallet or counts toward a level.
+const SETTLED_STATUSES: ReadonlyArray<string> = [...COMPLETED_STATUSES, 'received']
 // A reservation older than this was left behind by a request that never
 // finished (process restart mid-call) and stops counting.
 const STALE_RESERVATION_MS = 10 * 60 * 1000
@@ -200,7 +204,7 @@ export async function loadUsage(
       day,
       month,
       RELEASED_STATUSES,
-      COMPLETED_STATUSES,
+      SETTLED_STATUSES,
       staleBefore,
       unconfirmedBefore,
       lateProofAfter,
@@ -798,6 +802,7 @@ export async function confirm(
       status,
       at: hold.created_at,
       statusAt: statusAt ?? undefined,
+      wallet: hold.wallet_address,
     })
   }
   await dropRetriedHolds(db, hold)
@@ -854,14 +859,17 @@ export async function recordOperation(
     // A deposit reported in fiat: the amount, and the rate that turned it into
     // `amount` (null when there was none yet and `amount` is 0 for now).
     fiat?: { amount: string; currency: string; rate: string | null; rateAt: Date | null }
+    // The signing wallet of a P2P hold, so an unproven wallet's operation
+    // stays out of the document's total.
+    wallet?: string | null
   },
 ): Promise<void> {
   await ensureClient(db, args.clientKey)
   await db.query(
     `INSERT INTO ramp_client_operations
        (operation_id, client_key, service, amount_units, status, status_at, created_at,
-        fiat_amount, fiat_currency, fx_rate, fx_rate_at)
-     VALUES ($1, $2, $3, $4, $5, $7, coalesce($6, now()), $8::numeric, $9, $10::numeric, $11)
+        fiat_amount, fiat_currency, fx_rate, fx_rate_at, wallet_address)
+     VALUES ($1, $2, $3, $4, $5, $7, coalesce($6, now()), $8::numeric, $9, $10::numeric, $11, $12)
      ON CONFLICT (operation_id) DO NOTHING`,
     [
       args.operationId,
@@ -875,6 +883,7 @@ export async function recordOperation(
       args.fiat?.currency ?? null,
       args.fiat?.rate ?? null,
       args.fiat?.rateAt ?? null,
+      args.wallet ?? null,
     ],
   )
   await applyPendingStatus(db, args.operationId)
@@ -889,14 +898,21 @@ export interface StatusChange {
 
 // A status for an operation we have not recorded yet (the webhook beat the
 // proxy's confirm) waits here, newest kept, until the operation shows up.
-async function parkStatus(db: Queryable, operationId: string, status: string, at: Date): Promise<void> {
+async function parkStatus(
+  db: Queryable,
+  operationId: string,
+  status: string,
+  at: Date,
+  amountUnits: bigint | null,
+): Promise<void> {
   await db.query(
-    `INSERT INTO ramp_client_pending_statuses (operation_id, status, status_at)
-     VALUES ($1, $2, $3)
+    `INSERT INTO ramp_client_pending_statuses (operation_id, status, status_at, amount_units)
+     VALUES ($1, $2, $3, $4::numeric)
      ON CONFLICT (operation_id) DO UPDATE
-       SET status = EXCLUDED.status, status_at = EXCLUDED.status_at
+       SET status = EXCLUDED.status, status_at = EXCLUDED.status_at,
+           amount_units = coalesce(EXCLUDED.amount_units, ramp_client_pending_statuses.amount_units)
        WHERE ramp_client_pending_statuses.status_at <= EXCLUDED.status_at`,
-    [operationId, status, at],
+    [operationId, status, at, amountUnits === null ? null : amountUnits.toString()],
   )
   // Statuses of orders never made through this proxy would park forever.
   const purged = await db.query(
@@ -915,9 +931,10 @@ export async function applyPendingStatus(db: Queryable, operationId: string): Pr
        DELETE FROM ramp_client_pending_statuses
         WHERE operation_id = $1
           AND EXISTS (SELECT 1 FROM ramp_client_operations WHERE operation_id = $1)
-       RETURNING status, status_at
+       RETURNING status, status_at, amount_units
      )
-     UPDATE ramp_client_operations o SET status = p.status, status_at = p.status_at
+     UPDATE ramp_client_operations o SET status = p.status, status_at = p.status_at,
+            amount_units = coalesce(p.amount_units, o.amount_units)
        FROM p
       WHERE o.operation_id = $1 AND (o.status_at IS NULL OR o.status_at <= p.status_at)
       RETURNING o.client_key, o.service, o.status, o.status_at`,
@@ -940,17 +957,21 @@ async function recordStatusIncident(db: Queryable, change: StatusChange): Promis
 
 // Webhooks can arrive out of order; an older status never overwrites a newer.
 // One that arrives before the operation is recorded is parked, not dropped.
+// Any status can follow any other, a final one included: upstream reopens
+// orders. A notice with the same status again carries a corrected amount.
 export async function updateOperationStatus(
   db: Queryable,
   operationId: string,
   status: string,
   at: Date,
+  amountUnits: bigint | null = null,
 ): Promise<StatusChange | null> {
   const { rows } = await db.query<{ client_key: string; service: Service }>(
-    `UPDATE ramp_client_operations SET status = $2, status_at = $3
+    `UPDATE ramp_client_operations SET status = $2, status_at = $3,
+            amount_units = coalesce($4::numeric, amount_units)
       WHERE operation_id = $1 AND (status_at IS NULL OR status_at <= $3)
       RETURNING client_key, service`,
-    [operationId, status, at],
+    [operationId, status, at, amountUnits === null ? null : amountUnits.toString()],
   )
   const row = rows[0]
   if (row) {
@@ -961,7 +982,7 @@ export async function updateOperationStatus(
   }
   const known = await db.query('SELECT 1 FROM ramp_client_operations WHERE operation_id = $1', [operationId])
   if ((known.rowCount ?? 0) > 0) return null
-  await parkStatus(db, operationId, status, at)
+  await parkStatus(db, operationId, status, at, amountUnits)
   // The operation may have been recorded between the two statements above.
   return applyPendingStatus(db, operationId)
 }

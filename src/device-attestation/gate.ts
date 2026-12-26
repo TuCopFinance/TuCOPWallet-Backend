@@ -1,4 +1,6 @@
+import type { Response } from 'express'
 import { env } from '../lib/env'
+import { sendError } from '../lib/httpError'
 import { deviceMissing, deviceMode, devicePassed, deviceSignal } from './signals'
 import { readSession } from './tokens'
 
@@ -19,6 +21,15 @@ const MARKERS: ReadonlyArray<string> = ['unsupported', 'locked', 'failed']
 export interface GateRejection {
   status: number
   code: string
+}
+
+// The app waits this long before it asks again, so a check that is down is
+// not retried in a loop.
+const DEVICE_RETRY_AFTER_SECONDS = '600'
+
+export function sendDeviceRejection(res: Response, rejection: GateRejection): Response {
+  if (rejection.status === 503) res.setHeader('Retry-After', DEVICE_RETRY_AFTER_SECONDS)
+  return sendError(res, rejection.status, rejection.code)
 }
 
 export interface GateRequest {

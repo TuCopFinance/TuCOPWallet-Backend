@@ -22,13 +22,16 @@ import { Sentry } from './sentry'
 //     answering 200 with block=0, which stalled an indexer for three days
 //     while every health check looked green. Do not "fix" this by moving it
 //     to the front.
-//   - Each endpoint has its own consecutive-failure counter. After
+//   - Each endpoint has its own consecutive-failure counter per method
+//     group (eth_getLogs apart from everything else, because a log range a
+//     provider refuses says nothing about its other methods). After
 //     `SKIP_AFTER_FAILURES` consecutive failures the endpoint is skipped
-//     for `SKIP_DURATION_MS` before being reconsidered. A success at any
-//     time resets the counter.
+//     for that group for `SKIP_DURATION_MS` before being reconsidered. A
+//     success at any time resets the counter.
 //   - `withFallback` iterates the endpoint list and calls the caller's
-//     `invoke(client)` on each until one succeeds. Throws only when every
-//     non-skipped endpoint has failed.
+//     `invoke(client)` on each until one succeeds. When every endpoint is
+//     in its skip window, they are all tried anyway rather than failing
+//     without a single attempt.
 //
 // The tx-indexer backfill consumes this so a long-running scan doesn't die
 // on a single provider's rate limit. The Neeru indexer's own copy stays
@@ -67,11 +70,21 @@ export interface FallbackExecutor {
   getSkippedEndpoints(): ReadonlyArray<{ url: string; skipUntilMs: number }>
 }
 
+type MethodGroup = 'logs' | 'other'
+
+function methodGroup(label: string): MethodGroup {
+  return /getlogs/i.test(label) ? 'logs' : 'other'
+}
+
+interface SkipState {
+  consecutiveFailures: number
+  skipUntilMs: number | null
+}
+
 interface EndpointState {
   url: string
   client: PublicClient
-  consecutiveFailures: number
-  skipUntilMs: number | null
+  skip: Record<MethodGroup, SkipState>
 }
 
 export interface CreateExecutorOptions {
@@ -90,45 +103,54 @@ export function createCeloFallbackExecutor(
   const endpoints: EndpointState[] = urls.map((url) => ({
     url,
     client: factory(url),
-    consecutiveFailures: 0,
-    skipUntilMs: null,
+    skip: {
+      logs: { consecutiveFailures: 0, skipUntilMs: null },
+      other: { consecutiveFailures: 0, skipUntilMs: null },
+    },
   }))
 
-  function isSkipped(e: EndpointState): boolean {
-    if (e.skipUntilMs == null) return false
-    if (now() >= e.skipUntilMs) {
-      e.skipUntilMs = null
-      e.consecutiveFailures = 0
+  function isSkipped(st: SkipState): boolean {
+    if (st.skipUntilMs == null) return false
+    if (now() >= st.skipUntilMs) {
+      st.skipUntilMs = null
+      st.consecutiveFailures = 0
       return false
     }
     return true
   }
 
-  function recordFailure(e: EndpointState): void {
-    e.consecutiveFailures += 1
-    if (e.consecutiveFailures >= SKIP_AFTER_FAILURES) {
-      e.skipUntilMs = now() + SKIP_DURATION_MS
+  function recordFailure(e: EndpointState, group: MethodGroup): void {
+    const st = e.skip[group]
+    st.consecutiveFailures += 1
+    if (st.consecutiveFailures >= SKIP_AFTER_FAILURES && st.skipUntilMs == null) {
+      st.skipUntilMs = now() + SKIP_DURATION_MS
       log.warn(
-        `endpoint skipped for ${SKIP_DURATION_MS}ms after ${e.consecutiveFailures} consecutive failures: ${redactUrl(e.url)}`,
+        `endpoint skipped for ${group} calls for ${SKIP_DURATION_MS}ms after ${st.consecutiveFailures} consecutive failures: ${redactUrl(e.url)}`,
       )
     }
   }
 
-  function recordSuccess(e: EndpointState): void {
-    e.consecutiveFailures = 0
-    e.skipUntilMs = null
+  function recordSuccess(e: EndpointState, group: MethodGroup): void {
+    e.skip[group].consecutiveFailures = 0
+    e.skip[group].skipUntilMs = null
   }
 
   return {
     async withFallback(label, invoke) {
+      const group = methodGroup(label)
       const errors: Array<{ url: string; error: string }> = []
+      const live = endpoints.filter((e) => !isSkipped(e.skip[group]))
       for (const e of endpoints) {
-        if (isSkipped(e)) {
+        if (!live.includes(e)) {
           celoRpcEndpointUsedTotal
             .labels({ provider: providerNameFromUrl(e.url), outcome: 'skip' })
             .inc()
-          continue
         }
+      }
+      // Every endpoint in its skip window: try them all instead of failing
+      // without a single attempt.
+      const candidates = live.length > 0 ? live : endpoints
+      for (const e of candidates) {
         const provider = providerNameFromUrl(e.url)
         try {
           // Sentry span per endpoint attempt. Nested spans (e.g. the viem
@@ -145,30 +167,40 @@ export function createCeloFallbackExecutor(
             },
             () => invoke(e.client),
           )
-          recordSuccess(e)
+          recordSuccess(e, group)
           celoRpcEndpointUsedTotal
             .labels({ provider, outcome: 'ok' })
             .inc()
           return result
         } catch (err) {
-          const message = scrubString(err instanceof Error ? err.message : String(err))
+          const raw = err instanceof Error ? err.message : String(err)
+          const name = err instanceof Error ? err.name : typeof err
+          const message = scrubString(raw.trim() === '' ? `${name} with no message` : raw)
           const safeUrl = redactUrl(e.url)
           errors.push({ url: safeUrl, error: message })
-          recordFailure(e)
+          recordFailure(e, group)
           celoRpcEndpointUsedTotal
             .labels({ provider, outcome: 'error' })
             .inc()
           log.warn(`RPC ${label} failed on ${provider} (${safeUrl}): ${message} - falling back`)
         }
       }
-      const summary = errors.map((x) => `${x.url}: ${x.error}`).join(' | ')
+      const summary =
+        errors.length > 0
+          ? errors.map((x) => `${x.url}: ${x.error}`).join(' | ')
+          : 'no endpoints configured'
       reportUpstreamFailure({ feature: 'rpc', provider: 'celo_rpc', action: label, level: 'error' })
       throw new Error(`all RPC endpoints failed for ${label} - ${summary}`)
     },
     getSkippedEndpoints() {
       return endpoints
-        .filter((e) => e.skipUntilMs != null)
-        .map((e) => ({ url: e.url, skipUntilMs: e.skipUntilMs as number }))
+        .map((e) => {
+          const until = [e.skip.logs.skipUntilMs, e.skip.other.skipUntilMs].filter(
+            (v): v is number => v != null,
+          )
+          return until.length > 0 ? { url: e.url, skipUntilMs: Math.max(...until) } : null
+        })
+        .filter((v): v is { url: string; skipUntilMs: number } => v !== null)
     },
   }
 }

@@ -96,6 +96,16 @@ interface OrderUpdate {
   kind: string
   status: string
   updatedAt: string
+  amountUnits: bigint | null
+}
+
+// The order's COP amount as upstream holds it now, which a correction can
+// change. Counted the way the order was held: whole pesos, rounded up.
+function readAmountUnits(source: Record<string, unknown>): bigint | null {
+  const value = source.gross_amount_cop
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null
+  const units = Math.ceil(value)
+  return units <= Number.MAX_SAFE_INTEGER ? BigInt(units) : null
 }
 
 function readString(source: Record<string, unknown>, key: string): string | null {
@@ -115,7 +125,7 @@ function parseOrderUpdate(data: unknown): OrderUpdate | null {
   const updatedAt = readString(row, 'updated_at')
   if (!orderId || !kind || !status || !updatedAt) return null
   if (Number.isNaN(Date.parse(updatedAt))) return null
-  return { orderId, kind, status, updatedAt }
+  return { orderId, kind, status, updatedAt, amountUnits: readAmountUnits(row) }
 }
 
 router.use(WEBHOOK_PATH, express.raw({ type: '*/*', limit: MAX_BODY_BYTES }))
@@ -233,7 +243,7 @@ router.post(WEBHOOK_PATH, async (req: Request, res: Response) => {
       const stored = (result.rowCount ?? 0) > 0
       if (stored) {
         const account = () =>
-          updateOperationStatus(q, update.orderId, update.status, new Date(update.updatedAt))
+          updateOperationStatus(q, update.orderId, update.status, new Date(update.updatedAt), update.amountUnits)
         if (env.RAMP_CLIENT_LIMITS_ENABLED) await account()
         else await accountBestEffort(q, account, { source: 'p2p', type })
       }

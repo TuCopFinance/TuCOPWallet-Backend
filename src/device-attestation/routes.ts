@@ -17,7 +17,7 @@ import {
   type AppleApp,
 } from './apple'
 import { AttestationUnavailableError, verifyPlayIntegrity } from './google'
-import { FRESH_SECONDS } from './gate'
+import { FRESH_SECONDS, sendDeviceRejection } from './gate'
 import { purgeDeviceSessionParties } from './party-binding'
 import { deviceMode, deviceSessionIssued, deviceSignal } from './signals'
 import { bindingHash, challengeId, issueChallenge, issueSession, pseudonym, readChallenge } from './tokens'
@@ -147,7 +147,7 @@ router.post(SESSION_PATH, async (req: Request, res: Response) => {
   if (!secret) return res.json({ required: false })
   const enforced = deviceMode() === 'enforce'
   const db = getDb()
-  if (!db) return sendError(res, 503, 'device_check_unavailable')
+  if (!db) return sendDeviceRejection(res, { status: 503, code: 'device_check_unavailable' })
 
   const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)
   const body = parseBody(rawBody)
@@ -198,7 +198,7 @@ router.post(SESSION_PATH, async (req: Request, res: Response) => {
       action: 'device_session',
       platform: body.platform,
     })
-    return sendError(res, 503, 'device_check_unavailable')
+    return sendDeviceRejection(res, { status: 503, code: 'device_check_unavailable' })
   }
 
   const issuedAt = Math.floor(now.getTime() / 1000)

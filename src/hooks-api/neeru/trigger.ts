@@ -346,6 +346,23 @@ interface OpenPositionRow {
   position_id: string
 }
 
+// The chain is the source of truth: a row it shows closed would otherwise
+// keep being listed as open. The indexer fills in the close details if it
+// reaches that block later.
+async function markClosedFromChain(db: Pool, positionId: string): Promise<void> {
+  try {
+    const { rowCount } = await db.query(
+      'UPDATE neeru_positions SET closed = TRUE, updated_at = now() WHERE position_id = $1 AND closed = FALSE',
+      [positionId],
+    )
+    if ((rowCount ?? 0) > 0) {
+      log.warn(JSON.stringify({ event: 'neeru_position_closed_from_chain', position_id: positionId }))
+    }
+  } catch (err) {
+    log.warn(`position close from chain not saved: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
 async function preflightWithdraw(
   args: BuildWithdrawTxsArgs,
 ): Promise<{ positionIdBn: bigint }> {
@@ -383,6 +400,7 @@ async function preflightWithdraw(
     throw new Error('POSITION_NOT_OWNED')
   }
   if (closedFlag) {
+    await markClosedFromChain(db, positionId)
     throw new Error('POSITION_ALREADY_CLOSED')
   }
 

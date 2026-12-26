@@ -194,4 +194,21 @@ describe('reportUpstreamFailure', () => {
     expect(ctx.extra.detail).not.toContain('zzz')
     expect(ctx.tags).toMatchObject({ feature: 'hooks_api', provider: 'bridge', action: 'positions' })
   })
+
+  it('holds a repeat for the longer window a caller asks for', () => {
+    const now = jest.spyOn(Date, 'now')
+    try {
+      const f = { feature: 'ramp', provider: 'ramp', action: 'integrator', status: 'api_key_suspended', windowMs: 600_000 }
+      now.mockReturnValue(1_000_000)
+      reportUpstreamFailure(f)
+      now.mockReturnValue(1_000_000 + 120_000)
+      reportUpstreamFailure(f)
+      expect(captureMessage).toHaveBeenCalledTimes(1)
+      now.mockReturnValue(1_000_000 + 600_000)
+      reportUpstreamFailure(f)
+      expect(captureMessage).toHaveBeenCalledTimes(2)
+    } finally {
+      now.mockRestore()
+    }
+  })
 })

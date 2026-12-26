@@ -29,7 +29,7 @@ export function hashWalletAddress(address: string | undefined): string | undefin
   return `wp_${digest.slice(0, 16)}`
 }
 
-const ADDRESS_RE = /(?<![0-9a-fA-F])0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g
+const ADDRESS_RE = /(?<![0-9a-fA-F])0[xX][0-9a-fA-F]{40}(?![0-9a-fA-F])/g
 
 export function pseudonymizeAddresses(text: string): string {
   return text.replace(ADDRESS_RE, (a) => hashWalletAddress(a) as string)
