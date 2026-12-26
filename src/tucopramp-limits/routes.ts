@@ -48,6 +48,10 @@ router.get(CLIENT_LIMITS_PATH, async (req: Request, res: Response) => {
   const db = getDb()
   if (!db) {
     setErrorTags(res, { action: 'client_limits', error_code: 'client_limits_unavailable' })
+    reportLimitsFailure('tucopramp_client_limits_read_failed', new Error('no database configured'), {
+      action: 'client_limits',
+    })
+    markCaptured(res)
     return res.status(503).json({ code: 'client_limits_unavailable' })
   }
 
