@@ -41,6 +41,15 @@ jest.mock('../lib/uniswapV3', () => {
   }
 })
 
+const mockGetMixedQuote: jest.Mock = jest.fn()
+jest.mock('../lib/uniswapMixed', () => {
+  const actual = jest.requireActual('../lib/uniswapMixed')
+  return {
+    ...actual,
+    getMixedQuote: (route: unknown, amountIn: bigint) => mockGetMixedQuote(route, amountIn),
+  }
+})
+
 const mockGetPermit2AllowanceInfo: jest.Mock = jest.fn()
 const mockIsEip7702Delegated: jest.Mock = jest.fn()
 const mockGetErc20Allowance: jest.Mock = jest.fn()
@@ -1075,6 +1084,8 @@ describe('GET /api/swap/quote', () => {
     const SQUID_ROUTER = '0xce16F69375520ab01377ce7B88f5BA8C48F8D666'
     const V3_ROUTER = '0x5615cdab10dc425a742d643d949a7f474c01abc4'
     const COLLECTOR = '0x17CD032F61998cD0E8e9AF87c8390b98496b9354'
+    const UNIVERSAL_ROUTER = '0x8b844f885672f333bc0042cb669255f93a4c1e6b'
+    const PERMIT2 = '0x000000000022d473030f116ddee9f6b43ac78ba3'
     const V3_PATH = ('0x' + USDC.slice(2) + '000064' + USDT.slice(2)) as `0x${string}`
 
     function squidRouted(target: string): Response {
@@ -1100,6 +1111,7 @@ describe('GET /api/swap/quote', () => {
       mockIsUsdtCopmPair.mockReset()
       mockIsUsdtCopmPair.mockReturnValue(null)
       mockGetUniswapV3Quote.mockReset()
+      mockGetMixedQuote.mockReset()
       mockIsEip7702Delegated.mockReset()
       mockIsEip7702Delegated.mockResolvedValue(false)
       mockGetErc20Allowance.mockReset()
@@ -1243,14 +1255,60 @@ describe('GET /api/swap/quote', () => {
       expect(await routeCount('uniswap_v3', 'error')).toBe(v3ErrBefore + 1)
     })
 
-    it('a pair with no V3 route (COPm): V3 is not asked', async () => {
+    it('COPm -> USDC for a non-7702 wallet: V3 is not asked, V4+V3 is not served', async () => {
+      mockGetMixedQuote.mockResolvedValueOnce({ amountOut: 9_900_000n, gasEstimate: 100_000n })
       fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
       const res = await request(app).get(
         '/api/swap/quote?' + paramsTo({ sellToken: COPM, buyToken: USDC }),
       )
       expect(res.status).toBe(502)
-      expect(res.body.providers_tried).toEqual(['squid'])
+      expect(res.body.providers_tried).toEqual(['squid', 'uniswap-v4'])
       expect(mockGetUniswapV3Quote).not.toHaveBeenCalled()
+    })
+
+    it('COPm -> USDC for a 7702 wallet: V4+V3 batch with Permit2 approve and the router call', async () => {
+      process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
+      process.env.SQUID_INTEGRATOR_FEE_ADDRESS = COLLECTOR
+      process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = '0.5'
+      mockIsEip7702Delegated.mockResolvedValue(true)
+      mockGetErc20Allowance.mockResolvedValue(0n)
+      mockGetMixedQuote.mockResolvedValueOnce({ amountOut: 9_900_000n, gasEstimate: 100_000n })
+      fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+      const before = await routeCount('uniswap_v4_v3', 'fallback')
+
+      const res = await request(app).get(
+        '/api/swap/quote?' + paramsTo({ sellToken: COPM, buyToken: USDC, sellAmount: '37000000000000000000000' }),
+      )
+
+      expect(res.status).toBe(200)
+      const tx = res.body.unvalidatedSwapTransaction
+      expect(res.body.details.swapProvider).toBe('uniswap-v4')
+      expect(tx.to).toBe(UNIVERSAL_ROUTER)
+      expect(tx.allowanceTarget).toBe(PERMIT2)
+      expect(tx.data).toBe('0x')
+      expect(tx.buyAmount).toBe('9850500')
+      expect(tx.appFeePercentageIncludedInPrice).toBe('0.5')
+      const calls = res.body.details.batchCalls
+      expect(calls.map((c: { to: string }) => c.to)).toEqual([COPM, PERMIT2, UNIVERSAL_ROUTER])
+      expect(calls[0].data.slice(34, 74)).toBe(PERMIT2.slice(2).toLowerCase())
+      expect(calls[2].data.slice(0, 10)).toBe('0x3593564c')
+      const expiry = Number(BigInt('0x' + calls[1].data.slice(10 + 64 * 3, 10 + 64 * 4)))
+      const now = Math.floor(Date.now() / 1000)
+      expect(expiry).toBeGreaterThan(now + 500)
+      expect(expiry).toBeLessThanOrEqual(now + 610)
+      expect(res.body.details.fee).toEqual({ percentage: '0.5', collection: 'in_swap', recipient: COLLECTOR })
+      expect(mockGetErc20Allowance).toHaveBeenCalledWith(COPM, USER, PERMIT2)
+      expect(await routeCount('uniswap_v4_v3', 'fallback')).toBe(before + 1)
+    })
+
+    it('USDT -> COPm keeps the single V4 pool path only (no V4+V3 attempt)', async () => {
+      fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+      const res = await request(app).get(
+        '/api/swap/quote?' + paramsTo({ sellToken: USDT, buyToken: COPM }),
+      )
+      expect(res.status).toBe(502)
+      expect(res.body.providers_tried).toEqual(['squid'])
+      expect(mockGetMixedQuote).not.toHaveBeenCalled()
     })
 
     it('a V3 quoter error falls through to the error envelope', async () => {
