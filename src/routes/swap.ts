@@ -695,13 +695,14 @@ async function shapeMixedResponse(input: {
   const minBuyAmount = (grossMinOut * keep) / 10000n
   const nowSec = BigInt(Math.floor(Date.now() / 1000))
 
+  const execDeadline = nowSec + 300n
   const data = buildMixedSwapCalldata({
     route: input.route,
     buyToken: input.buyToken,
     recipient: input.userAddress,
     amountIn: sellAmountBn,
     grossMinOut,
-    deadline: nowSec + 300n,
+    deadline: execDeadline,
     fee:
       feeBips > 0 && input.collectFees
         ? {
@@ -732,7 +733,9 @@ async function shapeMixedResponse(input: {
       err instanceof Error ? err.message : err,
     )
   }
-  const approveExpiration = Number(nowSec + 365n * 24n * 3600n)
+  // The batch is atomic, so the Permit2 allowance only has to outlive the
+  // router deadline.
+  const approveExpiration = Number(execDeadline + 300n)
 
   const swapTx: Record<string, unknown> = {
     swapType: 'same-chain',
