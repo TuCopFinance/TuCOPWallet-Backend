@@ -1635,6 +1635,17 @@ async function runQuote(
         quoteOnly: input.quoteOnly,
       })
     }
+    const fallbacks: FallbackCandidate[] = []
+    const serveFallback = async (winner: FallbackCandidate): Promise<QuoteOutcome> => {
+      for (const f of fallbacks) {
+        if (f !== winner) swapQuoteRouteTotal.inc({ route: f.route, outcome: 'outbid' })
+      }
+      swapQuoteRouteTotal.inc({ route: winner.route, outcome: 'fallback' })
+      return {
+        status: 200,
+        body: await withImpactDetails(withChainDetails(winner.payload, input, collectFees), input.sellToken, input.buyToken),
+      }
+    }
     // Fase 2: when the executor flag is on AND Uniswap gave us a quote,
     // serve the Uniswap response even though Squid failed. This is the
     // primary user-benefit of the executor: weekend swaps stop 502ing.
@@ -1669,13 +1680,12 @@ async function runQuote(
         return { status: 200, body: payload }
       }
       if (quoteTargetsAllowed('uniswap-v4', payload, input.sellToken)) {
-        swapQuoteRouteTotal.inc({ route: 'uniswap_v4', outcome: 'fallback' })
-        return {
-          status: 200,
-          body: await withImpactDetails(withChainDetails(payload, input, collectFees), input.sellToken, input.buyToken),
-        }
+        const candidate = { route: 'uniswap_v4', payload }
+        if (fallbackPickFirst()) return serveFallback(candidate)
+        fallbacks.push(candidate)
+      } else {
+        reportTargetNotAllowed('uniswap-v4')
       }
-      reportTargetNotAllowed('uniswap-v4')
     }
 
     const providersTried: SwapProvider[] = ['squid']
@@ -1724,13 +1734,10 @@ async function runQuote(
           : null
         if (v3Payload) setEstimatedImpact(v3Payload, v3Impact)
         if (v3Payload && quoteTargetsAllowed('uniswap-v3', v3Payload, input.sellToken)) {
-          swapQuoteRouteTotal.inc({ route: 'uniswap_v3', outcome: 'fallback' })
-          return {
-            status: 200,
-            body: await withImpactDetails(withChainDetails(v3Payload, input, collectFees), input.sellToken, input.buyToken),
-          }
-        }
-        if (v3Payload) reportTargetNotAllowed('uniswap-v3')
+          const candidate = { route: 'uniswap_v3', payload: v3Payload }
+          if (fallbackPickFirst()) return serveFallback(candidate)
+          fallbacks.push(candidate)
+        } else if (v3Payload) reportTargetNotAllowed('uniswap-v3')
       } catch (v3Err) {
         providerFailed = true
         log.warn('uniswap v3 fallback failed:', v3Err instanceof Error ? v3Err.message : v3Err)
@@ -1799,13 +1806,10 @@ async function runQuote(
           : null
         if (mixedPayload) setEstimatedImpact(mixedPayload, mixedImpact)
         if (mixedPayload && quoteTargetsAllowed('uniswap-v4', mixedPayload, input.sellToken)) {
-          swapQuoteRouteTotal.inc({ route: 'uniswap_v4_v3', outcome: 'fallback' })
-          return {
-            status: 200,
-            body: await withImpactDetails(withChainDetails(mixedPayload, input, collectFees), input.sellToken, input.buyToken),
-          }
-        }
-        if (mixedPayload) reportTargetNotAllowed('uniswap-v4')
+          const candidate = { route: 'uniswap_v4_v3', payload: mixedPayload }
+          if (fallbackPickFirst()) return serveFallback(candidate)
+          fallbacks.push(candidate)
+        } else if (mixedPayload) reportTargetNotAllowed('uniswap-v4')
       } catch (mixedErr) {
         providerFailed = true
         log.warn(
@@ -1846,18 +1850,17 @@ async function runQuote(
             collectFees?.integratorAddress,
           )
         ) {
-          swapQuoteRouteTotal.inc({ route: 'mento', outcome: 'fallback' })
-          return {
-            status: 200,
-            body: await withImpactDetails(withChainDetails(mentoPayload, input, collectFees), input.sellToken, input.buyToken),
-          }
-        }
-        if (mentoPayload) reportTargetNotAllowed('mento')
+          const candidate = { route: 'mento', payload: mentoPayload }
+          if (fallbackPickFirst()) return serveFallback(candidate)
+          fallbacks.push(candidate)
+        } else if (mentoPayload) reportTargetNotAllowed('mento')
       } catch (mentoErr) {
         providerFailed = true
         log.warn('mento fallback failed:', mentoErr instanceof Error ? mentoErr.message : mentoErr)
       }
     }
+
+    if (fallbacks.length > 0) return serveFallback(pickBestFallback(fallbacks))
 
     swapQuoteRouteTotal.inc({ route: 'squid', outcome: 'error' })
     if (uniswapExecuteActive) {
@@ -1920,6 +1923,38 @@ function readBuyAmount(body: unknown): bigint | null {
   const v = (body as { unvalidatedSwapTransaction?: { buyAmount?: unknown } })
     .unvalidatedSwapTransaction?.buyAmount
   return typeof v === 'string' && /^\d+$/.test(v) ? BigInt(v) : null
+}
+
+// Set to 'first' to go back to serving the first fallback that answers.
+function fallbackPickFirst(): boolean {
+  return process.env.SWAP_FALLBACK_PICK === 'first'
+}
+
+interface FallbackCandidate {
+  route: string
+  payload: unknown
+}
+
+// Among the fallbacks that answered (after Squid failed), the one that
+// guarantees the user the most of the buy token wins. Every guaranteed figure
+// is already net of our fee and of slippage. A tie keeps the chain order; a
+// candidate without a figure only wins when none has one.
+export function pickBestFallback<T extends FallbackCandidate>(candidates: readonly T[]): T {
+  let best = candidates[0]!
+  let bestOut = guaranteedOf(best.payload)
+  for (const c of candidates.slice(1)) {
+    const out = guaranteedOf(c.payload)
+    if (out !== null && (bestOut === null || out > bestOut)) {
+      best = c
+      bestOut = out
+    }
+  }
+  return best
+}
+
+function guaranteedOf(payload: unknown): bigint | null {
+  const tx = (payload as { unvalidatedSwapTransaction?: object }).unvalidatedSwapTransaction
+  return tx ? (guaranteedOut.get(tx) ?? null) : null
 }
 
 function readGuaranteedBuyAmount(body: unknown): bigint | null {

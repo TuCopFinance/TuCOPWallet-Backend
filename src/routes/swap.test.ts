@@ -1881,7 +1881,9 @@ describe('GET /api/swap/quote', () => {
         // V3 gives the reverse estimate; only the first forward quote asks Squid
         expect(fetchSpy).toHaveBeenCalledTimes(1)
         expect(mockGetUniswapV3Quote).toHaveBeenCalledTimes(5)
-        expect(mockGetMentoQuote).not.toHaveBeenCalled()
+        // Mento is compared on the reverse estimate and the first forward quote
+        // only; the pinned re-quotes never ask it.
+        expect(mockGetMentoQuote).toHaveBeenCalledTimes(2)
       })
 
       it('reverse estimate does not use Squid when another provider quotes it', async () => {
@@ -2107,6 +2109,82 @@ describe('GET /api/swap/quote', () => {
       const res = await request(app).get('/api/swap/quote?' + paramsTo())
       expect(res.status).toBe(502)
       expect(res.body.providers_tried).toEqual(['squid', 'uniswap-v3', 'mento'])
+    })
+
+    describe('when Squid fails, the fallback that pays the most is served', () => {
+      afterEach(() => {
+        delete process.env.SWAP_FALLBACK_PICK
+      })
+
+      function v3Pays(amountOut: bigint): void {
+        mockGetUniswapV3Quote.mockResolvedValueOnce({ path: V3_PATH, amountOut, gasEstimate: 80_000n })
+      }
+
+      it('Mento pays more than V3: Mento is served and V3 counts as outbid', async () => {
+        v3Pays(990_000n)
+        mockGetMentoQuote.mockResolvedValueOnce({ amountOut: 999_500n })
+        fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+        const mentoBefore = await routeCount('mento', 'fallback')
+        const v3Outbid = await routeCount('uniswap_v3', 'outbid')
+
+        const res = await request(app).get('/api/swap/quote?' + paramsTo())
+
+        expect(res.status).toBe(200)
+        expect(res.body.details.swapProvider).toBe('mento')
+        expect(res.body.unvalidatedSwapTransaction.buyAmount).toBe('999500')
+        expect(BigInt(res.body.details.guaranteedBuyAmount)).toBeLessThan(999_500n)
+        expect(await routeCount('mento', 'fallback')).toBe(mentoBefore + 1)
+        expect(await routeCount('uniswap_v3', 'outbid')).toBe(v3Outbid + 1)
+      })
+
+      it('V3 pays more than Mento: V3 is served', async () => {
+        v3Pays(999_900n)
+        mockGetMentoQuote.mockResolvedValueOnce({ amountOut: 999_500n })
+        fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+        const mentoOutbid = await routeCount('mento', 'outbid')
+
+        const res = await request(app).get('/api/swap/quote?' + paramsTo())
+
+        expect(res.status).toBe(200)
+        expect(res.body.details.swapProvider).toBe('uniswap-v3')
+        expect(await routeCount('mento', 'outbid')).toBe(mentoOutbid + 1)
+      })
+
+      it('a tie keeps the chain order', async () => {
+        v3Pays(999_500n)
+        mockGetMentoQuote.mockResolvedValueOnce({ amountOut: 999_500n })
+        fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+
+        const res = await request(app).get('/api/swap/quote?' + paramsTo())
+
+        expect(res.status).toBe(200)
+        expect(res.body.details.swapProvider).toBe('uniswap-v3')
+      })
+
+      it('SWAP_FALLBACK_PICK=first serves the first answer and does not ask Mento', async () => {
+        process.env.SWAP_FALLBACK_PICK = 'first'
+        v3Pays(990_000n)
+        mockGetMentoQuote.mockResolvedValueOnce({ amountOut: 999_500n })
+        fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+
+        const res = await request(app).get('/api/swap/quote?' + paramsTo())
+
+        expect(res.status).toBe(200)
+        expect(res.body.details.swapProvider).toBe('uniswap-v3')
+        expect(mockGetMentoQuote).not.toHaveBeenCalled()
+      })
+
+      it('a Squid answer is never compared: Squid stays first when it prices', async () => {
+        v3Pays(999_999n)
+        mockGetMentoQuote.mockResolvedValueOnce({ amountOut: 999_999n })
+        fetchSpy.mockResolvedValueOnce(squidRouted(SQUID_ROUTER))
+
+        const res = await request(app).get('/api/swap/quote?' + paramsTo())
+
+        expect(res.status).toBe(200)
+        expect(res.body.details.swapProvider).toBe('squid')
+        expect(mockGetMentoQuote).not.toHaveBeenCalled()
+      })
     })
 
     describe('Mento (last provider)', () => {
