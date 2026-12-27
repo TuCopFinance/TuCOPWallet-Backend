@@ -159,12 +159,11 @@ export const priceProviderTierUsedTotal = new Counter({
 
 // Which endpoint served a Celo RPC call and whether it succeeded. Labels:
 // provider (publicnode|alchemy|forno|blockscout|thirdweb|ankr|drpc|primary|
-// extra-N), outcome (ok|skip|error). Same shape as the price counter so a
-// single Grafana template panel can chart both.
+// other), method (getLogs|getBlockNumber|other), outcome (ok|skip|error).
 export const celoRpcEndpointUsedTotal = new Counter({
   name: 'celo_rpc_endpoint_used_total',
   help: 'Celo RPC endpoint used per fallback attempt',
-  labelNames: ['provider', 'outcome'],
+  labelNames: ['provider', 'method', 'outcome'],
   registers: [metricsRegistry],
 })
 
