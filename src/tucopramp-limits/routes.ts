@@ -21,10 +21,12 @@ import { clientKeyHash, refreshPauses } from './pauses'
 import { DEFAULT_PAGE, MAX_PAGE, decodeCursor, listPayments } from './payments'
 import { reportLimitsFailure } from './report'
 import { verifyWalletRequest } from './wallet-signature'
+import directOpLimitsRouter from './direct-op-limits'
 
 const log = createLogger('tucopramp-limits:routes')
 
 const router = Router()
+router.use(directOpLimitsRouter)
 
 export const CLIENT_LIMITS_PATH = '/api/tucopramp/client-limits'
 export const ADMIN_CLIENTS_PATH = '/api/admin/ramp-clients'
