@@ -1,4 +1,5 @@
 import { env, readEnvAddress, ZERO_ADDRESS } from '../lib/env'
+import { missingFnEnv } from '../neeru-indexer/abi'
 import { createLogger } from '../lib/logger'
 
 const log = createLogger('hooks-api:config')
@@ -20,13 +21,24 @@ export const NEERU_CONTRACT_CREATED_AT_ISO =
 
 export const NEERU_FREE_WINDOW_SECS = env.NEERU_FREE_WINDOW_SECS ?? null
 
+const HOOKS_FN_KEYS = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'i', 'j'] as const
+
+const missingHooksFns = missingFnEnv(HOOKS_FN_KEYS)
+if (NEERU_DEPOSIT_TOKEN_ADDRESS !== ZERO_ADDRESS && missingHooksFns.length > 0) {
+  log.warn(`Neeru slice disabled, missing: ${missingHooksFns.join(', ')}`)
+}
+
 export function hooksApiConfigured(): boolean {
-  return NEERU_DEPOSIT_TOKEN_ADDRESS !== ZERO_ADDRESS
+  return NEERU_DEPOSIT_TOKEN_ADDRESS !== ZERO_ADDRESS && missingHooksFns.length === 0
 }
 
 export function assertHooksApiConfig(): void {
   if (!hooksApiConfigured()) {
-    throw new Error('NEERU_DEPOSIT_TOKEN_ADDRESS not set')
+    throw new Error(
+      NEERU_DEPOSIT_TOKEN_ADDRESS === ZERO_ADDRESS
+        ? 'NEERU_DEPOSIT_TOKEN_ADDRESS not set'
+        : `${missingHooksFns.join(', ')} not set`,
+    )
   }
   if (!NEERU_CATEGORY_IMAGE_URL_TEMPLATE) {
     log.warn('NEERU_CATEGORY_IMAGE_URL_TEMPLATE not set; imageUrl will be empty')

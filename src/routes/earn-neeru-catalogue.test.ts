@@ -84,10 +84,10 @@ function buildFakeRpc(): NeeruIndexerRpcClient {
       )
     }) as never,
     readContract: (async (params: { functionName: string }) => {
-      if (params.functionName === 'TRANCHE_COUNT') {
+      if (params.functionName === process.env.NEERU_FN_H) {
         return BigInt(CAT_RATES.length)
       }
-      if (params.functionName === 'minDeposit') {
+      if (params.functionName === process.env.NEERU_FN_G) {
         return MIN_AMOUNT
       }
       throw new Error(`readContract: unexpected ${params.functionName}`)

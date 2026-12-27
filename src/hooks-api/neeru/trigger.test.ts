@@ -3,6 +3,7 @@ import type {
   NeeruCallOutcome,
   NeeruIndexerRpcClient,
 } from '../../neeru-indexer/rpc'
+import { FN } from '../../neeru-indexer/abi'
 import {
   _resetHooksApiNeeruTriggerCacheForTests,
   buildDepositTxs,
@@ -15,8 +16,8 @@ const USER = '0x1111111111111111111111111111111111111111'
 const TOKEN_DECIMALS = 18
 
 const APPROVE_SELECTOR = toFunctionSelector('approve(address,uint256)')
-const DEPOSIT_SELECTOR = toFunctionSelector('deposit(uint256,uint8)')
-const CLOSE_POSITION_SELECTOR = toFunctionSelector('closePosition(uint256)')
+const DEPOSIT_SELECTOR = toFunctionSelector(`${FN.i}(uint256,uint8)`)
+const WRITE_J_SELECTOR = toFunctionSelector(`${FN.j}(uint256)`)
 const CLOSE_POSITION_PO_SELECTOR = toFunctionSelector(
   'closePositionPrincipalOnly(uint256)',
 )
@@ -24,13 +25,13 @@ const CLOSE_POSITION_PO_SELECTOR = toFunctionSelector(
 const RAY = 10n ** 27n
 
 interface PreflightReads {
-  depositsPaused?: boolean
-  globalTvl?: bigint
-  globalCap?: bigint
+  halted?: boolean
+  used?: bigint
+  ceiling?: bigint
   catR0?: bigint
   catR2?: bigint
   catR3?: bigint
-  minDeposit?: bigint
+  floor?: bigint
   allowance?: bigint
 }
 
@@ -40,13 +41,13 @@ function buildDepositRpc(opts: {
 }): NeeruIndexerRpcClient {
   const decimals = opts.decimals ?? TOKEN_DECIMALS
   const reads: Required<PreflightReads> = {
-    depositsPaused: false,
-    globalTvl: 0n,
-    globalCap: 10n ** 30n,
+    halted: false,
+    used: 0n,
+    ceiling: 10n ** 30n,
     catR0: RAY,
     catR2: 0n,
     catR3: 10n ** 30n,
-    minDeposit: 1n,
+    floor: 1n,
     allowance: 10n ** 30n,
     ...opts.preflight,
   }
@@ -66,13 +67,13 @@ function buildDepositRpc(opts: {
       if (first === 'decimals') {
         return [decimals]
       }
-      if (first === 'depositsPaused') {
+      if (first === FN.d) {
         return [
-          reads.depositsPaused,
-          reads.globalTvl,
-          reads.globalCap,
+          reads.halted,
+          reads.used,
+          reads.ceiling,
           [reads.catR0, 0n, reads.catR2, reads.catR3],
-          reads.minDeposit,
+          reads.floor,
           reads.allowance,
         ]
       }
@@ -186,7 +187,7 @@ describe('buildDepositTxs', () => {
   })
 
   it('throws DEPOSITS_PAUSED when the contract reports a paused state', async () => {
-    const rpc = buildDepositRpc({ preflight: { depositsPaused: true } })
+    const rpc = buildDepositRpc({ preflight: { halted: true } })
     await expect(
       buildDepositTxs({
         address: USER,
@@ -197,11 +198,11 @@ describe('buildDepositTxs', () => {
     ).rejects.toThrow('DEPOSITS_PAUSED')
   })
 
-  it('throws GLOBAL_CAP_EXCEEDED when tvl + amount > globalCap', async () => {
+  it('throws GLOBAL_CAP_EXCEEDED when used + amount > ceiling', async () => {
     const rpc = buildDepositRpc({
       preflight: {
-        globalTvl: 10n ** 30n,
-        globalCap: 10n ** 30n,
+        used: 10n ** 30n,
+        ceiling: 10n ** 30n,
       },
     })
     await expect(
@@ -245,9 +246,9 @@ describe('buildDepositTxs', () => {
     ).rejects.toThrow('RATE_NOT_SET')
   })
 
-  it('throws AMOUNT_BELOW_MIN when amountWei < minDeposit', async () => {
+  it('throws AMOUNT_BELOW_MIN when amountWei < floor', async () => {
     const rpc = buildDepositRpc({
-      preflight: { minDeposit: 100n * 10n ** 18n },
+      preflight: { floor: 100n * 10n ** 18n },
     })
     await expect(
       buildDepositTxs({
@@ -261,7 +262,7 @@ describe('buildDepositTxs', () => {
 
   it('AMOUNT_BELOW_MIN carries the minimum in base units and the token decimals', async () => {
     const rpc = buildDepositRpc({
-      preflight: { minDeposit: 100n * 10n ** 18n },
+      preflight: { floor: 100n * 10n ** 18n },
     })
     const err = await buildDepositTxs({
       address: USER,
@@ -290,7 +291,7 @@ describe('buildDepositTxs', () => {
 })
 
 describe('buildWithdrawTxs', () => {
-  it('emits a single closePosition tx on the happy path', async () => {
+  it('emits a single full close tx on the happy path', async () => {
     const rpc = buildWithdrawRpc({})
     const { db } = buildDb([{ position_id: '42' }])
     const result = await buildWithdrawTxs({
@@ -301,7 +302,7 @@ describe('buildWithdrawTxs', () => {
     })
     expect(result.transactions).toHaveLength(1)
     const [withdrawTx] = result.transactions
-    expect(withdrawTx!.data.slice(0, 10)).toBe(CLOSE_POSITION_SELECTOR)
+    expect(withdrawTx!.data.slice(0, 10)).toBe(WRITE_J_SELECTOR)
     expect(withdrawTx!.gas).toBe('320000')
     expect(withdrawTx!.estimatedGasUse).toBe('180000')
   })
@@ -555,7 +556,7 @@ describe('buildWithdrawTxs simulation', () => {
     // Fail-open: return the withdraw calldata as if simulation had passed.
     // Wallet-side receipt check remains the safety net.
     expect(result.transactions).toHaveLength(1)
-    expect(result.transactions[0]!.data.slice(0, 10)).toBe(CLOSE_POSITION_SELECTOR)
+    expect(result.transactions[0]!.data.slice(0, 10)).toBe(WRITE_J_SELECTOR)
     expect(result.dataProps).toBeUndefined()
   })
 
@@ -571,7 +572,7 @@ describe('buildWithdrawTxs simulation', () => {
       db,
     })
     expect(result.transactions).toHaveLength(1)
-    expect(result.transactions[0]!.data.slice(0, 10)).toBe(CLOSE_POSITION_SELECTOR)
+    expect(result.transactions[0]!.data.slice(0, 10)).toBe(WRITE_J_SELECTOR)
     expect(result.dataProps).toBeUndefined()
   })
 })

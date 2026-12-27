@@ -2,6 +2,7 @@ import type { AbiFunction } from 'viem'
 import {
   env,
   readEnvAddress,
+  readEnvFnName,
   readEnvTopic0,
   ZERO_ADDRESS,
   ZERO_TOPIC,
@@ -23,9 +24,30 @@ export const EVENT_TOPIC0S = [
   EVENT_D_TOPIC0,
 ] as const
 
-export const POSITIONS_FN_ABI = {
+export const FN = {
+  a: readEnvFnName('NEERU_FN_A'),
+  b: readEnvFnName('NEERU_FN_B'),
+  c: readEnvFnName('NEERU_FN_C'),
+  d: readEnvFnName('NEERU_FN_D'),
+  e: readEnvFnName('NEERU_FN_E'),
+  f: readEnvFnName('NEERU_FN_F'),
+  g: readEnvFnName('NEERU_FN_G'),
+  h: readEnvFnName('NEERU_FN_H'),
+  i: readEnvFnName('NEERU_FN_I'),
+  j: readEnvFnName('NEERU_FN_J'),
+} as const
+
+export type FnKey = keyof typeof FN
+
+export function missingFnEnv(keys: readonly FnKey[]): string[] {
+  return keys
+    .filter((k) => FN[k] === '')
+    .map((k) => `NEERU_FN_${k.toUpperCase()}`)
+}
+
+export const ROW_READ_FN_ABI = {
   type: 'function',
-  name: 'positions',
+  name: FN.a,
   stateMutability: 'view',
   inputs: [{ name: '', type: 'uint256' }],
   outputs: [
@@ -53,7 +75,7 @@ export const CATEGORY_READ_FN_ABI = {
   ],
 } as const satisfies AbiFunction
 
-export const READ_ABI = [POSITIONS_FN_ABI, CATEGORY_READ_FN_ABI] as const
+export const READ_ABI = [ROW_READ_FN_ABI, CATEGORY_READ_FN_ABI] as const
 
 export function assertIndexerConfig(): void {
   if (CONTRACT_ADDRESS === ZERO_ADDRESS) {
@@ -61,6 +83,9 @@ export function assertIndexerConfig(): void {
   }
   if (INDEXER_GENESIS_BLOCK === 0n) {
     throw new Error('NEERU_INDEXER_GENESIS_BLOCK not set')
+  }
+  if (FN.a === '') {
+    throw new Error('NEERU_FN_A not set')
   }
   const required: ReadonlyArray<readonly [string, `0x${string}`]> = [
     ['NEERU_EVENT_A_TOPIC0', EVENT_A_TOPIC0],

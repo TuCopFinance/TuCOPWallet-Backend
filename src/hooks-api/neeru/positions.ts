@@ -1,15 +1,15 @@
 import type { Pool } from 'pg'
-import { CONTRACT_ADDRESS } from '../../neeru-indexer/abi'
+import { CONTRACT_ADDRESS, FN } from '../../neeru-indexer/abi'
 import type { NeeruIndexerRpcClient } from '../../neeru-indexer/rpc'
 import { decimalString } from '../../lib/decimal'
 import { env } from '../../lib/env'
 import { createLogger } from '../../lib/logger'
 import { fetchSingleTokenPrice } from '../../lib/priceProviders'
 import {
-  CATEGORY_COUNT_FN_ABI,
   ERC20_READ_ABI,
   HOOKS_READ_ABI,
-  PREVIEW_ACCRUED_INTEREST_FN_ABI,
+  READ_B_FN_ABI,
+  READ_H_FN_ABI,
 } from '../neeru-abi'
 import {
   NEERU_CONTRACT_CREATED_AT_ISO,
@@ -29,13 +29,13 @@ const NETWORK_ID: NetworkId = 'celo-mainnet'
 const APP_NAME = 'Neeru Vaults'
 const SECONDS_PER_DAY = 86_400
 const RAY = 10n ** 27n
-// Category ids are discovered at runtime from the on-chain TRANCHE_COUNT()
-// view function rather than being hardcoded. The type is intentionally
+// Category ids are discovered at runtime from an on-chain count read
+// rather than being hardcoded. The type is intentionally
 // widened to `number` because the true upper bound lives in the contract.
 // See fetchCatalogue for the discovery flow and the env fallback.
 type Category = number
 
-// Guard against a corrupt or malicious TRANCHE_COUNT() return so a bad RPC
+// Guard against a corrupt or malicious count return so a bad RPC
 // response can not force the backend to allocate an unbounded call array.
 // The cap sits well above the current set (6) with room for organic growth.
 const CATEGORY_COUNT_MAX = 32
@@ -74,7 +74,7 @@ const PRICE_TTL_MS = 60_000
 
 let catalogueCache: CatalogueSnapshot | null = null
 // Single-flight guard: if N concurrent requests hit fetchCatalogue on a
-// cache miss they all issue independent TRANCHE_COUNT + multicall reads
+// cache miss they all issue independent count + multicall reads
 // (stampede). One inflight promise is enough because every miss produces
 // the same snapshot; other callers await the same result.
 let inflightCatalogue: Promise<CatalogueSnapshot> | null = null
@@ -210,10 +210,8 @@ async function fetchCatalogueUncached(
   deps: FetchCatalogueDeps,
   now: () => number,
 ): Promise<CatalogueSnapshot> {
-  // Discover how many categories the deployed contract exposes. Reading
-  // the count from the chain avoids a source-code literal that has to be
-  // bumped every time governance appends a tranche. If the call reverts
-  // (older impl that predates TRANCHE_COUNT) fall back to the env
+  // Read the category count from the chain so no source literal has to
+  // track it. If that read is unavailable fall back to the env
   // NEERU_CATEGORY_COUNT override; without either signal we refuse to
   // serve a stale catalogue.
   const categoryCount = await resolveCategoryCount(deps.rpc)
@@ -301,28 +299,30 @@ async function resolveCategoryCount(
   // Read via zod-validated env for consistency with the rest of the codebase
   // (project rule: all env access goes through `env` unless boot-cached is a
   // problem, which is not the case here since the fallback fires only when
-  // TRANCHE_COUNT() reverts on-chain, not per-request).
+  // the on-chain count read is unavailable, not per-request).
   const envParsed = env.NEERU_CATEGORY_COUNT ?? null
 
   let onChainCount: number | null = null
-  try {
-    const raw = (await rpc.readContract({
-      address: CONTRACT_ADDRESS,
-      abi: [CATEGORY_COUNT_FN_ABI] as const,
-      functionName: 'TRANCHE_COUNT',
-      args: [] as const,
-    })) as bigint
-    onChainCount = Number(raw)
-  } catch (err) {
-    log.warn(
-      `TRANCHE_COUNT() read failed: ${err instanceof Error ? err.message : String(err)}`,
-    )
+  if (FN.h !== '') {
+    try {
+      const raw = (await rpc.readContract({
+        address: CONTRACT_ADDRESS,
+        abi: [READ_H_FN_ABI] as const,
+        functionName: FN.h,
+        args: [] as const,
+      })) as bigint
+      onChainCount = Number(raw)
+    } catch (err) {
+      log.warn(
+        `category count read failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
   }
 
   const resolved = onChainCount ?? envParsed
   if (resolved == null) {
     throw new Error(
-      'category count could not be resolved: TRANCHE_COUNT() reverted and NEERU_CATEGORY_COUNT env is not set',
+      'category count could not be resolved: on-chain read unavailable and NEERU_CATEGORY_COUNT env is not set',
     )
   }
   if (!Number.isInteger(resolved) || resolved < 1 || resolved > CATEGORY_COUNT_MAX) {
@@ -388,7 +388,7 @@ export async function getNeeruCatalogueSnapshot(
 interface UserAggregate {
   // sum of amount (from DB) per category
   amountByCategory: Map<Category, bigint>
-  // open positionIds per category (used to fetch previewAccruedInterest)
+  // open positionIds per category (used for the per-position read)
   openIdsByCategory: Map<Category, bigint[]>
 }
 
@@ -445,8 +445,8 @@ async function fetchAccruedInterest(
 
   const calls: AnyCall[] = flat.map((entry) => ({
     address: CONTRACT_ADDRESS,
-    abi: [PREVIEW_ACCRUED_INTEREST_FN_ABI] as unknown as readonly unknown[],
-    functionName: 'previewAccruedInterest',
+    abi: [READ_B_FN_ABI] as unknown as readonly unknown[],
+    functionName: FN.b,
     args: [entry.id] as const,
   }))
   const results = (await rpc.multicall({
@@ -464,7 +464,7 @@ async function fetchAccruedInterest(
     const r = results[i]
     if (!r || r.status !== 'success') {
       log.warn(
-        `previewAccruedInterest failed for positionId=${entry.id.toString()} category=${entry.category}`,
+        `per-position read failed for positionId=${entry.id.toString()} category=${entry.category}`,
       )
       continue
     }

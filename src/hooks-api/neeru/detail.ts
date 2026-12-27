@@ -1,6 +1,7 @@
 import type { Pool } from 'pg'
 import {
   CONTRACT_ADDRESS,
+  FN,
   READ_ABI as INDEXER_READ_ABI,
 } from '../../neeru-indexer/abi'
 import { isNeeruCategory } from '../../neeru-indexer/parser'
@@ -9,9 +10,9 @@ import { getIndexerState } from '../../neeru-indexer/state'
 import { decimalString } from '../../lib/decimal'
 import { createLogger } from '../../lib/logger'
 import {
-  EARLY_CLAIM_PENALTY_BPS_FN_ABI,
   ERC20_READ_ABI,
-  PREVIEW_ACCRUED_INTEREST_FN_ABI,
+  READ_B_FN_ABI,
+  READ_C_FN_ABI,
   CATEGORY_READ_FN_ABI,
 } from '../neeru-abi'
 import { NEERU_DEPOSIT_TOKEN_ADDRESS, NEERU_FREE_WINDOW_SECS } from '../config'
@@ -206,8 +207,8 @@ export async function getNeeruPositionDetail(
   for (const row of rows) {
     calls.push({
       address: CONTRACT_ADDRESS,
-      abi: [PREVIEW_ACCRUED_INTEREST_FN_ABI] as unknown as readonly unknown[],
-      functionName: 'previewAccruedInterest',
+      abi: [READ_B_FN_ABI] as unknown as readonly unknown[],
+      functionName: FN.b,
       args: [BigInt(row.position_id)] as const,
     })
   }
@@ -233,7 +234,7 @@ export async function getNeeruPositionDetail(
     calls.push({
       address: CONTRACT_ADDRESS,
       abi: INDEXER_READ_ABI as unknown as readonly unknown[],
-      functionName: 'positions',
+      functionName: FN.a,
       args: [BigInt(row.position_id)] as const,
     })
   }
@@ -243,8 +244,8 @@ export async function getNeeruPositionDetail(
     penaltyIdx = calls.length
     calls.push({
       address: CONTRACT_ADDRESS,
-      abi: [EARLY_CLAIM_PENALTY_BPS_FN_ABI] as unknown as readonly unknown[],
-      functionName: 'earlyClaimPenaltyBps',
+      abi: [READ_C_FN_ABI] as unknown as readonly unknown[],
+      functionName: FN.c,
       args: [] as const,
     })
   }
@@ -298,7 +299,7 @@ export async function getNeeruPositionDetail(
       penaltyBps = Number(BigInt(r.result as bigint | number | string))
       penaltyCache = { fetchedAtMs: now(), bps: penaltyBps }
     } else {
-      log.warn('earlyClaimPenaltyBps read failed - defaulting to 0')
+      log.warn('penalty read failed - defaulting to 0')
       penaltyBps = 0
     }
   } else {

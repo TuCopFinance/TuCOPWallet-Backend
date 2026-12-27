@@ -60,6 +60,17 @@ export function readEnvTopic0(name: string): `0x${string}` {
   return v.toLowerCase() as `0x${string}`
 }
 
+const FN_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
+
+export function readEnvFnName(name: string): string {
+  const v = process.env[name]
+  if (!v) return ''
+  if (!FN_NAME_RE.test(v)) {
+    throw new Error(`${name} must be an identifier (got: ${v.length} chars)`)
+  }
+  return v
+}
+
 export function parseEnvBigInt(name: string, fallback: bigint): bigint {
   const raw = process.env[name]
   if (!raw) return fallback
@@ -86,6 +97,8 @@ export function parseEnvBigInt(name: string, fallback: bigint): bigint {
 const zHexAddress = z
   .string()
   .regex(HEX_ADDRESS_RE, '0x + 40 hex address')
+const zFnName = z.string().regex(FN_NAME_RE, 'identifier')
+
 const zHexBytes32 = z
   .string()
   .regex(HEX_BYTES32_RE, '0x + 64 hex bytes32')
@@ -477,6 +490,16 @@ const envSchema = z.object({
   NEERU_EVENT_B_TOPIC0: zHexBytes32.optional(),
   NEERU_EVENT_C_TOPIC0: zHexBytes32.optional(),
   NEERU_EVENT_D_TOPIC0: zHexBytes32.optional(),
+  NEERU_FN_A: zFnName.optional(),
+  NEERU_FN_B: zFnName.optional(),
+  NEERU_FN_C: zFnName.optional(),
+  NEERU_FN_D: zFnName.optional(),
+  NEERU_FN_E: zFnName.optional(),
+  NEERU_FN_F: zFnName.optional(),
+  NEERU_FN_G: zFnName.optional(),
+  NEERU_FN_H: zFnName.optional(),
+  NEERU_FN_I: zFnName.optional(),
+  NEERU_FN_J: zFnName.optional(),
 
   // Neeru hooks-api / wallet surfaces (optional)
   NEERU_DEPOSIT_TOKEN_ADDRESS: zHexAddress.optional(),
@@ -493,11 +516,9 @@ const envSchema = z.object({
   // Free-text version tag surfaced by GET /api/meta/contracts/neeru so
   // the wallet can detect proxy upgrades without polling on chain.
   NEERU_CONTRACT_VERSION: z.string().optional(),
-  // Fallback for the runtime `TRANCHE_COUNT()` on-chain read (see
-  // src/hooks-api/neeru/positions.ts::resolveCategoryCount). Only fires
-  // when the contract's TRANCHE_COUNT() call reverts (older impl, test
-  // double, partial RPC outage). Not set in prod today; the current
-  // partner V2 impl exposes TRANCHE_COUNT() so this env is unused there.
+  // Fallback category count for when the on-chain count read is not
+  // available (NEERU_FN_H unset, or the read fails). See
+  // src/hooks-api/neeru/positions.ts::resolveCategoryCount.
   // Documented in the wallet-consumer-spec.md kill-switch table because
   // a Neeru catalogue 502 is wallet-visible when both signals are absent
   // (fail-closed).
@@ -551,6 +572,7 @@ export function parseEnv(): Env {
       'NEERU_EVENT_B_TOPIC0',
       'NEERU_EVENT_C_TOPIC0',
       'NEERU_EVENT_D_TOPIC0',
+      'NEERU_FN_A',
     ] as const) {
       if (!e[t]) missing.push(t)
     }

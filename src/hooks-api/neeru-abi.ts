@@ -1,8 +1,10 @@
 import type { AbiFunction } from 'viem'
+import { FN } from '../neeru-indexer/abi'
 
 // View-function ABI fragments the hooks-api layer needs on top of what
-// the indexer already declares in src/neeru-indexer/abi.ts. Output names
-// are opaque (r0..r3); callers access by index.
+// the indexer already declares in src/neeru-indexer/abi.ts. Function
+// names come from env (see FN); output names are opaque and callers
+// access results by index.
 
 export const CATEGORY_READ_FN_ABI = {
   type: 'function',
@@ -17,62 +19,57 @@ export const CATEGORY_READ_FN_ABI = {
   ],
 } as const satisfies AbiFunction
 
-export const PREVIEW_ACCRUED_INTEREST_FN_ABI = {
+export const READ_B_FN_ABI = {
   type: 'function',
-  name: 'previewAccruedInterest',
+  name: FN.b,
   stateMutability: 'view',
   inputs: [{ name: '', type: 'uint256' }],
   outputs: [{ name: '', type: 'uint256' }],
 } as const satisfies AbiFunction
 
-export const EARLY_CLAIM_PENALTY_BPS_FN_ABI = {
+export const READ_C_FN_ABI = {
   type: 'function',
-  name: 'earlyClaimPenaltyBps',
+  name: FN.c,
   stateMutability: 'view',
   inputs: [],
   outputs: [{ name: '', type: 'uint256' }],
 } as const satisfies AbiFunction
 
-export const DEPOSITS_PAUSED_FN_ABI = {
+export const READ_D_FN_ABI = {
   type: 'function',
-  name: 'depositsPaused',
+  name: FN.d,
   stateMutability: 'view',
   inputs: [],
   outputs: [{ name: '', type: 'bool' }],
 } as const satisfies AbiFunction
 
-export const GLOBAL_TVL_FN_ABI = {
+export const READ_E_FN_ABI = {
   type: 'function',
-  name: 'globalTvl',
+  name: FN.e,
   stateMutability: 'view',
   inputs: [],
   outputs: [{ name: '', type: 'uint256' }],
 } as const satisfies AbiFunction
 
-export const GLOBAL_CAP_FN_ABI = {
+export const READ_F_FN_ABI = {
   type: 'function',
-  name: 'globalCap',
+  name: FN.f,
   stateMutability: 'view',
   inputs: [],
   outputs: [{ name: '', type: 'uint256' }],
 } as const satisfies AbiFunction
 
-export const MIN_DEPOSIT_FN_ABI = {
+export const READ_G_FN_ABI = {
   type: 'function',
-  name: 'minDeposit',
+  name: FN.g,
   stateMutability: 'view',
   inputs: [],
   outputs: [{ name: '', type: 'uint256' }],
 } as const satisfies AbiFunction
 
-// TRANCHE_COUNT() lets the backend discover how many category indices the
-// deployed contract exposes so the number of tranches lives on-chain
-// instead of as a source-code literal. When the on-chain contract does
-// not expose this fn (older impl or a test double) the caller falls back
-// to a probed default via env NEERU_CATEGORY_COUNT.
-export const CATEGORY_COUNT_FN_ABI = {
+export const READ_H_FN_ABI = {
   type: 'function',
-  name: 'TRANCHE_COUNT',
+  name: FN.h,
   stateMutability: 'view',
   inputs: [],
   outputs: [{ name: '', type: 'uint256' }],
@@ -80,13 +77,13 @@ export const CATEGORY_COUNT_FN_ABI = {
 
 export const HOOKS_READ_ABI = [
   CATEGORY_READ_FN_ABI,
-  PREVIEW_ACCRUED_INTEREST_FN_ABI,
-  EARLY_CLAIM_PENALTY_BPS_FN_ABI,
-  DEPOSITS_PAUSED_FN_ABI,
-  GLOBAL_TVL_FN_ABI,
-  GLOBAL_CAP_FN_ABI,
-  MIN_DEPOSIT_FN_ABI,
-  CATEGORY_COUNT_FN_ABI,
+  READ_B_FN_ABI,
+  READ_C_FN_ABI,
+  READ_D_FN_ABI,
+  READ_E_FN_ABI,
+  READ_F_FN_ABI,
+  READ_G_FN_ABI,
+  READ_H_FN_ABI,
 ] as const
 
 // ERC20 view bits the deposit-token resolver needs. Minimal subset to
@@ -113,8 +110,8 @@ export const ERC20_READ_ABI = [
   ERC20_SYMBOL_FN_ABI,
 ] as const
 
-// ERC20 allowance fragment used by the deposit preflight to decide
-// whether an approve tx must precede the deposit call.
+// ERC20 allowance fragment used by the preflight to decide whether an
+// approve tx must precede the main call.
 export const ERC20_ALLOWANCE_FN_ABI = {
   type: 'function',
   name: 'allowance',
@@ -131,9 +128,9 @@ export const ERC20_ALLOWANCE_ABI = [ERC20_ALLOWANCE_FN_ABI] as const
 // Nonpayable function fragments the trigger handlers encode for the
 // wallet to sign. Input names are kept empty so viem accepts positional
 // args without leaking field semantics into source.
-export const DEPOSIT_FN_ABI = {
+export const WRITE_I_FN_ABI = {
   type: 'function',
-  name: 'deposit',
+  name: FN.i,
   stateMutability: 'nonpayable',
   inputs: [
     { name: '', type: 'uint256' },
@@ -142,15 +139,15 @@ export const DEPOSIT_FN_ABI = {
   outputs: [],
 } as const satisfies AbiFunction
 
-export const CLOSE_POSITION_FN_ABI = {
+export const WRITE_J_FN_ABI = {
   type: 'function',
-  name: 'closePosition',
+  name: FN.j,
   stateMutability: 'nonpayable',
   inputs: [{ name: '', type: 'uint256' }],
   outputs: [],
 } as const satisfies AbiFunction
 
-export const CLOSE_POSITION_PRINCIPAL_ONLY_FN_ABI = {
+export const WRITE_K_FN_ABI = {
   type: 'function',
   name: 'closePositionPrincipalOnly',
   stateMutability: 'nonpayable',
@@ -172,8 +169,8 @@ export const ERC20_APPROVE_FN_ABI = {
 export const ERC20_WRITE_ABI = [ERC20_APPROVE_FN_ABI] as const
 
 export const HOOKS_WRITE_ABI = [
-  DEPOSIT_FN_ABI,
-  CLOSE_POSITION_FN_ABI,
-  CLOSE_POSITION_PRINCIPAL_ONLY_FN_ABI,
+  WRITE_I_FN_ABI,
+  WRITE_J_FN_ABI,
+  WRITE_K_FN_ABI,
   ERC20_APPROVE_FN_ABI,
 ] as const

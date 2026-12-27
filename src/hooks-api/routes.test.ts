@@ -496,7 +496,7 @@ describe('POST /hooks-api/triggerShortcut', () => {
     expect(args?.amount).toBe('500')
   })
 
-  it('happy-path Neeru withdraw returns the single closePosition tx', async () => {
+  it('happy-path Neeru withdraw returns the single full close tx', async () => {
     neeruBuildWithdrawTxsMock.mockResolvedValueOnce({
       transactions: [SAMPLE_TX],
     })

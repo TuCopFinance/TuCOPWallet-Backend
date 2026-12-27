@@ -1,4 +1,5 @@
 import type { NeeruIndexerRpcClient } from '../../neeru-indexer/rpc'
+import { FN } from '../../neeru-indexer/abi'
 import {
   _resetHooksApiNeeruCacheForTests,
   getNeeruEarnPositions,
@@ -60,7 +61,7 @@ function buildFakeRpc(opts: FakeRpcOpts): {
       ) {
         return [...opts.catReadReturns, decimals, symbol]
       }
-      if (args.contracts[0]?.functionName === 'previewAccruedInterest') {
+      if (args.contracts[0]?.functionName === FN.b) {
         return args.contracts.map((call) => {
           const id = (call.args[0] as bigint).toString()
           const v = opts.accruedById?.get(id) ?? 0n
@@ -72,7 +73,7 @@ function buildFakeRpc(opts: FakeRpcOpts): {
       )
     }) as never,
     readContract: (async (params: { functionName: string }) => {
-      if (params.functionName === 'TRANCHE_COUNT') {
+      if (params.functionName === FN.h) {
         return BigInt(opts.catReadReturns.length)
       }
       throw new Error(
@@ -166,7 +167,7 @@ describe('getNeeruEarnPositions', () => {
     expect(multicallCalls[0]?.contracts[0]?.functionName).toBe('tranches')
   })
 
-  it('aggregates amount + previewAccruedInterest per category for a user', async () => {
+  it('aggregates amount + per-position read per category for a user', async () => {
     const accrued = new Map<string, bigint>([
       ['100', 5n * 10n ** 18n],
       ['101', 3n * 10n ** 18n],
@@ -209,9 +210,7 @@ describe('getNeeruEarnPositions', () => {
 
     expect(multicallCalls).toHaveLength(2)
     expect(multicallCalls[1]?.contracts).toHaveLength(3)
-    expect(multicallCalls[1]?.contracts[0]?.functionName).toBe(
-      'previewAccruedInterest',
-    )
+    expect(multicallCalls[1]?.contracts[0]?.functionName).toBe(FN.b)
   })
 
   it('caches the catalogue snapshot for 30s', async () => {

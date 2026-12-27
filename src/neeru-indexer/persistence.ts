@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from 'pg'
 import { createLogger } from '../lib/logger'
-import { CONTRACT_ADDRESS, READ_ABI } from './abi'
+import { CONTRACT_ADDRESS, FN, READ_ABI } from './abi'
 import { isNeeruCategory } from './parser'
 import type { NeeruIndexerRpcClient } from './rpc'
 import type {
@@ -52,13 +52,13 @@ export async function buildOnchainContext(
     type ReadCall = {
       address: `0x${string}`
       abi: typeof READ_ABI
-      functionName: 'positions'
+      functionName: string
       args: readonly [bigint]
     }
     const calls: ReadCall[] = dKindNewIds.map((id) => ({
       address: CONTRACT_ADDRESS,
       abi: READ_ABI,
-      functionName: 'positions',
+      functionName: FN.a,
       args: [id] as const,
     }))
     const results = await rpc.multicall({

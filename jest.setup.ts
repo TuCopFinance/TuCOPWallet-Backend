@@ -34,6 +34,17 @@ process.env.NEERU_EVENT_D_TOPIC0 =
   process.env.NEERU_EVENT_D_TOPIC0 ??
   '0x4444444444444444444444444444444444444444444444444444444444444444'
 
+process.env.NEERU_FN_A = process.env.NEERU_FN_A ?? 'fnA'
+process.env.NEERU_FN_B = process.env.NEERU_FN_B ?? 'fnB'
+process.env.NEERU_FN_C = process.env.NEERU_FN_C ?? 'fnC'
+process.env.NEERU_FN_D = process.env.NEERU_FN_D ?? 'fnD'
+process.env.NEERU_FN_E = process.env.NEERU_FN_E ?? 'fnE'
+process.env.NEERU_FN_F = process.env.NEERU_FN_F ?? 'fnF'
+process.env.NEERU_FN_G = process.env.NEERU_FN_G ?? 'fnG'
+process.env.NEERU_FN_H = process.env.NEERU_FN_H ?? 'fnH'
+process.env.NEERU_FN_I = process.env.NEERU_FN_I ?? 'fnI'
+process.env.NEERU_FN_J = process.env.NEERU_FN_J ?? 'fnJ'
+
 process.env.NEERU_INDEXER_GENESIS_BLOCK =
   process.env.NEERU_INDEXER_GENESIS_BLOCK ?? '1000'
 
