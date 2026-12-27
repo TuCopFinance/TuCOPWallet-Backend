@@ -1,8 +1,17 @@
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { Pool } from 'pg'
+import { TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient } from 'viem'
 import { _resetParsedEnvForTests } from './env'
-import { holdsMinimum, recordSigned, reserveActivation, settleActivation } from './wriActivations'
+import {
+  holdsMinimum,
+  nextRelayNonce,
+  recordSigned,
+  releaseDropped,
+  reserveActivation,
+  settleActivation,
+  withSendLock,
+} from './wriActivations'
 
 const mockPrice = jest.fn()
 jest.mock('./priceProviders', () => ({ fetchSingleTokenPrice: (symbol: string) => mockPrice(symbol) }))
@@ -44,6 +53,7 @@ describe('holdsMinimum', () => {
   })
 })
 
+const RELAY: Hex = '0xFACEfacefacefacefacefacefacefacefacefaCe'
 const TEST_DB = process.env.TEST_DATABASE_URL
 const suite = TEST_DB ? describe : describe.skip
 
@@ -59,13 +69,14 @@ suite('activation limits, on a real Postgres', () => {
       maxCostWei: 1n,
       ...over,
     })
+  const tx = (txHash: Hex, nonce = 7) => ({ txHash, relay: RELAY, nonce })
   const age = (interval: string) =>
     pool.query(`UPDATE wri_activations SET created_at = created_at - $1::interval`, [interval])
 
   beforeAll(async () => {
     pool = new Pool({ connectionString: TEST_DB, max: 10 })
     await pool.query('DROP TABLE IF EXISTS wri_activations')
-    for (const file of ['20261228_wri_activations.sql', '20261228b_wri_activations_device.sql']) {
+    for (const file of ['20261228_wri_activations.sql', '20261228b_wri_activations_device.sql', '20261228c_wri_activations_nonce.sql']) {
       await pool.query(readFileSync(join(__dirname, '..', 'db', 'migrations', file), 'utf8'))
     }
   })
@@ -82,7 +93,7 @@ suite('activation limits, on a real Postgres', () => {
 
   it('pays once per wallet and executor, for life', async () => {
     const first = (await ask(1)) as { id: string }
-    await recordSigned(pool, first.id, '0xabc')
+    await recordSigned(pool, first.id, tx('0xabc'))
     await age('400 days')
     expect(await ask(1)).toEqual({ refused: 'already_used' })
     expect(await ask(1, { executor: '0xE2' })).toEqual({ id: expect.any(String) })
@@ -106,13 +117,13 @@ suite('activation limits, on a real Postgres', () => {
 
   it('gives up a reservation that never got a hash, but not one that did', async () => {
     const [lost, signed] = [await ask(1), await ask(2)] as Array<{ id: string }>
-    await recordSigned(pool, signed!.id, '0xabc')
+    await recordSigned(pool, signed!.id, tx('0xabc'))
     await age('9 minutes')
     expect(await ask(1)).toEqual({ refused: 'already_used' })
     await age('2 minutes')
     expect(await ask(1)).toHaveProperty('id')
     expect(await ask(2)).toEqual({ refused: 'already_used' })
-    await expect(recordSigned(pool, lost!.id, '0xdef')).rejects.toThrow('reservation is gone')
+    await expect(recordSigned(pool, lost!.id, tx('0xdef'))).rejects.toThrow('reservation is gone')
   })
 
   it('stops at 20 an hour, also when they all arrive at once', async () => {
@@ -126,11 +137,89 @@ suite('activation limits, on a real Postgres', () => {
   it('holds the daily budget to the maximum cost until the real one is known', async () => {
     const first = (await ask(1, { maxCostWei: 900n })) as { id: string }
     expect(await ask(2, { maxCostWei: 200n })).toEqual({ refused: 'daily_budget' })
-    await recordSigned(pool, first.id, '0xabc')
+    await recordSigned(pool, first.id, tx('0xabc'))
     expect(await ask(2, { maxCostWei: 200n })).toEqual({ refused: 'daily_budget' })
     await settleActivation(pool, first.id, { status: 'delegated', costWei: 300n })
     expect(await ask(2, { maxCostWei: 200n })).toHaveProperty('id')
     const { rows } = await pool.query('SELECT status, tx_hash, cost_wei FROM wri_activations WHERE id = $1', [first.id])
     expect(rows[0]).toEqual({ status: 'delegated', tx_hash: '0xabc', cost_wei: '300' })
+  })
+
+  it('signs and sends one at a time, each with its own nonce', async () => {
+    const ids = (await Promise.all([1, 2, 3].map((n) => ask(n)))) as Array<{ id: string }>
+    // A node that has not seen any of them yet.
+    const lagging = { getTransactionCount: async () => 40 }
+    let inside = 0
+    const nonces = await Promise.all(
+      ids.map(({ id }) =>
+        withSendLock(pool, async (conn) => {
+          expect(++inside).toBe(1)
+          const nonce = await nextRelayNonce(conn, lagging, RELAY)
+          await recordSigned(conn, id, tx('0xabc', nonce))
+          // Kept at once, not when the lock is let go.
+          const { rows } = await pool.query('SELECT status FROM wri_activations WHERE id = $1', [id])
+          expect(rows[0].status).toBe('unverified')
+          await new Promise((resolve) => setTimeout(resolve, 20))
+          inside--
+          return nonce
+        }),
+      ),
+    )
+    expect([...nonces].sort()).toEqual([40, 41, 42])
+  })
+
+  it('takes the nonce again when the transaction never went out, or went missing', async () => {
+    const network = { getTransactionCount: async () => 40 }
+    const { id } = (await ask(1)) as { id: string }
+    await recordSigned(pool, id, tx('0xabc', 40))
+    expect(await nextRelayNonce(pool, network, RELAY)).toBe(41)
+    expect(await nextRelayNonce(pool, network, wallet(5) as Hex)).toBe(40)
+    await pool.query("UPDATE wri_activations SET updated_at = now() - interval '121 seconds'")
+    expect(await nextRelayNonce(pool, network, RELAY)).toBe(40)
+    await pool.query("UPDATE wri_activations SET updated_at = now(), status = 'not_sent'")
+    expect(await nextRelayNonce(pool, network, RELAY)).toBe(40)
+  })
+
+  it('lets go of the lock when the work fails', async () => {
+    await expect(withSendLock(pool, async () => Promise.reject(new Error('boom')))).rejects.toThrow('boom')
+    expect(await withSendLock(pool, async () => 'free')).toBe('free')
+  })
+
+  describe('a transaction that was dropped', () => {
+    const hash = '0xabc'
+    const network = (over: Record<string, () => Promise<unknown>> = {}) =>
+      ({
+        getTransactionCount: async () => 8,
+        getTransaction: async () => Promise.reject(new TransactionNotFoundError({ hash })),
+        getTransactionReceipt: async () => Promise.reject(new TransactionReceiptNotFoundError({ hash })),
+        ...over,
+      }) as unknown as PublicClient
+    const release = (client: PublicClient, relay: Hex = RELAY) =>
+      releaseDropped(pool, client, { userAddress: wallet(1), executor: '0xE1', relay })
+
+    beforeEach(async () => {
+      const { id } = (await ask(1)) as { id: string }
+      await recordSigned(pool, id, tx(hash, 7))
+    })
+
+    it('frees its wallet after an hour', async () => {
+      await age('59 minutes')
+      expect(await release(network())).toBe(false)
+      await age('2 minutes')
+      expect(await release(network())).toBe(true)
+      expect(await ask(1)).toHaveProperty('id')
+    })
+
+    it.each<[string, PublicClient, Hex]>([
+      ['its nonce is still open', network({ getTransactionCount: async () => 7 }), RELAY],
+      ['the network has it', network({ getTransaction: async () => ({}) }), RELAY],
+      ['it has a receipt', network({ getTransactionReceipt: async () => ({}) }), RELAY],
+      ['the node does not answer', network({ getTransaction: async () => Promise.reject(new Error('down')) }), RELAY],
+      ['another relay wallet sent it', network(), '0x00000000000000000000000000000000000000Aa'],
+    ])('keeps it when %s', async (_label, client, relay) => {
+      await age('2 hours')
+      expect(await release(client, relay)).toBe(false)
+      expect(await ask(1)).toEqual({ refused: 'already_used' })
+    })
   })
 })

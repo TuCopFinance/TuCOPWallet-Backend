@@ -1,5 +1,5 @@
 import request from 'supertest'
-import { keccak256, TransactionNotFoundError } from 'viem'
+import { keccak256, TransactionNotFoundError, TransactionReceiptNotFoundError } from 'viem'
 
 const VALID_USER = '0x1234567890abcdef1234567890abcdef12345678'
 const RELAY_ADDRESS = '0xfacefacefacefacefacefacefacefacefaceface'
@@ -35,6 +35,9 @@ jest.mock('../lib/wriRelay', () => ({
       getCode: (...args: unknown[]) => mockGetCode(...args),
       sendRawTransaction: (...args: unknown[]) => mockSendTransaction(...args),
       getTransaction: (...args: unknown[]) => mockGetTransaction(...args),
+      getTransactionReceipt: async () => {
+        throw new TransactionReceiptNotFoundError({ hash: SAMPLE_TX_HASH })
+      },
       estimateFeesPerGas: async () => ({ maxFeePerGas: 200n, maxPriorityFeePerGas: 1n }),
       getBalance: (...args: unknown[]) => mockGetBalance(...args),
       waitForTransactionReceipt: (...args: unknown[]) => mockWaitForReceipt(...args),
@@ -67,11 +70,18 @@ jest.mock('../lib/sentry', () => {
 const mockReserve = jest.fn()
 const mockRecordSigned = jest.fn()
 const mockSettle = jest.fn()
+const mockRelease = jest.fn()
+const mockLock = jest.fn()
+const LOCKED = { locked: true }
 const mockHoldsMinimum = jest.fn()
 jest.mock('../lib/wriActivations', () => ({
+  isUnknownToNetwork: jest.requireActual('../lib/wriActivations').isUnknownToNetwork,
+  withSendLock: (_db: unknown, work: (conn: unknown) => unknown) => mockLock(work),
+  nextRelayNonce: async () => 9,
+  releaseDropped: (_db: unknown, _client: unknown, input: unknown) => mockRelease(input),
   reserveActivation: (_db: unknown, input: unknown) => mockReserve(input),
-  recordSigned: (_db: unknown, id: string, hash: string) => mockRecordSigned(id, hash),
-  settleActivation: (_db: unknown, id: string, outcome: unknown) => mockSettle(id, outcome),
+  recordSigned: (conn: unknown, id: string, signed: unknown) => mockRecordSigned(conn, id, signed),
+  settleActivation: (conn: unknown, id: string, outcome: unknown) => mockSettle(id, outcome, conn),
   holdsMinimum: () => mockHoldsMinimum(),
 }))
 
@@ -160,6 +170,8 @@ describe('POST /api/wri/delegate-relay', () => {
     mockGetTransaction.mockReset()
     mockRecordSigned.mockReset().mockResolvedValue(undefined)
     mockSettle.mockReset().mockResolvedValue(undefined)
+    mockRelease.mockReset().mockResolvedValue(false)
+    mockLock.mockReset().mockImplementation((work) => work(LOCKED))
     mockHoldsMinimum.mockReset().mockResolvedValue(true)
     mockDb.mockReset().mockReturnValue({})
     setEnv({
@@ -280,7 +292,12 @@ describe('POST /api/wri/delegate-relay', () => {
     it('records the hash before the transaction goes out', async () => {
       setupHappyPathDefaults()
       expect((await post(validBody())).status).toBe(200)
-      expect(mockRecordSigned).toHaveBeenCalledWith('7', SAMPLE_TX_HASH)
+      expect(mockPrepare.mock.calls[0][0]).toMatchObject({ nonce: 9 })
+      expect(mockRecordSigned).toHaveBeenCalledWith(LOCKED, '7', {
+        txHash: SAMPLE_TX_HASH,
+        relay: RELAY_ADDRESS,
+        nonce: 9,
+      })
       expect(mockRecordSigned.mock.invocationCallOrder[0]).toBeLessThan(
         mockSendTransaction.mock.invocationCallOrder[0]!,
       )
@@ -289,6 +306,7 @@ describe('POST /api/wri/delegate-relay', () => {
     it.each([
       ['can not be prepared', () => mockPrepare.mockImplementation(() => { throw new Error('x') })],
       ['can not be recorded', () => mockRecordSigned.mockRejectedValue(new Error('x'))],
+      ['finds the relay busy', () => mockLock.mockRejectedValue(new Error('relay is busy'))],
     ])('sends nothing and frees the reservation when it %s', async (_label, arrange) => {
       setupHappyPathDefaults()
       arrange()
@@ -305,7 +323,21 @@ describe('POST /api/wri/delegate-relay', () => {
       expect([res.status, res.body.error]).toEqual([502, 'relay tx submission failed'])
       expect(mockGetTransaction).toHaveBeenCalledTimes(3)
       expect(mockGetTransaction).toHaveBeenCalledWith({ hash: SAMPLE_TX_HASH })
+      expect(mockSettle.mock.calls[0][2]).toBe(LOCKED)
       expect(settled()).toEqual([['7', 'not_sent', 0n]])
+    })
+
+    it('tries once more when the earlier transaction of the wallet was dropped', async () => {
+      setupHappyPathDefaults()
+      mockReserve.mockResolvedValueOnce({ refused: 'already_used' })
+      mockRelease.mockResolvedValue(true)
+      expect((await post(validBody())).status).toBe(200)
+      expect(mockRelease).toHaveBeenCalledWith({
+        userAddress: VALID_USER,
+        executor: BATCH_EXECUTOR,
+        relay: RELAY_ADDRESS,
+      })
+      expect(mockReserve).toHaveBeenCalledTimes(2)
     })
 
     it('carries on when the send fails but the network has it', async () => {
