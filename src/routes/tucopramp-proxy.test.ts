@@ -1206,6 +1206,46 @@ describe("dot segments and encoded separators (path traversal)", () => {
     expect(res.status).toBe(400);
     expect(captured).toHaveLength(0);
   });
+
+  it.each([
+    ["GET", "/direct/withdrawals/%252e%252e/x"],
+    ["GET", `/direct/sessions/%252e%252e/parties/${ID}`],
+    ["GET", "/direct/withdrawals/%c0%ae%c0%ae/x"],
+    ["GET", "/direct/withdrawals/%e2%80%a4%e2%80%a4/x"],
+    ["GET", `/direct/withdrawals/..;/parties/${ID}`],
+  ])("%s %s (double, overlong or look-alike encoding, or ;) is 400 before upstream", async (method, path) => {
+    const res = await raw(method, `/api/tucopramp${path}`);
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("invalid_path");
+    expect(captured).toHaveLength(0);
+  });
+
+  it.each([
+    ["GET", "/direct/withdrawals/../x"],
+    ["GET", "/direct/withdrawals/%2e%2e/x"],
+    ["GET", "/direct/withdrawals/..%2fx"],
+    ["GET", "/direct/withdrawals/p2p/../x"],
+    ["POST", "/direct/withdrawals/../x"],
+    ["POST", "/direct/withdrawals/%2e%2e"],
+    ["GET", "/Direct/withdrawals/%2e%2e"],
+  ])("scanner variant %s %s never reaches upstream", async (method, path) => {
+    const res = await raw(method, `/api/tucopramp${path}`);
+    expect([400, 404]).toContain(res.status);
+    expect(captured).toHaveLength(0);
+  });
+
+  // No route pattern matches a ; glued to the prefix, so it is the app's 404.
+  it.each(["GET", "POST"])("%s /direct/withdrawals;x is 404 and never leaves", async (method) => {
+    const res = await raw(method, "/api/tucopramp/direct/withdrawals;x");
+    expect(res.status).toBe(404);
+    expect(captured).toHaveLength(0);
+  });
+
+  it("answers 404 to the capitalised prefix with a dot segment", async () => {
+    const res = await raw("GET", "/api/tucopramp/Direct/withdrawals/%2e%2e");
+    expect(res.status).toBe(404);
+    expect(captured).toHaveLength(0);
+  });
 });
 
 describe("X-TuCOPRamp-Client-User-Agent", () => {
