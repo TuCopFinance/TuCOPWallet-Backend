@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express'
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
-import type { Hex } from 'viem'
+import { keccak256, TransactionNotFoundError, type Hex, type PublicClient } from 'viem'
 import { recoverAuthorizationAddress } from 'viem/utils'
 import { DEVICE_SESSION_HEADER } from '../device-attestation/gate'
 import { pseudonym, readSession, type DeviceSession } from '../device-attestation/tokens'
@@ -18,6 +18,7 @@ import { wriRelayTxOutcomeTotal } from '../lib/metrics'
 import { logStatsigEvent } from '../lib/statsig'
 import {
   holdsMinimum,
+  recordSigned,
   reserveActivation,
   settleActivation,
   type ActivationRefusal,
@@ -63,6 +64,8 @@ export function _resetRelayAlertThrottleForTests(): void {
 }
 const DEFAULT_MAX_GAS = 1000000n
 const RECEIPT_TIMEOUT_MS = 30_000
+const SEND_LOOKUP_ATTEMPTS = 3
+const SEND_LOOKUP_DELAY_MS = 1_000
 const POST_MINING_MAX_ATTEMPTS = 4
 const POST_MINING_RETRY_DELAY_MS = 500
 
@@ -168,19 +171,27 @@ function parseAuthorization(raw: unknown): ParsedAuth | null {
   }
 }
 
-// The session proves a genuine app on a real phone, for this wallet. Demanded
-// here whatever DEVICE_ATTESTATION_MODE says.
-function deviceSessionProblem(req: Request, secret: string, userAddressLower: string): string | null {
+// The session proves a genuine app on a real phone, for this wallet: one is
+// only issued once Google or Apple vouched for it, in monitor mode too.
+// Demanded here whatever DEVICE_ATTESTATION_MODE says.
+function readDeviceSession(
+  req: Request,
+  secret: string,
+  userAddressLower: string,
+): { device: string } | { problem: string } {
   const token = req.header(DEVICE_SESSION_HEADER)?.trim()
-  if (!token) return 'device session required'
+  if (!token) return { problem: 'device session required' }
   let session: DeviceSession | null = null
   try {
     session = token.length <= 2048 ? readSession(secret, token) : null
   } catch {
-    return 'device session invalid'
+    return { problem: 'device session invalid' }
   }
-  if (!session || session.wallet.toLowerCase() !== userAddressLower) return 'device session invalid'
-  return session.expiresAt * 1000 <= Date.now() ? 'device session expired' : null
+  if (!session || session.wallet.toLowerCase() !== userAddressLower) {
+    return { problem: 'device session invalid' }
+  }
+  if (session.expiresAt * 1000 <= Date.now()) return { problem: 'device session expired' }
+  return { device: session.device }
 }
 
 // One home connection hands out a whole IPv6 /64, so that counts as one client.
@@ -188,9 +199,25 @@ function clientRef(req: Request, secret: string): string {
   return pseudonym(secret, 'ip', ipKeyGenerator(publicClientIp(req.ip) ?? req.ip ?? 'unknown', 64))
 }
 
+// True only when the node answers, every time, that it has no such
+// transaction. In doubt it counts as sent.
+async function isUnknownToNetwork(client: Pick<PublicClient, 'getTransaction'>, hash: Hex): Promise<boolean> {
+  for (let attempt = 0; attempt < SEND_LOOKUP_ATTEMPTS; attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, SEND_LOOKUP_DELAY_MS))
+    try {
+      await client.getTransaction({ hash })
+      return false
+    } catch (err) {
+      if (!(err instanceof TransactionNotFoundError)) return false
+    }
+  }
+  return true
+}
+
 const REFUSALS: Record<ActivationRefusal, { status: number; error: string; retryAfter?: number }> = {
   already_used: { status: 409, error: 'activation already used' },
   ip_limit: { status: 429, error: 'activation limit reached', retryAfter: 24 * 60 * 60 },
+  device_limit: { status: 429, error: 'activation limit reached', retryAfter: 24 * 60 * 60 },
   hourly_limit: { status: 429, error: 'activations busy', retryAfter: 60 * 60 },
   daily_budget: { status: 503, error: 'activations paused', retryAfter: 60 * 60 },
 }
@@ -252,8 +279,8 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
     log.error('delegate-relay needs DEVICE_SESSION_SECRET and DATABASE_URL')
     return refuse(res, 503, 'relay temporarily unavailable')
   }
-  const sessionProblem = deviceSessionProblem(req, deviceSecret, userAddressLower)
-  if (sessionProblem) return refuse(res, 401, sessionProblem)
+  const session = readDeviceSession(req, deviceSecret, userAddressLower)
+  if ('problem' in session) return refuse(res, 401, session.problem)
 
   const relay = getRelayClients()
   if (!relay) {
@@ -418,6 +445,7 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
       userAddress,
       executor,
       ipRef: clientRef(req, deviceSecret),
+      deviceRef: session.device,
       maxCostWei: maxGas * fees.maxFeePerGas,
     })
   } catch (err) {
@@ -436,9 +464,12 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
       log.error('activation settle failed:', describeError(err))
     })
 
+  // Signed here and recorded before it goes out: if the answer to the send is
+  // lost, the hash tells whether it has to be paid for.
+  let signed: Hex
   let txHash: Hex
   try {
-    txHash = await relay.walletClient.sendTransaction({
+    const request = await relay.walletClient.prepareTransactionRequest({
       account: relay.account,
       chain: relay.walletClient.chain,
       to: relay.account.address,
@@ -457,12 +488,23 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
         },
       ],
     })
+    signed = await relay.walletClient.signTransaction(request)
+    txHash = keccak256(signed)
+    await recordSigned(db, id, txHash)
   } catch (err) {
-    log.error('sendTransaction failed:', err instanceof Error ? err.message : err)
+    log.error('activation not signed or not recorded:', describeError(err))
     await settle({ status: 'not_sent', costWei: 0n })
     return refuse(res, 502, 'relay tx submission failed')
   }
-  await settle({ status: 'sent', txHash })
+  try {
+    await relay.publicClient.sendRawTransaction({ serializedTransaction: signed })
+  } catch (err) {
+    log.error('send failed:', err instanceof Error ? err.message : err)
+    if (await isUnknownToNetwork(relay.publicClient, txHash)) {
+      await settle({ status: 'not_sent', costWei: 0n })
+      return refuse(res, 502, 'relay tx submission failed')
+    }
+  }
 
   let costWei: bigint | undefined
   try {

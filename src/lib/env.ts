@@ -280,7 +280,8 @@ const envSchema = z.object({
     .transform((v) => v === 'true'),
   // Executor new delegations go to. Unset = the relay delegates nobody.
   WRI_BATCH_EXECUTOR_ADDRESS: zHexAddress.optional(),
-  WRI_ACTIVATIONS_PER_IP_DAY: zPositiveInt.optional().default(3),
+  WRI_ACTIVATIONS_PER_IP_DAY: zPositiveInt.optional().default(10),
+  WRI_ACTIVATIONS_PER_DEVICE_DAY: zPositiveInt.optional().default(3),
   WRI_ACTIVATIONS_PER_HOUR: zPositiveInt.optional().default(20),
   WRI_ACTIVATIONS_DAILY_BUDGET_WEI: z.coerce.bigint().nonnegative().optional().default(1_000_000_000_000_000_000n),
   WRI_ACTIVATIONS_MIN_USD: z.coerce.number().nonnegative().optional().default(5),
