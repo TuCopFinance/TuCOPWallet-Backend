@@ -66,12 +66,36 @@ export function scrubBreadcrumb(crumb: Breadcrumb): Breadcrumb {
   return crumb
 }
 
+// Request bodies carry identity data (documents, names, other people's
+// details on ramp orders), and headers carry wallet signatures and session
+// tokens, so neither leaves the process. Only these headers are kept.
+const KEPT_REQUEST_HEADERS = new Set([
+  'accept',
+  'accept-encoding',
+  'content-length',
+  'content-type',
+  'host',
+  'user-agent',
+  'via',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+])
+
+function keptHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [name, value] of Object.entries(headers)) {
+    if (KEPT_REQUEST_HEADERS.has(name.toLowerCase())) out[name] = value
+  }
+  return out
+}
+
 export function scrubEvent<T extends Event>(event: T): T {
   if (event.request) {
     delete event.request.query_string
     delete event.request.cookies
+    delete event.request.data
+    if (event.request.headers) event.request.headers = keptHeaders(event.request.headers)
     if (event.request.url) event.request.url = redactUrl(event.request.url)
-    if (event.request.data !== undefined) event.request.data = scrubDeep(event.request.data)
   }
   if (event.message) event.message = scrubString(event.message)
   for (const ex of event.exception?.values ?? []) {
@@ -152,6 +176,7 @@ export function initSentry(): void {
       // /health, /ready, /metrics do not saturate release-health
       // dashboards or push up transaction volume.
       Sentry.httpIntegration({
+        maxIncomingRequestBodySize: 'none',
         ignoreIncomingRequests: (url: string): boolean => {
           try {
             const path = new URL(url, 'http://x').pathname
