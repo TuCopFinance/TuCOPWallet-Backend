@@ -1,4 +1,5 @@
 import request from 'supertest'
+import { TriggerUserError } from './trigger-error'
 
 const USER = '0x1111111111111111111111111111111111111111'
 
@@ -613,6 +614,28 @@ describe('POST /hooks-api/triggerShortcut', () => {
       })
     expect(res.status).toBe(400)
     expect(res.body.error).toMatch(/tokens/i)
+  })
+
+  it('400 AMOUNT_BELOW_MIN passes minAmount and decimals through', async () => {
+    neeruBuildDepositTxsMock.mockRejectedValueOnce(
+      new TriggerUserError('AMOUNT_BELOW_MIN', { minAmount: '100000000000000000000', decimals: 18 }),
+    )
+    const res = await request(app)
+      .post('/hooks-api/triggerShortcut')
+      .send({
+        address: USER,
+        appId: 'neeru-vaults',
+        networkId: 'celo-mainnet',
+        shortcutId: 'deposit',
+        categoryId: 1,
+        tokens: [{ tokenId: 'celo-mainnet:0x0000000000000000000000000000000000000001', amount: '10' }],
+      })
+    expect(res.status).toBe(400)
+    expect(res.body).toEqual({
+      error: 'AMOUNT_BELOW_MIN',
+      minAmount: '100000000000000000000',
+      decimals: 18,
+    })
   })
 
   it('400s when Neeru withdraw body has a non-numeric positionId', async () => {

@@ -59,6 +59,8 @@ const CAT_SECS: readonly bigint[] = [
   BigInt(70 * 86400),
 ]
 
+const MIN_AMOUNT = 50n * 10n ** 18n
+
 function buildFakeRpc(): NeeruIndexerRpcClient {
   const rpc: NeeruIndexerRpcClient = {
     getBlockNumber: async () => 1n,
@@ -84,6 +86,9 @@ function buildFakeRpc(): NeeruIndexerRpcClient {
     readContract: (async (params: { functionName: string }) => {
       if (params.functionName === 'TRANCHE_COUNT') {
         return BigInt(CAT_RATES.length)
+      }
+      if (params.functionName === 'minDeposit') {
+        return MIN_AMOUNT
       }
       throw new Error(`readContract: unexpected ${params.functionName}`)
     }) as never,
@@ -115,6 +120,7 @@ describe('GET /api/earn/neeru/catalogue', () => {
     for (let i = 0; i < CAT_RATES.length; i++) {
       expect(res.body.data.categories[i].secs).toBe(CAT_SECS[i]!.toString())
       expect(res.body.data.categories[i].rateRay).toBe(CAT_RATES[i]!.toString())
+      expect(res.body.data.categories[i].minAmount).toBe(MIN_AMOUNT.toString())
     }
     // Monthly + annual monotonically increase with rate ray.
     const monthly = res.body.data.categories.map(

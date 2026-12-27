@@ -20,6 +20,7 @@ import {
   categoryImageUrl,
 } from '../config'
 import { NEERU_APP_ID } from './shortcuts'
+import { readMinAmount } from './trigger'
 import type { EarnPosition, NetworkId } from './types'
 
 const log = createLogger('hooks-api:neeru:positions')
@@ -55,6 +56,7 @@ interface CatalogueSnapshot {
   fetchedAtMs: number
   categories: CategoryRead[]
   token: TokenInfo
+  minAmount: bigint | null
 }
 
 interface OpenRow {
@@ -266,10 +268,20 @@ async function fetchCatalogueUncached(
   const decimals = Number(results[categoryCount] as number | bigint)
   const symbol = String(results[categoryCount + 1] as string)
 
+  // Optional on the wire: a failed read leaves the field out instead of
+  // failing the whole catalogue.
+  let minAmount: bigint | null = null
+  try {
+    minAmount = await readMinAmount(deps.rpc)
+  } catch (err) {
+    log.warn(`minimum read failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
   catalogueCache = {
     fetchedAtMs: now(),
     categories,
     token: { decimals, symbol },
+    minAmount,
   }
   return catalogueCache
 }
@@ -321,6 +333,8 @@ export interface NeeruCatalogueEntry {
   rateRay: string
   monthlyRatePercentage: number
   annualEffectivePercentage: number
+  // Smallest deposit, in base units of the deposit token (token.decimals).
+  minAmount?: string
 }
 
 export interface NeeruCatalogueSnapshot {
@@ -347,6 +361,7 @@ export async function getNeeruCatalogueSnapshot(
         rateRay: read.r0.toString(),
         monthlyRatePercentage: monthly,
         annualEffectivePercentage: annualEffectivePercent(monthly),
+        ...(snapshot.minAmount !== null ? { minAmount: snapshot.minAmount.toString() } : {}),
       }
     },
   )
