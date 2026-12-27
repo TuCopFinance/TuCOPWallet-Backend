@@ -33,6 +33,7 @@ import { getSharedNeeruRpc } from './neeru-indexer/rpc'
 import { startNeeruIndexer } from './neeru-indexer/worker'
 import { startTimelockIndexer } from './neeru-timelock/worker'
 import { startPauseSweep } from './tucopramp-limits/pauses'
+import { startPaySweep } from './tucopramp-limits/pay-sweep'
 import { resumePendingBackfills } from './transactions-indexer/backfill'
 import { startIndexer } from './transactions-indexer/worker'
 
@@ -178,6 +179,15 @@ async function boot(): Promise<void> {
   const limitsDb = getDb()
   if (limitsDb && env.TUCOPRAMP_UPSTREAM_URL) {
     startPauseSweep({ db: limitsDb, enforce: env.RAMP_CLIENT_LIMITS_ENABLED, signal: indexerAbort.signal })
+  }
+
+  if (limitsDb && env.TUCOPRAMP_UPSTREAM_URL && env.TUCOPRAMP_EVENTS_KEY) {
+    startPaySweep({
+      db: limitsDb,
+      upstream: env.TUCOPRAMP_UPSTREAM_URL,
+      key: env.TUCOPRAMP_EVENTS_KEY,
+      signal: indexerAbort.signal,
+    })
   }
 
   if (process.env.NEERU_TIMELOCK_ENABLED === 'true') {
