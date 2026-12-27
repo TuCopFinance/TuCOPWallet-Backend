@@ -55,6 +55,38 @@ describe('beforeSend', () => {
     expect(out?.request?.url).toBe('https://backend.test/api/tokens/info?<redacted>')
   })
 
+  it('drops the request body and every header outside the allowlist', () => {
+    const out = makeBeforeSend(1)(
+      event({
+        request: {
+          url: 'https://backend.test/api/tucopramp/p2p/offramp/orders',
+          data: {
+            cedula: '1234567890',
+            full_name: 'Ana Maria Perez',
+            destination: {
+              ownership: 'third_party',
+              holder: { full_name: 'Luisa Perez Gomez', document_number: '9876543210', reason: 'family' },
+            },
+          },
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': 'okhttp/4',
+            'X-Wallet-Signature': '0xsig',
+            'X-Wallet-Address': ADDR,
+            'X-TuCOPRamp-Party-Session': 'tps_secret',
+            'Idempotency-Key': 'k1',
+            'X-Forwarded-For': '203.0.113.9',
+          },
+        },
+      }),
+      {} as EventHint,
+    )
+    const json = JSON.stringify(out)
+    expect(out?.request?.data).toBeUndefined()
+    expect(json).not.toMatch(/1234567890|9876543210|Perez|0xsig|tps_secret|203\.0\.113\.9|k1/)
+    expect(out?.request?.headers).toEqual({ 'Content-Type': 'application/json', 'User-Agent': 'okhttp/4' })
+  })
+
   it('samples timeouts instead of dropping all of them', () => {
     const timeout = Object.assign(new Error('aborted'), { name: 'AbortError', provider: 'dia' })
     const hint = { originalException: timeout } as EventHint
