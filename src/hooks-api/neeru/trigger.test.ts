@@ -9,6 +9,7 @@ import {
   buildWithdrawAmountOnlyTxs,
   buildWithdrawTxs,
 } from './trigger'
+import { TriggerUserError } from '../trigger-error'
 
 const USER = '0x1111111111111111111111111111111111111111'
 const TOKEN_DECIMALS = 18
@@ -256,6 +257,23 @@ describe('buildDepositTxs', () => {
         rpc,
       }),
     ).rejects.toThrow('AMOUNT_BELOW_MIN')
+  })
+
+  it('AMOUNT_BELOW_MIN carries the minimum in base units and the token decimals', async () => {
+    const rpc = buildDepositRpc({
+      preflight: { minDeposit: 100n * 10n ** 18n },
+    })
+    const err = await buildDepositTxs({
+      address: USER,
+      categoryId: 1,
+      amount: '10',
+      rpc,
+    }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(TriggerUserError)
+    expect((err as TriggerUserError).details).toEqual({
+      minAmount: (100n * 10n ** 18n).toString(),
+      decimals: 18,
+    })
   })
 
   it('rejects a non-decimal amount string', async () => {

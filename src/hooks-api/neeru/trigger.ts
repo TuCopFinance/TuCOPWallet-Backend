@@ -28,6 +28,7 @@ import {
   hooksApiConfigured,
 } from '../config'
 import type { NetworkId } from './types'
+import { TriggerUserError } from '../trigger-error'
 
 const log = createLogger('hooks-api:neeru:trigger')
 
@@ -39,6 +40,7 @@ const TOKEN_INFO_TTL_MS = 30_000
 // resolution and cannot afford a preflight RPC just for validation.
 const CATEGORY_ID_MAX = 31
 const POSITION_ID_RE = /^\d+$/
+const MIN_FN = 'minDeposit' as const
 
 // Selector -> reason mapping used when a simulation-first close call
 // reverts. Selectors are 4-byte hex (bytecode-recoverable). Reasons are
@@ -204,6 +206,16 @@ export interface BuildDepositTxsArgs {
   now?: () => number
 }
 
+export async function readMinAmount(rpc: NeeruIndexerRpcClient): Promise<bigint> {
+  const raw = await rpc.readContract({
+    address: CONTRACT_ADDRESS,
+    abi: HOOKS_READ_ABI,
+    functionName: MIN_FN,
+    args: [] as const,
+  })
+  return BigInt(raw as bigint | number | string)
+}
+
 export async function buildDepositTxs(
   args: BuildDepositTxsArgs,
 ): Promise<{ transactions: ShortcutTransaction[] }> {
@@ -258,7 +270,7 @@ export async function buildDepositTxs(
     {
       address: CONTRACT_ADDRESS,
       abi: HOOKS_READ_ABI as unknown as readonly unknown[],
-      functionName: 'minDeposit',
+      functionName: MIN_FN,
       args: [] as const,
     },
     {
@@ -300,7 +312,10 @@ export async function buildDepositTxs(
 
   const minDeposit = BigInt(results[4] as bigint | number | string)
   if (amountWei < minDeposit) {
-    throw new Error('AMOUNT_BELOW_MIN')
+    throw new TriggerUserError('AMOUNT_BELOW_MIN', {
+      minAmount: minDeposit.toString(),
+      decimals,
+    })
   }
 
   const allowance = BigInt(results[5] as bigint | number | string)

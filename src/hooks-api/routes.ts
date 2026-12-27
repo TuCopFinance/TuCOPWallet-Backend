@@ -28,6 +28,7 @@ import {
 import { NEERU_APP_ID, getNeeruShortcuts } from './neeru/shortcuts'
 import { dispatchAllbridge } from './trigger/allbridge'
 import { dispatchNeeru } from './trigger/neeru'
+import { TriggerUserError } from './trigger-error'
 import type {
   EarnPosition,
   NetworkId,
@@ -377,7 +378,8 @@ router.post('/hooks-api/triggerShortcut', async (req, res) => {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     if (TRIGGER_USER_ERROR_CODES.has(message)) {
-      return res.status(400).json({ error: message })
+      const details = err instanceof TriggerUserError ? err.details : {}
+      return res.status(400).json({ ...details, error: message })
     }
     log.warn(`triggerShortcut failed appId=${String(appId)} shortcutId=${shortcutId}: ${message}`)
     return res.status(502).json({ error: 'shortcut build failed' })
