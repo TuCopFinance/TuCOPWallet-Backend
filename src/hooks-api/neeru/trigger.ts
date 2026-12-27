@@ -375,7 +375,7 @@ interface OpenPositionRow {
 // The chain is the source of truth: a row it shows closed would otherwise
 // keep being listed as open. The indexer fills in the close details if it
 // reaches that block later.
-async function markClosedFromChain(db: Pool, positionId: string): Promise<void> {
+export async function markClosedFromChain(db: Pool, positionId: string): Promise<void> {
   try {
     const { rowCount } = await db.query(
       'UPDATE neeru_positions SET closed = TRUE, updated_at = now() WHERE position_id = $1 AND closed = FALSE',
