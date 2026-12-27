@@ -51,7 +51,7 @@ function served(buyAmount: bigint, impactBps: number, extra: Record<string, unkn
       unvalidatedSwapTransaction: { buyAmount: buyAmount.toString(), to: '0xrouter', data: '0x01' },
       details: {
         swapProvider: 'squid',
-        guaranteedBuyAmount: ((buyAmount * 995n) / 1000n).toString(),
+        guaranteedBuyAmount: ((buyAmount * keepBps) / 10_000n).toString(),
         price_impact: { impact_bps: impactBps },
         fee: { percentage: '0' },
         ...extra,
@@ -63,6 +63,8 @@ function served(buyAmount: bigint, impactBps: number, extra: Record<string, unkn
 const runQuote = jest.fn()
 let firstOut = 50_000_000n
 let secondLossBps = 100n
+// Share of the expected output a quote guarantees.
+let keepBps = 10_000n
 
 function secondStep(query: Record<string, string>): TwoStepOutcome {
   const fair = (BigInt(query.sellAmount!) * PER_USDT * E18) / 1_000_000n
@@ -98,6 +100,7 @@ beforeEach(() => {
   process.env.SWAP_TWO_STEP_SECRET = SECRET
   firstOut = 50_000_000n
   secondLossBps = 100n
+  keepBps = 10_000n
   mockIsDelegated.mockReset().mockResolvedValue(false)
   mockGetMixedQuote.mockReset().mockResolvedValue(null)
   mockCopUsdRate.mockReset().mockResolvedValue({ numerator: 1n, denominator: 3_800n })
@@ -171,6 +174,7 @@ describe('when two steps are used', () => {
 
 describe('first step', () => {
   it('answers the USDT quote plus a summary of the second step', async () => {
+    keepBps = 9_950n
     const res = await run({ sellToken: USDC.toUpperCase().replace('0X', '0x') })
     expect(res.status).toBe(200)
     const { details, unvalidatedSwapTransaction } = bodyOf(res)
@@ -205,6 +209,7 @@ describe('first step', () => {
   })
 
   it('quotes the first step to USDT without our fee and the second one with it', async () => {
+    keepBps = 9_950n
     await run()
     expect(runQuote).toHaveBeenNthCalledWith(
       2,
@@ -250,6 +255,41 @@ describe('first step', () => {
     expect((await run({ acceptedImpactBps: '591' })).status).toBe(200)
   })
 
+  it('holds the limit to the guaranteed outputs, not the expected ones', async () => {
+    firstOut = 49_000_000n // 2%
+    secondLossBps = 200n // 2%, 3.96% expected in total
+    keepBps = 9_900n
+    const res = await run()
+    expect(res.status).toBe(502)
+    // 1 - (0.98 * 0.99) ^ 2
+    expect(bodyOf(res).price_impact.total_loss_bps).toBe(588)
+    const accepted = await run({ acceptedImpactBps: '588' })
+    expect(accepted.status).toBe(200)
+    // Slippage is not reported as a market gap: 3.96% less impact and fee.
+    expect(bodyOf(accepted).details.price_impact.off_market_bps).toBe(299)
+  })
+
+  it('counts the slippage of a refused second step too', async () => {
+    const fair = 200_000n * E18
+    runQuote.mockImplementation(async (q: Record<string, string>) =>
+      q.buyToken === USDT
+        ? served(firstOut, 0)
+        : q.sellToken === USDT
+          ? {
+              status: 502,
+              body: {
+                price_impact: {
+                  total_loss_bps: 700,
+                  impact_bps: 600,
+                  guaranteed_buy_amount: ((fair * 92n) / 100n).toString(),
+                },
+              },
+            }
+          : NO_ROUTE,
+    )
+    expect(bodyOf(await run()).price_impact.total_loss_bps).toBe(800)
+  })
+
   it('never goes over 15%, whatever was accepted', async () => {
     firstOut = 46_000_000n // 8%
     secondLossBps = 800n // 8%
@@ -278,6 +318,9 @@ describe('first step', () => {
     const estimate = bodyOf(await run()).price_impact.max_sell_amount_estimate as string
     expect(BigInt(estimate)).toBeGreaterThan(5_000_000n)
     expect(BigInt(estimate)).toBeLessThan(50_000_000n)
+    // The same quotes stop fitting once slippage takes 2% on each step.
+    const wide = bodyOf(await run({ slippagePercentage: '2' }))
+    expect(wide.price_impact.max_sell_amount_estimate).toBeNull()
     mockGetMixedQuote.mockResolvedValue(null)
     expect(bodyOf(await run()).price_impact.max_sell_amount_estimate).toBeNull()
   })
@@ -359,6 +402,14 @@ describe('second step', () => {
     expect((await runSecond(t, { sellAmount: '50000000' })).status).toBe(200)
     expect(runQuote.mock.lastCall![0].acceptedImpactBps).toBe('800')
     secondLossBps = 801n
+    expect((await runSecond(t, { sellAmount: '50000000' })).status).toBe(502)
+  })
+
+  it('holds the limit to the guaranteed Pesos', async () => {
+    const t = await token()
+    secondLossBps = 450n
+    expect((await runSecond(t, { sellAmount: '50000000' })).status).toBe(200)
+    keepBps = 9_900n
     expect((await runSecond(t, { sellAmount: '50000000' })).status).toBe(502)
   })
 

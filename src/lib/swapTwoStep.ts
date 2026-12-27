@@ -192,17 +192,27 @@ interface TotalImpact {
   provider: string | null
 }
 
+// Loss of one step at the output the quote expects and at the output it
+// guarantees after slippage.
+interface StepLoss {
+  expected: number
+  guaranteed: number
+}
+
+// The total is what the user can lose at worst, so it uses the guaranteed
+// outputs. Slippage is not a market gap, so that one uses the expected ones.
 function totalImpact(input: {
-  firstLossBps: number
+  firstLoss: StepLoss
   firstImpactBps: number | null
-  secondLossBps: number
+  secondLoss: StepLoss
   secondImpactBps: number | null
   secondFeeBps: number
   reference: PesosReference
   guaranteedBuyAmount: unknown
   provider: unknown
 }): TotalImpact {
-  const total = combine(input.firstLossBps, input.secondLossBps)
+  const total = combine(input.firstLoss.guaranteed, input.secondLoss.guaranteed)
+  const expected = combine(input.firstLoss.expected, input.secondLoss.expected)
   const impact =
     input.firstImpactBps === null || input.secondImpactBps === null
       ? null
@@ -211,7 +221,7 @@ function totalImpact(input: {
   return {
     impact_bps: impact,
     total_loss_bps: total,
-    off_market_bps: kept > 0 ? Math.max(0, Math.round(10_000 - ((10_000 - total) * 10_000) / kept)) : null,
+    off_market_bps: kept > 0 ? Math.max(0, Math.round(10_000 - ((10_000 - expected) * 10_000) / kept)) : null,
     reference: input.reference,
     guaranteed_buy_amount:
       typeof input.guaranteedBuyAmount === 'string' ? input.guaranteedBuyAmount : null,
@@ -262,6 +272,7 @@ async function largestSell(input: {
   route: MixedRoute
   sellToken: string
   sellAmount: bigint
+  slippageBps: bigint
   impact: TotalImpact
   maxBps: number
   dollars: Rate
@@ -274,11 +285,12 @@ async function largestSell(input: {
   if (room <= 0) return null
   let size = (input.sellAmount * BigInt(room) * 98n) / (BigInt(impact.impact_bps) * 100n)
   if (size >= input.sellAmount) size = (input.sellAmount * 9n) / 10n
-  const keep = BigInt(10_000 - feeBps())
+  const fee = BigInt(10_000 - feeBps())
+  const slip = 10_000n - input.slippageBps
   for (let i = 0; i < ESTIMATE_CHECKS && size >= SMALL_AMOUNT[input.sellToken]!; i++) {
     const quote = await getMixedQuote(input.route, size).catch(() => null)
     if (!quote) return null
-    const net = (quote.amountOut * keep) / 10_000n
+    const net = (quote.amountOut * fee * slip * slip) / 10_000n ** 3n
     if (lossBps(net, at(input.pesos, at(input.dollars, size))) <= maxBps) return size
     size = (size * 9n) / 10n
   }
@@ -310,7 +322,7 @@ function noPrice(): TwoStepOutcome {
 
 interface SecondStep {
   outcome: TwoStepOutcome
-  lossBps: number
+  loss: StepLoss
   impactBps: number | null
   feeBps: number
   guaranteedBuyAmount: unknown
@@ -331,6 +343,7 @@ async function quoteSecondStep(
     { ...query, sellToken: USDT, buyToken: COPM, sellAmount: sellAmount.toString() },
     { ...opts, marketAt: async (amountIn) => ({ amountOut: at(pesos, amountIn), source: 'squid' }) },
   )
+  const fair = at(pesos, sellAmount)
   if (outcome.status === 200) {
     const body = outcome.body as QuoteBody
     const buyAmount = digits(body.unvalidatedSwapTransaction?.buyAmount)
@@ -339,7 +352,10 @@ async function quoteSecondStep(
     const fee = body.details?.fee as { percentage?: unknown } | undefined
     return {
       outcome,
-      lossBps: lossBps(buyAmount, at(pesos, sellAmount)),
+      loss: {
+        expected: lossBps(buyAmount, fair),
+        guaranteed: lossBps(guaranteed, fair),
+      },
       impactBps: bps((body.details?.price_impact as { impact_bps?: unknown } | undefined)?.impact_bps),
       feeBps: Math.max(0, Math.round(Number(fee?.percentage ?? 0) * 100)) || 0,
       guaranteedBuyAmount: guaranteed.toString(),
@@ -349,9 +365,13 @@ async function quoteSecondStep(
   const refused = (outcome.body as { price_impact?: Record<string, unknown> } | null)?.price_impact
   const loss = bps(refused?.total_loss_bps)
   if (!refused || loss === null) return outcome
+  const worst = digits(refused.guaranteed_buy_amount)
   return {
     outcome,
-    lossBps: loss,
+    loss: {
+      expected: loss,
+      guaranteed: worst === null ? loss : Math.max(loss, lossBps(worst, fair)),
+    },
     impactBps: bps(refused.impact_bps),
     feeBps: feeBps(),
     guaranteedBuyAmount: refused.guaranteed_buy_amount,
@@ -422,11 +442,14 @@ async function runFirstStep(
   const acceptedBps = Number(query.acceptedImpactBps ?? 0)
   const maxBps = ceiling(acceptedBps)
   const impact = totalImpact({
-    firstLossBps: lossBps(received, referenceAmount),
+    firstLoss: {
+      expected: lossBps(received, referenceAmount),
+      guaranteed: lossBps(guaranteed, referenceAmount),
+    },
     firstImpactBps: bps(
       (firstBody.details?.price_impact as { impact_bps?: unknown } | undefined)?.impact_bps,
     ),
-    secondLossBps: second.lossBps,
+    secondLoss: second.loss,
     secondImpactBps: second.impactBps,
     secondFeeBps: second.feeBps,
     reference: market.reference,
@@ -439,6 +462,7 @@ async function runFirstStep(
       route,
       sellToken,
       sellAmount,
+      slippageBps: BigInt(Math.min(10_000, Math.round(Number(query.slippagePercentage ?? 0.5) * 100))),
       impact,
       maxBps,
       dollars,
@@ -526,10 +550,11 @@ async function runSecondStep(
   const second = await quoteSecondStep(query, sellAmount, market.rate, deps, {})
   if (!('outcome' in second)) return second
   const maxBps = ceiling(Number(query.acceptedImpactBps))
+  const arrived = lossBps(sellAmount, BigInt(claims.reference))
   const impact = totalImpact({
-    firstLossBps: lossBps(sellAmount, BigInt(claims.reference)),
+    firstLoss: { expected: arrived, guaranteed: arrived },
     firstImpactBps: 0,
-    secondLossBps: second.lossBps,
+    secondLoss: second.loss,
     secondImpactBps: second.impactBps,
     secondFeeBps: second.feeBps,
     reference: market.reference,

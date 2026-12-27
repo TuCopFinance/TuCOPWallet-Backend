@@ -1486,7 +1486,7 @@ describe('GET /api/swap/quote', () => {
           buyAmount: '1000000',
         })
         expect(res.body.details.price_impact).toMatchObject({
-          total_loss_bps: 100,
+          total_loss_bps: 200,
           reference: 'squid_reverse',
         })
         const first = sent().find((q) => q.fromToken === USDC && q.toToken === USDT && q.fromAddress === USER)
@@ -1505,7 +1505,7 @@ describe('GET /api/swap/quote', () => {
           toPesos({ sellToken: USDT, sellAmount: '1000000', twoStepToken: next_leg.token }),
         )
         expect(second.status).toBe(200)
-        expect(second.body.details.price_impact.total_loss_bps).toBe(100)
+        expect(second.body.details.price_impact.total_loss_bps).toBe(150)
         expect(second.body.details.fee.percentage).toBe('0.5')
       })
 
