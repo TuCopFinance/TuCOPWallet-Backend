@@ -415,8 +415,8 @@ export async function getNeeruPositionDetail(
     let rateRaw = 0n
     if (positionsR && positionsR.status === 'success') {
       const tuple = positionsR.result as readonly unknown[]
-      // Past the window the row that follows this one may not be indexed yet,
-      // so a closed row stays listed until the indexer catches up.
+      // Our index can be behind the chain here, so the row stays listed until
+      // the indexer catches up.
       const awaitingIndexer =
         row.category !== 0 && endTs !== 0 && tsNow >= endTs + (freeWindowSecs ?? 0)
       if (tuple[2] === true && !awaitingIndexer) {
