@@ -1472,6 +1472,13 @@ describe('GET /api/swap/quote', () => {
         expect(await lossOf()).toMatchObject({ cost_bps: 5010, total_loss_bps: null, reference: null })
       })
 
+      it('does not hold the quote for a slow reference', async () => {
+        mockMarketQuote.mockReturnValue(new Promise(() => undefined))
+        const start = Date.now()
+        expect(await lossOf()).toMatchObject({ cost_bps: null, cost_reference: null })
+        expect(Date.now() - start).toBeLessThan(3_000)
+      })
+
       it.each<[string, () => void, Record<string, string>]>([
         ['there is no reference', () => undefined, {}],
         ['the reference fails', () => mockMarketQuote.mockRejectedValue(new Error('rpc')), {}],

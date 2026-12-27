@@ -1037,6 +1037,21 @@ function minAfter(amountOut: bigint, feeBps: number, slippagePercentage: number)
 // total_loss_bps, which clients refuse quotes on.
 const squidLoss = new WeakMap<object, { totalLossBps: number; reference: LossReference }>()
 
+// Longest a ready Squid quote waits for the figure above.
+const COST_WAIT_MS = 1_000
+
+async function within<T>(ms: number, work: Promise<T | null>): Promise<T | null> {
+  let timer: NodeJS.Timeout | undefined
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), ms)
+  })
+  try {
+    return await Promise.race([work, late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 function noteSquidLoss(
   payload: unknown,
   loss: { totalLossBps: number; reference: LossReference },
@@ -1353,9 +1368,9 @@ async function runQuote(
         })
       : shapeResponse(upstream, input, collectFees)
     if (shouldRouteUniswap) setEstimatedImpact(providerPayload, v4Impact)
-    else {
-      const loss = (await marketLoss)?.(BigInt(squidToAmount!))
-      if (loss) noteSquidLoss(providerPayload, loss)
+    else if (squidPriced && marketLoss) {
+      const lossOf = await within(COST_WAIT_MS, marketLoss)
+      if (lossOf) noteSquidLoss(providerPayload, lossOf(BigInt(squidToAmount)))
     }
 
     let payload = providerPayload
