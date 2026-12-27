@@ -105,7 +105,10 @@ beforeEach(() => {
   mockGetMixedQuote.mockReset().mockResolvedValue(null)
   mockCopUsdRate.mockReset().mockResolvedValue({ numerator: 1n, denominator: 3_800n })
   mockMarketQuote.mockReset().mockImplementation(async (sell: string, buy: string, amount: bigint) => {
-    if (sell === COPM) return { amountOut: amount / 10n ** 12n / PER_USDT, source: 'squid' }
+    if (sell === COPM) {
+      const net = amount / 10n ** 12n / PER_USDT
+      return { amountOut: (net * 1_000n) / 995n, netAmountOut: net, source: 'squid' }
+    }
     if (buy === COPM) return null
     return { amountOut: amount, source: 'squid' }
   })
