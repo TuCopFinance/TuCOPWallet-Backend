@@ -32,6 +32,7 @@ import {
   approxUsd,
   assessPriceImpact,
   formatImpactPercent,
+  lossAgainstMarket,
   isSquidPriceImpactRefusal,
   maxImpactBps,
   type LossReference,
@@ -1032,6 +1033,18 @@ function minAfter(amountOut: bigint, feeBps: number, slippagePercentage: number)
   return (amountOut * (10000n - fee) * (10000n - slip)) / 100_000_000n
 }
 
+// Cost of a Squid quote, shown to the user as cost_bps. Kept apart from
+// total_loss_bps, which clients refuse quotes on.
+const squidLoss = new WeakMap<object, { totalLossBps: number; reference: LossReference }>()
+
+function noteSquidLoss(
+  payload: unknown,
+  loss: { totalLossBps: number; reference: LossReference },
+): void {
+  const tx = (payload as { unvalidatedSwapTransaction?: unknown } | null)?.unvalidatedSwapTransaction
+  if (tx && typeof tx === 'object') squidLoss.set(tx, loss)
+}
+
 // details.price_impact on a served chain quote. A value that could not be
 // measured is null, never 0.
 async function withImpactDetails(payload: unknown, sellToken: string, buyToken: string): Promise<unknown> {
@@ -1041,6 +1054,7 @@ async function withImpactDetails(payload: unknown, sellToken: string, buyToken: 
   } | null
   if (!p?.details || !p.unvalidatedSwapTransaction) return payload
   const a = servedImpact.get(p.unvalidatedSwapTransaction)
+  const cost = a ?? squidLoss.get(p.unvalidatedSwapTransaction)
   const raw = p.unvalidatedSwapTransaction.estimatedPriceImpact
   const pct = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN
   const touchesCopm = sellToken.toLowerCase() === COPM_ADDRESS || buyToken.toLowerCase() === COPM_ADDRESS
@@ -1055,6 +1069,8 @@ async function withImpactDetails(payload: unknown, sellToken: string, buyToken: 
         reference: a && a.totalLossBps !== null ? a.reference : null,
         guaranteed_buy_amount: (p.details.guaranteedBuyAmount as string | null | undefined) ?? null,
         provider: (p.details.swapProvider as string | undefined) ?? null,
+        cost_bps: cost?.totalLossBps ?? null,
+        cost_reference: cost && cost.totalLossBps !== null ? cost.reference : null,
       },
       ...(touchesCopm
         ? (() => {
@@ -1255,6 +1271,21 @@ async function runQuote(
       chargedFeeBps,
     }))
 
+  // Asked for next to the Squid request, so the two waits overlap.
+  const marketLoss =
+    chainOn &&
+    allows('squid') &&
+    !input.sellIsNative &&
+    !input.buyIsNative &&
+    input.sellNetworkId === input.buyNetworkId &&
+    input.fromChainId === CELO_CHAIN_ID
+      ? lossAgainstMarket({
+          sellToken: input.sellToken,
+          sellAmount: BigInt(input.sellAmount),
+          marketAt,
+        })
+      : null
+
   try {
     if (!allows('squid')) throw new SquidSkippedError()
     const upstream = await squidRoute(
@@ -1322,6 +1353,10 @@ async function runQuote(
         })
       : shapeResponse(upstream, input, collectFees)
     if (shouldRouteUniswap) setEstimatedImpact(providerPayload, v4Impact)
+    else {
+      const loss = (await marketLoss)?.(BigInt(squidToAmount!))
+      if (loss) noteSquidLoss(providerPayload, loss)
+    }
 
     let payload = providerPayload
     if (chainOn) {

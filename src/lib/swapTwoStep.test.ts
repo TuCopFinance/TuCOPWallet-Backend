@@ -239,6 +239,8 @@ describe('first step', () => {
     expect(price_impact).toMatchObject({
       total_loss_bps: 396,
       reference: 'squid_reverse',
+      cost_bps: 396,
+      cost_reference: 'squid_reverse',
       provider: 'uniswap-v4',
     })
   })
