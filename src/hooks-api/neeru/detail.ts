@@ -358,7 +358,7 @@ export async function getNeeruPositionDetail(
       rateRaw = BigInt(tuple[7] as bigint | number | string)
     } else {
       log.warn(
-        `positions(${row.position_id}) read failed - monthly rate defaulting to 0`,
+        'row read failed - monthly rate defaulting to 0',
       )
     }
 
