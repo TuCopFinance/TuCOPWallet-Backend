@@ -364,6 +364,18 @@ describe('POST /api/wri/delegate-relay', () => {
       expect(settled()).toEqual([['7', 'not_sent', 0n]])
     })
 
+    it('lets the wallet ask again at once only when nothing was sent', async () => {
+      setupHappyPathDefaults()
+      mockGetCode.mockReset().mockResolvedValue('0x')
+      mockRecordSigned.mockRejectedValueOnce(new Error('x'))
+      expect((await post(validBody())).status).toBe(502)
+      mockWaitForReceipt.mockRejectedValue(new Error('timeout'))
+      const inDoubt = await post(validBody())
+      expect([inDoubt.status, inDoubt.body.error]).toEqual([502, 'relay tx unconfirmed'])
+      const again = await post(validBody())
+      expect([again.status, again.body.error]).toEqual([429, 'address rate limited'])
+    })
+
     it('counts it as sent when nobody can tell', async () => {
       setupHappyPathDefaults()
       mockSendTransaction.mockRejectedValue(new Error('timeout'))

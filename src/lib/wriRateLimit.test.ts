@@ -1,5 +1,6 @@
 import {
   _resetInMemoryStoreForTests,
+  releaseDelegateRelaySlot,
   tryAcquireDelegateRelaySlot,
   tryAcquireGlobalRelaySlot,
   WRI_GLOBAL_LIMIT_WINDOW_SECONDS,
@@ -34,6 +35,22 @@ describe('tryAcquireDelegateRelaySlot (in-memory fallback)', () => {
     )
     expect(a.acquired).toBe(true)
     expect(b.acquired).toBe(true)
+  })
+
+  it('gives the slot back to that address only', async () => {
+    const other = '0x2222222222222222222222222222222222222222'
+    await tryAcquireDelegateRelaySlot(null, ADDR)
+    await tryAcquireDelegateRelaySlot(null, other)
+    await releaseDelegateRelaySlot(null, ADDR)
+    expect((await tryAcquireDelegateRelaySlot(null, ADDR)).acquired).toBe(true)
+    expect((await tryAcquireDelegateRelaySlot(null, other)).acquired).toBe(false)
+  })
+
+  it('deletes the same key it took in Redis', async () => {
+    const redis = { set: jest.fn(async () => 'OK'), del: jest.fn(async () => 1) }
+    await tryAcquireDelegateRelaySlot(redis as never, ADDR)
+    await releaseDelegateRelaySlot(redis as never, ADDR)
+    expect(redis.del).toHaveBeenCalledWith((redis.set.mock.calls as unknown[][])[0]![0])
   })
 })
 

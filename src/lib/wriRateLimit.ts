@@ -28,11 +28,13 @@ function pruneExpired(now: number): void {
   }
 }
 
+const delegateRelayKey = (addressLower: string) => `delegate-relay:${addressLower}`
+
 export async function tryAcquireDelegateRelaySlot(
   redis: Redis | null,
   addressLower: string,
 ): Promise<{ acquired: boolean; ttlSeconds?: number }> {
-  const key = `delegate-relay:${addressLower}`
+  const key = delegateRelayKey(addressLower)
 
   if (redis) {
     const ok = await redis.set(key, '1', 'EX', WRI_RATE_LIMIT_WINDOW_SECONDS, 'NX')
@@ -54,6 +56,13 @@ export async function tryAcquireDelegateRelaySlot(
   }
   inMemoryStore.set(key, { expiresAt: now + WRI_RATE_LIMIT_WINDOW_SECONDS * 1000 })
   return { acquired: true }
+}
+
+// For a request that ended with nothing sent, so the wallet can ask again now.
+export async function releaseDelegateRelaySlot(redis: Redis | null, addressLower: string): Promise<void> {
+  const key = delegateRelayKey(addressLower)
+  if (redis) await redis.del(key)
+  else inMemoryStore.delete(key)
 }
 
 // Global token bucket for /api/wri/delegate-relay. Caps total relay submissions
