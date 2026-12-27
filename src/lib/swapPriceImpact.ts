@@ -38,7 +38,9 @@ const REFERENCE_AMOUNT: Readonly<Record<string, bigint>> = {
   [XAUT0]: 1_500n,
 }
 
-export type LossReference = 'mento' | 'squid' | 'market' | 'none'
+// 'squid_reverse': the opposite Squid price inverted. 'squid_small': Squid's own
+// price for a small amount, on a Squid route, within the official rate's band.
+export type LossReference = 'mento' | 'squid' | 'squid_reverse' | 'squid_small' | 'market' | 'none'
 export type RefusalReason = 'amount_too_large' | 'loss_too_large'
 
 export interface PriceImpactAssessment {
@@ -61,7 +63,10 @@ export interface PriceImpactAssessment {
   maxSellAmountEstimate: bigint | null
 }
 
-export type MarketAnswer = bigint | { amountOut: bigint; source: 'mento' | 'squid' } | null
+export type MarketAnswer =
+  | bigint
+  | { amountOut: bigint; source: 'mento' | 'squid' | 'squid_reverse' }
+  | null
 
 export interface PriceImpactInput {
   sellToken: string
@@ -161,15 +166,23 @@ function impactAt(sellAmount: bigint, amountOut: bigint, ref: { amountIn: bigint
   return Math.max(0, 10_000 - Number(ratioBps))
 }
 
+export interface MarketLoss {
+  totalLossBps: number
+  reference: LossReference
+  // The small amount and its market output, which the loss is measured with.
+  smallIn: bigint
+  smallOut: bigint
+}
+
 // Total loss of a quote already net of our fee against the market price of a
-// small amount. For display only: on a Squid route the market price can come
-// from Squid itself, which can't show a rate that is off market. null when it
-// can't be measured.
+// small amount. On a Squid route the market price can come from Squid itself,
+// which can't show a rate that is off market: check it before deciding on the
+// result. null when it can't be measured.
 export async function lossAgainstMarket(input: {
   sellToken: string
   sellAmount: bigint
   marketAt: (amountIn: bigint) => Promise<MarketAnswer>
-}): Promise<((amountOut: bigint) => { totalLossBps: number; reference: LossReference }) | null> {
+}): Promise<((amountOut: bigint) => MarketLoss) | null> {
   const amountIn = REFERENCE_AMOUNT[input.sellToken.toLowerCase()]
   if (amountIn === undefined || input.sellAmount <= 0n) return null
   const answer = await input.marketAt(amountIn).catch(() => null)
@@ -180,6 +193,8 @@ export async function lossAgainstMarket(input: {
   return (amountOut) => ({
     totalLossBps: impactAt(input.sellAmount, amountOut, { amountIn, amountOut: market }),
     reference,
+    smallIn: amountIn,
+    smallOut: market,
   })
 }
 
@@ -289,6 +304,31 @@ export async function assessPriceImpact(input: PriceImpactInput): Promise<PriceI
   }
 
   return { impactBps, maxBps, offMarketBps, totalLossBps, reference, tooHigh, reason, maxSellAmountEstimate }
+}
+
+// Holds a quote that comes with its total loss already measured (a Squid
+// route) to the same ceilings: 5%, or what the user accepted, never over 15%.
+export function assessMeasuredLoss(input: {
+  impactBps: number
+  totalLossBps: number
+  offMarketBps: number | null
+  reference: LossReference
+  acceptedBps?: number
+}): PriceImpactAssessment {
+  const accepted = Math.max(0, Math.floor(input.acceptedBps ?? 0))
+  const maxBps = Math.min(Math.max(PESOS_ORO_MAX_IMPACT_BPS, accepted), ACCEPTED_LOSS_MAX_BPS)
+  const { impactBps, totalLossBps, offMarketBps, reference } = input
+  const tooHigh = totalLossBps > maxBps
+  return {
+    impactBps,
+    maxBps,
+    offMarketBps,
+    totalLossBps,
+    reference,
+    tooHigh,
+    reason: !tooHigh ? null : totalLossBps > ACCEPTED_LOSS_MAX_BPS ? 'loss_too_large' : 'amount_too_large',
+    maxSellAmountEstimate: null,
+  }
 }
 
 // Same unit Squid uses for estimatedPriceImpact: a percent string.

@@ -1498,6 +1498,194 @@ describe('GET /api/swap/quote', () => {
       })
     })
 
+    describe('loss of a Squid quote between COPm and dollars', () => {
+      // 40,000 COPm against 20,000 COPm -> 5.00 USDC at market.
+      const SELL = '40000000000000000000000'
+      const squidPays = (toAmount: number, impact?: string): void => {
+        fetchSpy.mockImplementation(
+          async () =>
+            new Response(
+              JSON.stringify({
+                route: {
+                  estimate: {
+                    toAmount: String(toAmount),
+                    toAmountMin: String(Math.floor(toAmount * 0.99)),
+                    ...(impact === undefined ? {} : { aggregatePriceImpact: impact }),
+                    gasCosts: [],
+                  },
+                  transactionRequest: { target: SQUID_ROUTER, data: '0xabcdef', value: '0', gasLimit: '1' },
+                },
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            ),
+        )
+      }
+      const sell = (extra: Record<string, string> = {}) =>
+        request(app).get(
+          '/api/swap/quote?' + paramsTo({ sellToken: COPM, buyToken: USDC, sellAmount: SELL, ...extra }),
+        )
+      const small = (amountOut: bigint, source: string) =>
+        mockMarketQuote.mockResolvedValue({ amountOut, netAmountOut: amountOut, source })
+
+      it.each([
+        // At the official 3,800 of this file 5.00 USDC is 19,000 COPm.
+        ['mento', 'mento', null],
+        ['squid', 'squid_small', 527],
+      ])('a %s price gives a total, reference %s', async (source, reference, gap) => {
+        small(5_000_000n, source)
+        squidPays(9_700_000, '2.5')
+        const res = await sell()
+        expect(res.status).toBe(200)
+        expect(res.body.details.price_impact).toMatchObject({
+          impact_bps: 250,
+          total_loss_bps: 300,
+          cost_bps: 300,
+          reference,
+          cost_reference: reference,
+          off_market_bps: gap,
+          provider: 'squid',
+          guaranteed_buy_amount: '9603000',
+        })
+        expect(res.body.unvalidatedSwapTransaction.estimatedPriceImpact).toBe('2.5')
+      })
+
+      it('over 5% is refused with what the app needs to offer it', async () => {
+        small(5_000_000n, 'squid')
+        squidPays(9_472_000, '4.93')
+        const res = await sell()
+        expect(res.status).toBe(502)
+        expect(res.body).toMatchObject({
+          code: 'swap_unavailable',
+          reason: 'price_impact_too_high',
+          reason_detail: 'amount_too_large',
+          price_impact: {
+            max_bps: 500,
+            impact_bps: 493,
+            total_loss_bps: 528,
+            reference: 'squid_small',
+            provider: 'squid',
+            guaranteed_buy_amount: '9377280',
+          },
+        })
+      })
+
+      it('an accepted loss serves it, up to what was accepted', async () => {
+        small(5_000_000n, 'squid')
+        squidPays(9_472_000, '4.93')
+        const ok = await sell({ acceptedImpactBps: '700' })
+        expect(ok.status).toBe(200)
+        expect(ok.body.details.price_impact).toMatchObject({ total_loss_bps: 528, reference: 'squid_small' })
+        expect((await sell({ acceptedImpactBps: '520' })).status).toBe(502)
+      })
+
+      it('over 15% is refused whatever was accepted', async () => {
+        small(5_000_000n, 'mento')
+        squidPays(8_400_000, '4')
+        const res = await sell({ acceptedImpactBps: '1500' })
+        expect(res.status).toBe(502)
+        expect(res.body.reason_detail).toBe('loss_too_large')
+        expect(res.body.price_impact.total_loss_bps).toBe(1600)
+      })
+
+      it('a Squid price outside the official band is no reference: served with null', async () => {
+        small(3_000_000n, 'squid')
+        squidPays(9_472_000, '4.93')
+        const res = await sell({ acceptedImpactBps: '700' })
+        expect(res.status).toBe(200)
+        expect(res.body.details.price_impact).toMatchObject({
+          total_loss_bps: null,
+          reference: null,
+          cost_reference: 'squid',
+        })
+      })
+
+      it('without a reference it is served as before, with null', async () => {
+        squidPays(9_472_000, '2')
+        const res = await sell()
+        expect(res.status).toBe(200)
+        expect(res.body.details.price_impact).toMatchObject({ total_loss_bps: null, cost_bps: null })
+      })
+
+      it.each([
+        ['dollars', USDC, USDT, '10000000'],
+        ['Oro for dollars', '0xaf37e8b6c9ed7f6318979f56fc287d76c30847ff', USDC, '3000'],
+        ['Pesos for Oro', COPM, '0xaf37e8b6c9ed7f6318979f56fc287d76c30847ff', SELL],
+      ])('%s keep a null total', async (_name, sellToken, buyToken, sellAmount) => {
+        small(5_000_000n, 'mento')
+        squidPays(9_000_000, '1')
+        const res = await sell({ sellToken, buyToken, sellAmount })
+        expect(res.status).toBe(200)
+        expect(res.body.details.price_impact).toMatchObject({ total_loss_bps: null, reference: null })
+        expect(res.body.details.price_impact.cost_bps).toBeGreaterThan(500)
+      })
+
+      it('the largest amount that fits comes from the pool route behind it', async () => {
+        small(5_000_000n, 'squid')
+        squidPays(9_472_000, '4.93')
+        mockGetMixedQuote.mockResolvedValue({ amountOut: 9_500_000n, gasEstimate: 1n })
+        mockAssessPriceImpact.mockResolvedValue({
+          impactBps: 510,
+          maxBps: 500,
+          offMarketBps: 0,
+          totalLossBps: 558,
+          reference: 'squid',
+          tooHigh: true,
+          reason: 'amount_too_large',
+          maxSellAmountEstimate: 36_000n,
+        })
+        const res = await sell()
+        expect(res.body.price_impact).toMatchObject({
+          provider: 'squid',
+          total_loss_bps: 528,
+          max_sell_amount_estimate: '36000',
+        })
+      })
+
+      describe('when only the 7702 route is left', () => {
+        const refused = {
+          impactBps: 600,
+          maxBps: 500,
+          offMarketBps: 0,
+          totalLossBps: 648,
+          reference: 'squid',
+          tooHigh: true,
+          reason: 'amount_too_large',
+          maxSellAmountEstimate: 36_000n,
+        }
+        beforeEach(() => {
+          fetchSpy.mockImplementation(
+            async () =>
+              new Response(JSON.stringify({ message: 'Price impact is above 5%.', statusCode: 400 }), { status: 400 }),
+          )
+          mockGetMixedQuote.mockResolvedValue({ amountOut: 9_400_000n, gasEstimate: 1n })
+          mockAssessPriceImpact.mockResolvedValue(refused)
+        })
+
+        it.each<[Record<string, string>]>([[{}], [{ acceptedImpactBps: '1000' }]])(
+          'a wallet without 7702 is told how much fits, with no loss to accept (%j)',
+          async (extra) => {
+            const res = await sell(extra)
+            expect(res.status).toBe(502)
+            expect(res.body.reason_detail).toBe('amount_too_large')
+            expect(res.body.price_impact).toMatchObject({
+              total_loss_bps: null,
+              reference: null,
+              guaranteed_buy_amount: null,
+              max_sell_amount_estimate: '36000',
+            })
+            expect(mockAssessPriceImpact.mock.calls[0][0].acceptedBps).toBeUndefined()
+          },
+        )
+
+        it('a 7702 wallet gets the total and its accepted loss counts', async () => {
+          mockIsEip7702Delegated.mockResolvedValue(true)
+          const res = await sell({ acceptedImpactBps: '600' })
+          expect(res.body.price_impact).toMatchObject({ total_loss_bps: 648, reference: 'squid' })
+          expect(mockAssessPriceImpact.mock.calls[0][0].acceptedBps).toBe(600)
+        })
+      })
+    })
+
     describe('two steps to Pesos (twoStep)', () => {
       interface Sent {
         fromAddress: string
