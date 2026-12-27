@@ -34,7 +34,7 @@ function setClient(client: { readContract: jest.Mock }): void {
   )
 }
 
-function holderReads(balance: bigint, pendingReward: bigint) {
+function holderReads(balance: bigint, pendingReward: bigint, canWithdraw = 1n) {
   return (call: ReadCall): unknown => {
     switch (call.functionName) {
       case 'balanceOf':
@@ -45,6 +45,8 @@ function holderReads(balance: bigint, pendingReward: bigint) {
         return 47_125_884n
       case 'decimals':
         return 3
+      case 'canWithdraw':
+        return canWithdraw
       default:
         throw new Error(`unexpected read: ${call.functionName}`)
     }
@@ -108,11 +110,34 @@ describe('allbridge positions (Celo pool closed to new deposits)', () => {
     expect(lp.dataProps?.rewardsPositionIds).toEqual([
       `celo-mainnet:${POOL_ADDRESS_LOWER}:supply-incentives`,
     ])
+    expect(lp.dataProps?.withdrawalsPaused).toBe(false)
 
     const reward = positions[1] as ContractPosition
     expect(reward.type).toBe('contract-position')
     expect(reward.availableShortcutIds).toEqual(['claim-rewards'])
     expect(reward.tokens[0]).toMatchObject({ balance: '0.25', category: 'claimable' })
+  })
+
+  it('flags paused withdrawals and offers no shortcut while the pool has them off', async () => {
+    setClient(buildMockClient(holderReads(24_748n, 2_143_063n, 0n)))
+
+    const positions = await getPositions({
+      networkId: 'celo-mainnet',
+      address: FIXTURE_WALLET,
+    })
+
+    expect(positions).toHaveLength(2)
+    const lp = positions[0] as AppTokenPosition
+    expect(lp.balance).toBe('24.748')
+    expect(lp.dataProps?.withdrawalsPaused).toBe(true)
+    expect(lp.availableShortcutIds).toEqual([])
+    expect(lp.shortcutTriggerArgs).toEqual({})
+    expect(lp.displayProps.description).toBe('Supplied (withdrawals paused by Allbridge)')
+
+    const reward = positions[1] as ContractPosition
+    expect(reward.displayProps.description).toBe('Rewards for supplying (withdrawals paused by Allbridge)')
+    expect(reward.availableShortcutIds).toEqual([])
+    expect(reward.tokens[0]).toMatchObject({ balance: '2.143063', category: 'claimable' })
   })
 
   it('emits only the reward entry when the holder has rewards but no LP', async () => {

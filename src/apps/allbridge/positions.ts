@@ -91,6 +91,7 @@ interface ReadResults {
   pendingReward?: bigint
   totalSupply: bigint
   lpDecimals: number
+  withdrawalsPaused: boolean
 }
 
 async function readPoolMetrics(
@@ -129,6 +130,12 @@ async function readPoolMetrics(
       functionName: 'decimals',
       args: [],
     }),
+    client.readContract({
+      address: pool,
+      abi: poolAbi,
+      functionName: 'canWithdraw',
+      args: [],
+    }),
   ])
 
   return {
@@ -136,6 +143,7 @@ async function readPoolMetrics(
     pendingReward: reads[1] as bigint | undefined,
     totalSupply: reads[2] as bigint,
     lpDecimals: Number(reads[3] as number),
+    withdrawalsPaused: (reads[4] as bigint) === 0n,
   }
 }
 
@@ -143,6 +151,7 @@ function buildRewardPosition(
   networkId: NetworkId,
   tokenInfo: TokenInfo,
   pendingReward: bigint,
+  withdrawalsPaused: boolean,
 ): ContractPosition {
   const poolAddr = tokenInfo.poolAddress.toLowerCase()
   const tokenAddr = tokenInfo.tokenAddress.toLowerCase()
@@ -160,7 +169,7 @@ function buildRewardPosition(
     label: `${tokenInfo.symbol} supply incentives`,
     displayProps: {
       title: `${tokenInfo.symbol} supply incentives`,
-      description: 'Rewards for supplying',
+      description: withdrawalsPaused ? 'Rewards for supplying (withdrawals paused by Allbridge)' : 'Rewards for supplying',
       imageUrl: ALLBRIDGE_LOGO,
       manageUrl,
     },
@@ -177,12 +186,14 @@ function buildRewardPosition(
         category: 'claimable',
       },
     ],
-    availableShortcutIds: ['claim-rewards'],
-    shortcutTriggerArgs: {
-      'claim-rewards': {
-        positionAddress: poolAddr,
-      },
-    },
+    availableShortcutIds: withdrawalsPaused ? [] : ['claim-rewards'],
+    shortcutTriggerArgs: withdrawalsPaused
+      ? {}
+      : {
+          'claim-rewards': {
+            positionAddress: poolAddr,
+          },
+        },
     balanceUsd: '0',
   }
 }
@@ -227,7 +238,9 @@ function buildLpPosition(
     label: tokenInfo.symbol,
     displayProps: {
       title: tokenInfo.symbol,
-      description: 'Supplied (closed to new deposits)',
+      description: metrics.withdrawalsPaused
+        ? 'Supplied (withdrawals paused by Allbridge)'
+        : 'Supplied (closed to new deposits)',
       imageUrl: ALLBRIDGE_LOGO,
       manageUrl,
     },
@@ -249,6 +262,7 @@ function buildLpPosition(
       depositTokenId: underlyingTokenId,
       withdrawTokenId: poolTokenId,
       rewardsPositionIds: rewardPositionId ? [rewardPositionId] : [],
+      withdrawalsPaused: metrics.withdrawalsPaused,
     },
     tokens: [
       {
@@ -262,13 +276,15 @@ function buildLpPosition(
         balance: '0',
       },
     ],
-    availableShortcutIds: ['withdraw'],
-    shortcutTriggerArgs: {
-      withdraw: {
-        tokenDecimals: lpDecimals,
-        positionAddress: poolAddr,
-      },
-    },
+    availableShortcutIds: metrics.withdrawalsPaused ? [] : ['withdraw'],
+    shortcutTriggerArgs: metrics.withdrawalsPaused
+      ? {}
+      : {
+          withdraw: {
+            tokenDecimals: lpDecimals,
+            positionAddress: poolAddr,
+          },
+        },
     symbol: tokenInfo.symbol,
     decimals: lpDecimals,
     priceUsd: '0',
@@ -310,7 +326,7 @@ export async function getPositions({
   const out: Position[] = []
   let rewardPosition: ContractPosition | undefined
   if (hasReward && metrics.pendingReward !== undefined) {
-    rewardPosition = buildRewardPosition(networkId, CELO_POOL, metrics.pendingReward)
+    rewardPosition = buildRewardPosition(networkId, CELO_POOL, metrics.pendingReward, metrics.withdrawalsPaused)
   }
   if (hasBalance) {
     out.push(buildLpPosition(networkId, CELO_POOL, metrics, rewardPosition?.positionId))
