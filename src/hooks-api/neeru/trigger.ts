@@ -425,7 +425,7 @@ async function preflightWithdraw(
 // preflight + calldata computation is the same; the differentiators are
 // which selector the tx targets and whether we want the fallback bundled.
 
-function encodeClosePosition(positionIdBn: bigint): `0x${string}` {
+function encodeWriteJ(positionIdBn: bigint): `0x${string}` {
   return encodeFunctionData({
     abi: HOOKS_WRITE_ABI,
     functionName: FN.j,
@@ -433,7 +433,7 @@ function encodeClosePosition(positionIdBn: bigint): `0x${string}` {
   })
 }
 
-function encodeClosePositionPrincipalOnly(positionIdBn: bigint): `0x${string}` {
+function encodeWriteK(positionIdBn: bigint): `0x${string}` {
   return encodeFunctionData({
     abi: HOOKS_WRITE_ABI,
     functionName: 'closePositionPrincipalOnly',
@@ -468,7 +468,7 @@ export async function buildWithdrawTxs(
 ): Promise<WithdrawBuildResult> {
   const { positionIdBn } = await preflightWithdraw(args)
   const from = lowerAddress(args.address)
-  const withdrawData = encodeClosePosition(positionIdBn)
+  const withdrawData = encodeWriteJ(positionIdBn)
 
   const simulation = await simulateWithdrawCall(args.rpc, from, withdrawData)
   if (!simulation) {
@@ -485,7 +485,7 @@ export async function buildWithdrawTxs(
     simulationRevert: simulation,
   }
   if (simulation.reason === 'INTEREST_POOL_LOW') {
-    const fallbackData = encodeClosePositionPrincipalOnly(positionIdBn)
+    const fallbackData = encodeWriteK(positionIdBn)
     dataProps.fallback = {
       shortcutId: 'withdraw-amount-only',
       transactions: [withdrawAmountOnlyTx(fallbackData)],
@@ -499,7 +499,7 @@ export async function buildWithdrawAmountOnlyTxs(
 ): Promise<WithdrawBuildResult> {
   const { positionIdBn } = await preflightWithdraw(args)
   const from = lowerAddress(args.address)
-  const data = encodeClosePositionPrincipalOnly(positionIdBn)
+  const data = encodeWriteK(positionIdBn)
 
   // Same simulation on the amount-only path. There is no further fallback
   // (this IS the fallback); a revert here is terminal and surfaces to the
