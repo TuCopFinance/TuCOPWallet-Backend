@@ -1,6 +1,7 @@
 import { createLogger } from './logger'
 import { getMentoQuote, getMentoRoute } from './mento'
-import { squidRoute } from './squid'
+import { squidRoute, type SquidFeeCost } from './squid'
+import { readIntegratorFee } from './uniswapV4Executor'
 
 const log = createLogger('lib:swapMarketAnchor')
 
@@ -13,14 +14,19 @@ const PROBE_ADDRESS = '0x000000000000000000000000000000000000dEaD'
 export type MarketSource = 'mento' | 'squid'
 
 export interface MarketQuote {
+  // Before fees.
   amountOut: bigint
+  // What the source quoted, after the fees it takes itself.
+  netAmountOut: bigint
   source: MarketSource
 }
 
 const anchorCache = new Map<string, { quote: MarketQuote | null; at: number }>()
+let unreadableFeesLogged = false
 
 export function _resetMarketAnchorForTests(): void {
   anchorCache.clear()
+  unreadableFeesLogged = false
 }
 
 async function fromMento(sellToken: string, buyToken: string, amountIn: bigint): Promise<bigint | null> {
@@ -34,7 +40,53 @@ async function fromMento(sellToken: string, buyToken: string, amountIn: bigint):
   }
 }
 
-async function fromSquid(sellToken: string, buyToken: string, amountIn: bigint): Promise<bigint | null> {
+// Squid takes the fee tied to our integrator id even when the request asks for
+// none, so its output is already net of it. Adds back what the answer
+// reports, on the side it was taken from. When that can't be read it assumes
+// our configured fee, which covers Squid's share too: a reference that is too
+// high only makes the loss limits stricter, one that is too low loosens them.
+function beforeFees(
+  out: bigint,
+  amountIn: bigint,
+  sellToken: string,
+  buyToken: string,
+  feeCosts: readonly SquidFeeCost[] | undefined,
+): bigint {
+  let sold = 0n
+  let bought = 0n
+  let unreadable = false
+  for (const fee of feeCosts ?? []) {
+    if (!/^(integrator|service)/i.test(fee.name ?? '')) continue
+    const token = fee.token?.address?.toLowerCase()
+    const amount = /^\d+$/.test(fee.amount ?? '') ? BigInt(fee.amount!) : null
+    if (amount !== null && token === sellToken.toLowerCase()) sold += amount
+    else if (amount !== null && token === buyToken.toLowerCase()) bought += amount
+    else unreadable = true
+  }
+  const reported = sold < amountIn ? ((out + bought) * amountIn) / (amountIn - sold) : out
+  if (!unreadable && reported > out) return reported
+  if (!unreadableFeesLogged) {
+    unreadableFeesLogged = true
+    log.warn(
+      JSON.stringify({
+        event: 'swap_market_anchor_fees_unreadable',
+        assumed: true,
+        sellToken,
+        buyToken,
+        feeCosts: feeCosts ?? null,
+      }),
+    )
+  }
+  const kept = BigInt(10_000 - Math.min(Math.max(0, Math.round(readIntegratorFee()?.bips ?? 0)), 9_999))
+  const assumed = (out * 10_000n + kept - 1n) / kept
+  return assumed > reported ? assumed : reported
+}
+
+async function fromSquid(
+  sellToken: string,
+  buyToken: string,
+  amountIn: bigint,
+): Promise<{ gross: bigint; net: bigint } | null> {
   const integratorId = process.env.SQUID_INTEGRATOR_ID
   if (!integratorId) return null
   try {
@@ -53,7 +105,9 @@ async function fromSquid(sellToken: string, buyToken: string, amountIn: bigint):
       integratorId,
     )
     const out = r.route?.estimate?.toAmount
-    return typeof out === 'string' && /^\d+$/.test(out) && BigInt(out) > 0n ? BigInt(out) : null
+    if (typeof out !== 'string' || !/^\d+$/.test(out) || BigInt(out) <= 0n) return null
+    const net = BigInt(out)
+    return { net, gross: beforeFees(net, amountIn, sellToken, buyToken, r.route.estimate.feeCosts) }
   } catch {
     return null
   }
@@ -78,9 +132,9 @@ export async function marketQuote(
   const squid = mento === null ? await fromSquid(sellToken, buyToken, amountIn) : null
   const quote: MarketQuote | null =
     mento !== null
-      ? { amountOut: mento, source: 'mento' }
+      ? { amountOut: mento, netAmountOut: mento, source: 'mento' }
       : squid !== null
-        ? { amountOut: squid, source: 'squid' }
+        ? { amountOut: squid.gross, netAmountOut: squid.net, source: 'squid' }
         : null
   if (quote === null) {
     log.info(JSON.stringify({ event: 'swap_market_anchor_unavailable', pair: key.split(':')[0] }))
