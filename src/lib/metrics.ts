@@ -245,6 +245,15 @@ export const tucoprampWebhookEventsTotal = new Counter({
   registers: [metricsRegistry],
 })
 
+// Ramp proxy identity events for the hourly digest, and the per-identity
+// limiter's own outcomes. No identity labels.
+export const rampIdentityEventsTotal = new Counter({
+  name: 'tucopramp_identity_events_total',
+  help: 'Ramp proxy parties, codes and orders created, and identity limiter outcomes',
+  labelNames: ['event'],
+  registers: [metricsRegistry],
+})
+
 // Device attestation in front of the ramp proxy. outcome: passed, rejected,
 // would_reject (report mode), session_issued. reason is a fixed code.
 export const deviceGateTotal = new Counter({

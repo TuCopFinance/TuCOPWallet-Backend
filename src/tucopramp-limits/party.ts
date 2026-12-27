@@ -19,6 +19,11 @@ export function _resetPartyCacheForTests(): void {
   cache.clear()
 }
 
+export function peekParty(token: string, now: number = Date.now()): PartyLookup | null {
+  const hit = cache.get(createHash('sha256').update(token).digest('hex'))
+  return hit && hit.expiresAt > now ? hit.value : null
+}
+
 export async function resolveParty(
   token: string,
   upstream: string,
