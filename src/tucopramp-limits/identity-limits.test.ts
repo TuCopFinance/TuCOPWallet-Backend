@@ -164,7 +164,23 @@ describe('checkIdentityLimits', () => {
     for (let i = 0; i < 14; i++) expect((await checkIdentityLimits(r())).kind).toBe('allow')
     expect(await eventCount('would_block')).toBe(before + 4)
     expect(logWarn.mock.calls.filter((c) => String(c[0]).includes('identity_would_block'))).toHaveLength(1)
-    expect([...store.values()]).toEqual([10])
+    expect([...store.values()]).toEqual([14])
+  })
+
+  it('mixed modes: an allowed call keeps every count, a refused one gives all back', async () => {
+    delete process.env.RAMP_IDENTITY_GLOBAL_MODE
+    const otp = (email: string) => req('/direct/sessions/email-otp', { json: { email } })
+    for (let i = 0; i < 300; i++) await checkIdentityLimits(otp(`u${i}@empresa.co`))
+    for (let i = 0; i < 5; i++) expect((await checkIdentityLimits(otp('flood@empresa.co'))).kind).toBe('allow')
+    for (let i = 0; i < 8; i++) expect((await checkIdentityLimits(otp('flood@empresa.co'))).kind).toBe('reject')
+    process.env.RAMP_IDENTITY_LIMITS_MODE = 'log'
+    process.env.RAMP_IDENTITY_GLOBAL_MODE = 'enforce'
+    store.clear()
+    let refused = 0
+    for (let i = 0; i < 400; i++) if ((await checkIdentityLimits(otp('one@empresa.co'))).kind === 'reject') refused++
+    expect(refused).toBe(100)
+    const globalKey = [...store.keys()].find((k) => k.includes(':global:'))!
+    expect(store.get(globalKey)).toBe(300)
   })
 
   it('a new wallet for every party create still meets the global budget: log only by default', async () => {

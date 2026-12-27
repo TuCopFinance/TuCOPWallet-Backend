@@ -215,9 +215,10 @@ function wouldBlock(piece: string, route: string, scope: string, key: string, co
 }
 
 // Runs right before the upstream call: counts and checks in one atomic step
-// per key, so concurrent calls at the limit cannot both pass. A call past a
-// limit gives its counts back in both modes, so hammering while refused never
-// extends the window and log mode reports what enforce would do.
+// per key, so concurrent calls at the limit cannot both pass. A refused call
+// gives every count back, so hammering while refused never extends the
+// window; a call that goes through keeps all its counts, whatever the mode.
+// Log mode reports each call past a limit and logs once per key and window.
 export async function checkIdentityLimits(req: IdentityRequest): Promise<IdentityDecision> {
   const dMode = disposableMode()
   if (dMode !== 'off' && req.method === 'POST' && OTP_SEND_PATH.test(req.path)) {
@@ -286,9 +287,9 @@ export async function checkIdentityLimits(req: IdentityRequest): Promise<Identit
     }
     wouldBlock(k.rule.scope === 'global' ? 'global_budget' : 'identity', route.tag, k.rule.scope, k.idHash, count, k.rule.max, k.rule.windowSec, k.key)
   })
-  if (!over) return { kind: 'allow' }
+  if (!over || retryAfterSec === 0) return { kind: 'allow' }
 
-  if (retryAfterSec > 0) rampIdentityEventsTotal.inc({ event: 'limited' })
+  rampIdentityEventsTotal.inc({ event: 'limited' })
   try {
     const undo = redis.multi()
     for (const k of keyed) undo.decr(k.key)
@@ -296,7 +297,6 @@ export async function checkIdentityLimits(req: IdentityRequest): Promise<Identit
   } catch {
     // The window still ends; a lost give-back only delays the next call.
   }
-  if (retryAfterSec === 0) return { kind: 'allow' }
   return { kind: 'reject', status: 429, code: 'identity_rate_limited', retryAfterSec: Math.max(1, retryAfterSec) }
 }
 
