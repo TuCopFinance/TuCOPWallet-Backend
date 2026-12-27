@@ -66,6 +66,7 @@ interface OpenRow {
 }
 
 const CATALOGUE_TTL_MS = 30_000
+const MIN_READ_TIMEOUT_MS = 5_000
 // Price is cached longer than the catalogue since the COP/USD forex rate
 // moves on the order of hours, not seconds. The wallet gets a stale-but-
 // close estimate rather than a fresh RPC every request.
@@ -248,6 +249,19 @@ async function fetchCatalogueUncached(
   ]
 
   const calls = [...categoryCalls, ...tokenCalls]
+  // Started next to the multicall so a cold catalogue pays one round trip.
+  let minTimer: NodeJS.Timeout | undefined
+  const minAmountRead: Promise<bigint | null> = Promise.race([
+    readMinAmount(deps.rpc),
+    new Promise<never>((_, reject) => {
+      minTimer = setTimeout(() => reject(new Error('timeout')), MIN_READ_TIMEOUT_MS)
+    }),
+  ])
+    .catch((err: unknown) => {
+      log.warn(`minimum read failed: ${err instanceof Error ? err.name : 'unknown'}`)
+      return null
+    })
+    .finally(() => clearTimeout(minTimer))
   const results = (await deps.rpc.multicall({
     contracts: calls as unknown as Parameters<
       NeeruIndexerRpcClient['multicall']
@@ -270,12 +284,7 @@ async function fetchCatalogueUncached(
 
   // Optional on the wire: a failed read leaves the field out instead of
   // failing the whole catalogue.
-  let minAmount: bigint | null = null
-  try {
-    minAmount = await readMinAmount(deps.rpc)
-  } catch (err) {
-    log.warn(`minimum read failed: ${err instanceof Error ? err.message : String(err)}`)
-  }
+  const minAmount = await minAmountRead
 
   catalogueCache = {
     fetchedAtMs: now(),
