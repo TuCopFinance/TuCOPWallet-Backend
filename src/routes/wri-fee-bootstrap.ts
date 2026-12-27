@@ -2,11 +2,10 @@ import { Router, Request, Response } from 'express'
 import { encodeFunctionData, type Hex } from 'viem'
 import { env } from '../lib/env'
 import { HEX_ADDRESS_RE } from '../lib/hex'
+import { delegationOf } from '../lib/batchExecutor'
 import { createLogger } from '../lib/logger'
 import {
   BATCH_EXECUTOR_ADDRESS,
-  BATCH_EXECUTOR_ADDRESS_LOWER,
-  EIP_7702_DELEGATED_CODE_PREFIX,
 } from '../lib/networks'
 import { getRelayClients } from '../lib/wriRelay'
 import { perIpLimiter } from './wri'
@@ -122,10 +121,8 @@ interface TokenResult {
 }
 
 function isDelegatedToBatchExecutor(code: Hex | undefined): boolean {
-  if (!code) return false
-  const lower = code.toLowerCase()
-  const expected = `${EIP_7702_DELEGATED_CODE_PREFIX}${BATCH_EXECUTOR_ADDRESS_LOWER.slice(2)}`
-  return lower === expected
+  const delegation = delegationOf(code)
+  return delegation === 'current' || delegation === 'legacy'
 }
 
 interface BootstrapRpc {

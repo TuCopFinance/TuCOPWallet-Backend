@@ -32,6 +32,7 @@
 // Command + Action byte values verified against the same v2.1.1 UniversalRouter
 // source on Celoscan (Commands.sol, V4Router.sol, Actions.sol).
 
+import { delegationOf, type WalletDelegation } from './batchExecutor'
 import {
   encodeAbiParameters,
   encodeFunctionData,
@@ -723,3 +724,19 @@ export async function isEip7702Delegated(
   }
 }
 
+// How the wallet is delegated today. A failed read counts as 'other', which
+// nobody can activate or run a batch from.
+export async function readWalletDelegation(address: `0x${string}`): Promise<WalletDelegation> {
+  try {
+    const code = await getSharedCeloFallbackExecutor().withFallback(
+      'eip7702:getCode',
+      async (client: PublicClient) => client.getCode({ address }),
+    )
+    return delegationOf(code)
+  } catch (err) {
+    log.warn(
+      `readWalletDelegation failed for ${hashWalletAddress(address)}: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    return 'other'
+  }
+}

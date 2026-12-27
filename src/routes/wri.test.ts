@@ -2,7 +2,9 @@ import request from 'supertest'
 
 const VALID_USER = '0x1234567890abcdef1234567890abcdef12345678'
 const RELAY_ADDRESS = '0xfacefacefacefacefacefacefacefacefaceface'
-const BATCH_EXECUTOR = '0xaE6a87E88b55644Eda54C3AA55B11944eE5E1DFe'
+const FIRST_EXECUTOR = '0xaE6a87E88b55644Eda54C3AA55B11944eE5E1DFe'
+const BATCH_EXECUTOR = '0x00000000000000000000000000000000000E0002'
+const SECRET = 's'.repeat(32)
 const SAMPLE_TX_HASH =
   '0xb068ab119254432c11c0bd904a1b9ae2bf67b7d06b129b000414e3680975c137'
 
@@ -28,6 +30,7 @@ jest.mock('../lib/wriRelay', () => ({
     publicClient: {
       getTransactionCount: (...args: unknown[]) => mockGetTransactionCount(...args),
       getCode: (...args: unknown[]) => mockGetCode(...args),
+      estimateFeesPerGas: async () => ({ maxFeePerGas: 200n, maxPriorityFeePerGas: 1n }),
       getBalance: (...args: unknown[]) => mockGetBalance(...args),
       waitForTransactionReceipt: (...args: unknown[]) => mockWaitForReceipt(...args),
     },
@@ -55,8 +58,23 @@ jest.mock('../lib/sentry', () => {
   }
 })
 
+const mockReserve = jest.fn()
+const mockSettle = jest.fn()
+const mockHoldsMinimum = jest.fn()
+jest.mock('../lib/wriActivations', () => ({
+  reserveActivation: (_db: unknown, input: unknown) => mockReserve(input),
+  settleActivation: (_db: unknown, id: string, outcome: unknown) => mockSettle(id, outcome),
+  holdsMinimum: () => mockHoldsMinimum(),
+}))
+
+const mockDb = jest.fn()
+jest.mock('../lib/db', () => ({ ...jest.requireActual('../lib/db'), getDb: () => mockDb() }))
+
 import { app } from '../app'
+import { issueSession } from '../device-attestation/tokens'
+import { _resetParsedEnvForTests } from '../lib/env'
 import { _resetInMemoryStoreForTests } from '../lib/wriRateLimit'
+import { wriRelayTxOutcomeTotal } from '../lib/metrics'
 import { _resetRelayAlertThrottleForTests } from './wri'
 
 const BATCH_EXECUTOR_DELEGATION_CODE = `0xef0100${BATCH_EXECUTOR.toLowerCase().slice(2)}`
@@ -81,13 +99,40 @@ function validBody(overrides: Record<string, unknown> = {}) {
   }
 }
 
+function session(over: { wallet?: string; expiresIn?: number; secret?: string } = {}): string {
+  const now = Math.floor(Date.now() / 1000)
+  return issueSession(over.secret ?? SECRET, {
+    wallet: over.wallet ?? VALID_USER,
+    device: 'd'.repeat(32),
+    platform: 'android',
+    issuedAt: now,
+    expiresAt: now + (over.expiresIn ?? 3600),
+  })
+}
+
+function post(body: object, token: string | null = session()) {
+  const req = request(app).post('/api/wri/delegate-relay')
+  if (token !== null) req.set('X-TuCOP-Device-Session', token)
+  return req.send(body)
+}
+
+function setEnv(values: Record<string, string | undefined>) {
+  for (const [name, value] of Object.entries(values)) {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
+  }
+  _resetParsedEnvForTests()
+}
+
+const RECEIPT = { status: 'success', gasUsed: 250_000n, effectiveGasPrice: 200_000_000_000n }
+
 function setupHappyPathDefaults() {
   mockRecoverAuthorizationAddress.mockResolvedValue(VALID_USER)
   mockGetTransactionCount.mockResolvedValue(5)
   mockGetCode.mockResolvedValueOnce('0x')
   mockGetBalance.mockResolvedValue(10n * 10n ** 18n)
   mockSendTransaction.mockResolvedValue(SAMPLE_TX_HASH)
-  mockWaitForReceipt.mockResolvedValue({ status: 'success' })
+  mockWaitForReceipt.mockResolvedValue(RECEIPT)
   mockGetCode.mockResolvedValueOnce(BATCH_EXECUTOR_DELEGATION_CODE)
 }
 
@@ -102,11 +147,172 @@ describe('POST /api/wri/delegate-relay', () => {
     _resetInMemoryStoreForTests()
     _resetRelayAlertThrottleForTests()
     mockSentryCaptureMessage.mockReset()
+    mockReserve.mockReset().mockResolvedValue({ id: '7' })
+    mockSettle.mockReset().mockResolvedValue(undefined)
+    mockHoldsMinimum.mockReset().mockResolvedValue(true)
+    mockDb.mockReset().mockReturnValue({})
+    setEnv({
+      WRI_DELEGATE_RELAY_ENABLED: 'true',
+      WRI_BATCH_EXECUTOR_ADDRESS: BATCH_EXECUTOR,
+      DEVICE_SESSION_SECRET: SECRET,
+    })
+  })
+
+  afterAll(() => {
+    setEnv({
+      WRI_DELEGATE_RELAY_ENABLED: undefined,
+      WRI_BATCH_EXECUTOR_ADDRESS: undefined,
+      DEVICE_SESSION_SECRET: undefined,
+    })
+  })
+
+  describe('who and what it pays for', () => {
+    const settled = () => mockSettle.mock.calls.map(([id, outcome]) => [id, outcome.status, outcome.costWei])
+
+    it.each([
+      ['the switch is off', { WRI_DELEGATE_RELAY_ENABLED: 'false' }],
+      ['the switch is missing', { WRI_DELEGATE_RELAY_ENABLED: undefined }],
+      ['there is no executor', { WRI_BATCH_EXECUTOR_ADDRESS: undefined }],
+      ['the executor is the first one', { WRI_BATCH_EXECUTOR_ADDRESS: FIRST_EXECUTOR }],
+    ])('delegates nobody when %s', async (_label, values) => {
+      setupHappyPathDefaults()
+      setEnv(values)
+      const res = await post(validBody())
+      expect(res.status).toBe(503)
+      expect(res.body.error).toBe('activation disabled')
+      expect(mockSendTransaction).not.toHaveBeenCalled()
+    })
+
+    it('reads the switch again on each request', async () => {
+      setupHappyPathDefaults()
+      process.env.WRI_DELEGATE_RELAY_ENABLED = 'false'
+      expect((await post(validBody())).status).toBe(503)
+      process.env.WRI_DELEGATE_RELAY_ENABLED = 'true'
+      expect((await post(validBody())).status).toBe(200)
+    })
+
+    it('refuses the first executor as a target', async () => {
+      const res = await post(validBody({ signedAuthorization: { address: FIRST_EXECUTOR } }))
+      expect(res.status).toBe(400)
+      expect(res.body.error).toBe('invalid delegation target')
+    })
+
+    it.each<[string, () => string | null, string]>([
+      ['no session', () => null, 'device session required'],
+      ['garbage', () => 'nonsense', 'device session invalid'],
+      ['a session signed with another secret', () => session({ secret: 'x'.repeat(32) }), 'device session invalid'],
+      ['a session of another wallet', () => session({ wallet: '0x' + '9'.repeat(40) }), 'device session invalid'],
+      ['an expired session', () => session({ expiresIn: -1 }), 'device session expired'],
+    ])('answers 401 to %s, whatever the attestation mode', async (_label, token, error) => {
+      setupHappyPathDefaults()
+      const res = await post(validBody(), token())
+      expect(res.status).toBe(401)
+      expect(res.body.error).toBe(error)
+      expect(mockGetTransactionCount).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['the session secret', () => setEnv({ DEVICE_SESSION_SECRET: undefined })],
+      ['the database', () => mockDb.mockReturnValue(null)],
+    ])('answers 503 without %s', async (_label, remove) => {
+      setupHappyPathDefaults()
+      remove()
+      const res = await post(validBody())
+      expect(res.status).toBe(503)
+      expect(mockSendTransaction).not.toHaveBeenCalled()
+    })
+
+    it.each<[string, () => unknown, number, string]>([
+      ['holds too little', () => mockHoldsMinimum.mockResolvedValue(false), 403, 'wallet balance too low'],
+      ['has unreadable balances', () => mockHoldsMinimum.mockRejectedValue(new Error('x')), 503, 'wallet balance unavailable'],
+    ])('pays nothing for a wallet that %s', async (_label, arrange, status, error) => {
+      setupHappyPathDefaults()
+      arrange()
+      const res = await post(validBody())
+      expect([res.status, res.body.error]).toEqual([status, error])
+      expect(mockReserve).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['already_used', 409, 'activation already used'],
+      ['ip_limit', 429, 'activation limit reached'],
+      ['hourly_limit', 429, 'activations busy'],
+      ['daily_budget', 503, 'activations paused'],
+    ])('sends nothing on %s', async (refused, status, error) => {
+      setupHappyPathDefaults()
+      mockReserve.mockResolvedValue({ refused })
+      const res = await post(validBody())
+      expect([res.status, res.body.error]).toEqual([status, error])
+      expect(res.headers['retry-after'] === undefined).toBe(refused === 'already_used')
+      expect(mockSendTransaction).not.toHaveBeenCalled()
+    })
+
+    it('sends nothing when the records are down', async () => {
+      setupHappyPathDefaults()
+      mockReserve.mockRejectedValue(new Error('down'))
+      const res = await post(validBody())
+      expect([res.status, res.body.error]).toEqual([503, 'activation store unavailable'])
+      expect(mockSendTransaction).not.toHaveBeenCalled()
+    })
+
+    it('reserves the most it can cost, then records the real cost', async () => {
+      setupHappyPathDefaults()
+      expect((await post(validBody())).status).toBe(200)
+      expect(mockReserve.mock.calls[0][0]).toMatchObject({ executor: BATCH_EXECUTOR, maxCostWei: 200_000_000n })
+      expect(mockReserve.mock.calls[0][0].ipRef).toMatch(/^[0-9a-f]{32}$/)
+      expect(mockSendTransaction.mock.calls[0][0]).toMatchObject({ gas: 1_000_000n, maxFeePerGas: 200n })
+      expect(settled()).toEqual([
+        ['7', 'sent', undefined],
+        ['7', 'delegated', 50_000_000_000_000_000n],
+      ])
+    })
+
+    it('frees the reservation when nothing was sent', async () => {
+      setupHappyPathDefaults()
+      mockSendTransaction.mockRejectedValue(new Error('refused'))
+      expect((await post(validBody())).status).toBe(502)
+      expect(settled()).toEqual([['7', 'not_sent', 0n]])
+    })
+
+    it('keeps the full cost counted when the receipt never came', async () => {
+      setupHappyPathDefaults()
+      mockWaitForReceipt.mockRejectedValue(new Error('timeout'))
+      const res = await post(validBody())
+      expect([res.status, res.body.error]).toEqual([502, 'relay tx unconfirmed'])
+      expect(settled()).toEqual([['7', 'sent', undefined]])
+    })
+
+    it('moves a wallet from the first executor to the current one', async () => {
+      setupHappyPathDefaults()
+      mockGetCode.mockReset()
+      mockGetCode
+        .mockResolvedValueOnce(`0xef0100${FIRST_EXECUTOR.slice(2).toLowerCase()}`)
+        .mockResolvedValueOnce(BATCH_EXECUTOR_DELEGATION_CODE)
+      const res = await post(validBody())
+      expect(res.body.status).toBe('delegated')
+    })
+
+    it.each(['0x6080', `0xef0100${'9'.repeat(40)}`])('leaves a wallet with other code alone (%s)', async (code) => {
+      setupHappyPathDefaults()
+      mockGetCode.mockReset()
+      mockGetCode.mockResolvedValue(code)
+      const res = await post(validBody())
+      expect([res.status, res.body.error]).toEqual([409, 'wallet has other code'])
+    })
+
+    it('still pays under 1 CELO, with an alert that names no address', async () => {
+      setupHappyPathDefaults()
+      mockGetBalance.mockResolvedValue(900_000_000_000_000_000n)
+      expect((await post(validBody())).status).toBe(200)
+      expect(mockSentryCaptureMessage).toHaveBeenCalledTimes(1)
+      expect(mockSentryCaptureMessage.mock.calls[0][1].tags.severity).toBe('low')
+      expect(JSON.stringify(mockSentryCaptureMessage.mock.calls)).not.toMatch(/0x[0-9a-f]{40}/i)
+    })
   })
 
   it('rejects invalid userAddress', async () => {
     const body = validBody({ userAddress: '0xnothex' })
-    const res = await request(app).post('/api/wri/delegate-relay').send(body)
+    const res = await post(body)
     expect(res.status).toBe(400)
     expect(res.body.error).toMatch(/userAddress/i)
     expect(mockSendTransaction).not.toHaveBeenCalled()
@@ -116,7 +322,7 @@ describe('POST /api/wri/delegate-relay', () => {
     const body = validBody({
       signedAuthorization: { chainId: '0x1' },
     })
-    const res = await request(app).post('/api/wri/delegate-relay').send(body)
+    const res = await post(body)
     expect(res.status).toBe(400)
     expect(res.body.error).toMatch(/chainId/i)
     expect(mockSendTransaction).not.toHaveBeenCalled()
@@ -128,7 +334,7 @@ describe('POST /api/wri/delegate-relay', () => {
         address: '0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef',
       },
     })
-    const res = await request(app).post('/api/wri/delegate-relay').send(body)
+    const res = await post(body)
     expect(res.status).toBe(400)
     expect(res.body.error).toMatch(/delegation target/i)
     expect(mockSendTransaction).not.toHaveBeenCalled()
@@ -138,7 +344,7 @@ describe('POST /api/wri/delegate-relay', () => {
     mockRecoverAuthorizationAddress.mockResolvedValueOnce(
       '0x0000000000000000000000000000000000000bad',
     )
-    const res = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const res = await post(validBody())
     expect(res.status).toBe(400)
     expect(res.body.error).toMatch(/signature/i)
     expect(mockSendTransaction).not.toHaveBeenCalled()
@@ -147,7 +353,7 @@ describe('POST /api/wri/delegate-relay', () => {
   it('rejects nonce mismatch (delta > 1)', async () => {
     mockRecoverAuthorizationAddress.mockResolvedValueOnce(VALID_USER)
     mockGetTransactionCount.mockResolvedValueOnce(2)
-    const res = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const res = await post(validBody())
     expect(res.status).toBe(400)
     expect(res.body.error).toMatch(/nonce/i)
     expect(mockSendTransaction).not.toHaveBeenCalled()
@@ -157,7 +363,7 @@ describe('POST /api/wri/delegate-relay', () => {
     // validBody nonce is '0x5' (5); on-chain at 6 => delta = -1
     mockRecoverAuthorizationAddress.mockResolvedValueOnce(VALID_USER)
     mockGetTransactionCount.mockResolvedValueOnce(6)
-    const res = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const res = await post(validBody())
     expect(res.status).toBe(400)
     expect(res.body.error).toMatch(/nonce/i)
     expect(mockSendTransaction).not.toHaveBeenCalled()
@@ -167,7 +373,7 @@ describe('POST /api/wri/delegate-relay', () => {
     // validBody nonce is '0x5' (5); on-chain at 4 => delta = +1
     mockRecoverAuthorizationAddress.mockResolvedValueOnce(VALID_USER)
     mockGetTransactionCount.mockResolvedValueOnce(4)
-    const res = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const res = await post(validBody())
     expect(res.status).toBe(400)
     expect(res.body.error).toMatch(/nonce/i)
     expect(mockSendTransaction).not.toHaveBeenCalled()
@@ -178,7 +384,7 @@ describe('POST /api/wri/delegate-relay', () => {
     mockGetTransactionCount.mockResolvedValueOnce(5)
     mockGetCode.mockResolvedValueOnce(BATCH_EXECUTOR_DELEGATION_CODE)
 
-    const res = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const res = await post(validBody())
     expect(res.status).toBe(200)
     expect(res.body).toMatchObject({
       status: 'already_delegated',
@@ -192,7 +398,7 @@ describe('POST /api/wri/delegate-relay', () => {
     const body = validBody({
       signedAuthorization: { r: '0x' },
     })
-    const res = await request(app).post('/api/wri/delegate-relay').send(body)
+    const res = await post(body)
     expect(res.status).toBe(400)
     expect(res.body.error).toMatch(/signedAuthorization/i)
     expect(mockSendTransaction).not.toHaveBeenCalled()
@@ -202,7 +408,7 @@ describe('POST /api/wri/delegate-relay', () => {
     const body = validBody({
       signedAuthorization: { s: '0x' + 'bb'.repeat(31) },
     })
-    const res = await request(app).post('/api/wri/delegate-relay').send(body)
+    const res = await post(body)
     expect(res.status).toBe(400)
     expect(res.body.error).toMatch(/signedAuthorization/i)
     expect(mockSendTransaction).not.toHaveBeenCalled()
@@ -210,7 +416,7 @@ describe('POST /api/wri/delegate-relay', () => {
 
   it('rate-limits same address within 5 min', async () => {
     setupHappyPathDefaults()
-    const first = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const first = await post(validBody())
     expect(first.status).toBe(200)
 
     mockRecoverAuthorizationAddress.mockResolvedValueOnce(VALID_USER)
@@ -218,7 +424,7 @@ describe('POST /api/wri/delegate-relay', () => {
     mockGetCode.mockResolvedValueOnce('0x')
     mockGetBalance.mockResolvedValueOnce(10n * 10n ** 18n)
 
-    const second = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const second = await post(validBody())
     expect(second.status).toBe(429)
     expect(second.body.error).toMatch(/rate limited/i)
     expect(second.headers['retry-after']).toBeDefined()
@@ -230,9 +436,9 @@ describe('POST /api/wri/delegate-relay', () => {
     mockGetCode.mockResolvedValueOnce('0x')
     mockGetBalance.mockResolvedValueOnce(1000n)
 
-    const res = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const res = await post(validBody())
     expect(res.status).toBe(503)
-    expect(res.body.error).toMatch(/temporarily unavailable/i)
+    expect(res.body.error).toBe('relay balance too low')
     expect(mockSendTransaction).not.toHaveBeenCalled()
   })
 
@@ -248,7 +454,7 @@ describe('POST /api/wri/delegate-relay', () => {
     mockGetTransactionCount.mockResolvedValueOnce(5)
     mockGetCode.mockResolvedValueOnce('0x')
     mockGetBalance.mockResolvedValueOnce(200000000000000000n) // 0.2 CELO
-    const r1 = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const r1 = await post(validBody())
     expect(r1.status).toBe(503)
     expect(mockSentryCaptureMessage).toHaveBeenCalledTimes(1)
     const [msg1, opts1] = mockSentryCaptureMessage.mock.calls[0] as [
@@ -259,12 +465,11 @@ describe('POST /api/wri/delegate-relay', () => {
     expect(opts1.level).toBe('warning')
     expect(opts1.fingerprint).toEqual([
       'wri_relay_balance_low',
-      RELAY_ADDRESS.toLowerCase(),
       'warning',
     ])
     const extra1 = opts1.extra as Record<string, unknown>
     expect(JSON.stringify(extra1)).not.toMatch(/private|secret|walletPk|WRI_RELAY_PK|0x[a-f0-9]{64}/i)
-    expect(extra1.relayAddress).toBe(RELAY_ADDRESS)
+    expect(JSON.stringify(opts1)).not.toContain(RELAY_ADDRESS)
     expect(extra1.balanceWei).toBe('200000000000000000')
 
     // Request 2: same severity within throttle window -> no new event
@@ -272,7 +477,7 @@ describe('POST /api/wri/delegate-relay', () => {
     mockGetTransactionCount.mockResolvedValueOnce(5)
     mockGetCode.mockResolvedValueOnce('0x')
     mockGetBalance.mockResolvedValueOnce(200000000000000000n)
-    const r2 = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const r2 = await post(validBody())
     expect(r2.status).toBe(503)
     expect(mockSentryCaptureMessage).toHaveBeenCalledTimes(1)
 
@@ -281,7 +486,7 @@ describe('POST /api/wri/delegate-relay', () => {
     mockGetTransactionCount.mockResolvedValueOnce(5)
     mockGetCode.mockResolvedValueOnce('0x')
     mockGetBalance.mockResolvedValueOnce(50000000000000000n) // 0.05 CELO
-    const r3 = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const r3 = await post(validBody())
     expect(r3.status).toBe(503)
     expect(mockSentryCaptureMessage).toHaveBeenCalledTimes(2)
     const [msg3, opts3] = mockSentryCaptureMessage.mock.calls[1] as [
@@ -292,14 +497,13 @@ describe('POST /api/wri/delegate-relay', () => {
     expect(opts3.level).toBe('error')
     expect(opts3.fingerprint).toEqual([
       'wri_relay_balance_low',
-      RELAY_ADDRESS.toLowerCase(),
       'critical',
     ])
   })
 
   it('happy path: submits tx, waits for receipt, verifies delegation, returns 200', async () => {
     setupHappyPathDefaults()
-    const res = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const res = await post(validBody())
     expect(res.status).toBe(200)
     expect(res.body).toMatchObject({
       status: 'delegated',
@@ -328,9 +532,9 @@ describe('POST /api/wri/delegate-relay', () => {
     mockGetCode.mockResolvedValueOnce('0x')
     mockGetBalance.mockResolvedValueOnce(10n * 10n ** 18n)
     mockSendTransaction.mockResolvedValueOnce(SAMPLE_TX_HASH)
-    mockWaitForReceipt.mockResolvedValueOnce({ status: 'reverted' })
+    mockWaitForReceipt.mockResolvedValueOnce({ ...RECEIPT, status: 'reverted' })
 
-    const res = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const res = await post(validBody())
     expect(res.status).toBe(502)
     expect(res.body.error).toMatch(/reverted/i)
   })
@@ -341,10 +545,10 @@ describe('POST /api/wri/delegate-relay', () => {
     mockGetCode.mockResolvedValueOnce('0x')
     mockGetBalance.mockResolvedValueOnce(10n * 10n ** 18n)
     mockSendTransaction.mockResolvedValueOnce(SAMPLE_TX_HASH)
-    mockWaitForReceipt.mockResolvedValueOnce({ status: 'success' })
+    mockWaitForReceipt.mockResolvedValueOnce(RECEIPT)
     mockGetCode.mockResolvedValue('0x')
 
-    const res = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const res = await post(validBody())
     expect(res.status).toBe(502)
     expect(res.body.error).toMatch(/unverified/i)
     expect(mockGetCode).toHaveBeenCalledTimes(5)
@@ -359,9 +563,9 @@ describe('POST /api/wri/delegate-relay', () => {
       .mockResolvedValueOnce(BATCH_EXECUTOR_DELEGATION_CODE)
     mockGetBalance.mockResolvedValueOnce(10n * 10n ** 18n)
     mockSendTransaction.mockResolvedValueOnce(SAMPLE_TX_HASH)
-    mockWaitForReceipt.mockResolvedValueOnce({ status: 'success' })
+    mockWaitForReceipt.mockResolvedValueOnce(RECEIPT)
 
-    const res = await request(app).post('/api/wri/delegate-relay').send(validBody())
+    const res = await post(validBody())
     expect(res.status).toBe(200)
     expect(res.body).toMatchObject({
       status: 'delegated',
@@ -370,5 +574,24 @@ describe('POST /api/wri/delegate-relay', () => {
       delegatedTo: BATCH_EXECUTOR,
     })
     expect(mockGetCode).toHaveBeenCalledTimes(3)
+  })
+
+  it('counts every answer by outcome', async () => {
+    const count = async (outcome: string): Promise<number> =>
+      (await wriRelayTxOutcomeTotal.get()).values.find((v) => v.labels.outcome === outcome)?.value ?? 0
+    const [mismatch, delegated] = [await count('nonce_mismatch'), await count('delegated')]
+
+    mockRecoverAuthorizationAddress.mockResolvedValue(VALID_USER)
+    mockGetTransactionCount.mockResolvedValue(6)
+    const refused = await post(validBody())
+    expect(refused.status).toBe(400)
+    expect(refused.body).toEqual({ error: 'nonce mismatch' })
+
+    setupHappyPathDefaults()
+    const ok = await post(validBody())
+    expect(ok.status).toBe(200)
+
+    expect(await count('nonce_mismatch')).toBe(mismatch + 1)
+    expect(await count('delegated')).toBe(delegated + 1)
   })
 })

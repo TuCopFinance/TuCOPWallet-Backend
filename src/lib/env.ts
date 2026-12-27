@@ -272,6 +272,20 @@ const envSchema = z.object({
   WRI_RELAY_MAX_GAS: z.coerce.bigint().optional(),
   WRI_RELAY_PER_IP_LIMIT: zPositiveInt.optional().default(20),
   WRI_RELAY_GLOBAL_LIMIT: zPositiveInt.optional().default(60),
+  // Kill switch (default off). lib/batchExecutor re-reads it on every request.
+  WRI_DELEGATE_RELAY_ENABLED: z
+    .string()
+    .optional()
+    .default('false')
+    .transform((v) => v === 'true'),
+  // Executor new delegations go to. Unset = the relay delegates nobody.
+  WRI_BATCH_EXECUTOR_ADDRESS: zHexAddress.optional(),
+  WRI_ACTIVATIONS_PER_IP_DAY: zPositiveInt.optional().default(3),
+  WRI_ACTIVATIONS_PER_HOUR: zPositiveInt.optional().default(20),
+  WRI_ACTIVATIONS_DAILY_BUDGET_WEI: z.coerce.bigint().nonnegative().optional().default(1_000_000_000_000_000_000n),
+  WRI_ACTIVATIONS_MIN_USD: z.coerce.number().nonnegative().optional().default(5),
+  // Below this the relay still pays but asks for a top-up.
+  WRI_RELAY_LOW_CELO_BALANCE: z.coerce.bigint().optional(),
 
   // WRI fee-adapter bootstrap (Track C dollarsSpend chicken-and-egg fix).
   // Kill switch (default off) and per-token adapter contract addresses.

@@ -41,6 +41,8 @@ export const swapQuoteQuerySchema = z
     slippagePercentage: zSlippage.optional().default(0.5),
     quoteOnly: zBoolString.optional().default(false),
     atomicBatch: zBoolString.optional().default(false),
+    // The wallet will delegate (EIP-7702) before it runs the quote, if it has to.
+    activateFirst: zBoolString.optional().default(false),
     // Loss the user accepted after the app's warning, in bps. Absent = the
     // default ceilings. Only widens Pesos/Oro swaps; capped server side.
     acceptedImpactBps: z
