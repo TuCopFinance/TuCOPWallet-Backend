@@ -31,7 +31,7 @@ import {
   assessPriceImpact,
   formatImpactPercent,
   isSquidPriceImpactRefusal,
-  PESOS_ORO_MAX_IMPACT_BPS,
+  maxImpactBps,
   type PriceImpactAssessment,
 } from '../lib/swapPriceImpact'
 import {
@@ -1345,7 +1345,7 @@ async function runQuote(
         impactRejections.push({
           provider: 'squid',
           impactBps: null,
-          maxBps: PESOS_ORO_MAX_IMPACT_BPS,
+          maxBps: maxImpactBps(input.sellToken, input.buyToken, impactFeeBps),
           maxSellAmountEstimate: null,
         })
       }

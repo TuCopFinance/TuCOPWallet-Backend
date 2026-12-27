@@ -1,4 +1,5 @@
 import {
+  _referenceCacheSizeForTests,
   _resetPriceImpactForTests,
   assessPriceImpact,
   formatImpactPercent,
@@ -135,6 +136,13 @@ describe('assessPriceImpact', () => {
     await assessPriceImpact(usdtToCopm({ quoteAt, now: 62_000 }))
     expect(quoteAt).toHaveBeenCalledTimes(3)
   })
+
+  it('keeps the reference cache bounded', async () => {
+    for (let i = 1; i <= 600; i++) {
+      await assessPriceImpact(usdtToCopm({ sellAmount: BigInt(i) * 10_000n, amountOut: 1n }))
+    }
+    expect(_referenceCacheSizeForTests()).toBe(500)
+  })
 })
 
 describe('formatImpactPercent', () => {
@@ -150,6 +158,9 @@ describe('isSquidPriceImpactRefusal', () => {
     const msg = 'Squid upstream 400: {"message":"Price impact is above 5%. Try reducing the swap amount."}'
     expect(isSquidPriceImpactRefusal(400, msg)).toBe(true)
     expect(isSquidPriceImpactRefusal(429, msg)).toBe(false)
+    expect(
+      isSquidPriceImpactRefusal(400, 'Squid upstream 400: {"message":"Low liquidity, please reduce swap amount"}'),
+    ).toBe(true)
     expect(isSquidPriceImpactRefusal(400, 'Squid upstream 400: bad token')).toBe(false)
   })
 })

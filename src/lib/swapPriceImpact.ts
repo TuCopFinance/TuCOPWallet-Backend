@@ -9,6 +9,7 @@ export const PESOS_ORO_MAX_IMPACT_BPS = 500
 export const DOLLARS_BASE_MAX_IMPACT_BPS = 100
 
 const REFERENCE_TTL_MS = 60_000
+const REFERENCE_CACHE_MAX = 500
 const UNMEASURED_LOG_MS = 10 * 60_000
 
 const COPM = '0x8a567e2ae79ca692bd748ab832081c45de4041ea'
@@ -100,7 +101,12 @@ export async function assessPriceImpact(input: PriceImpactInput): Promise<PriceI
     }
     if (out === null || out <= 0n) return unmeasured(input.routeKey, maxBps, now)
     ref = { amountIn: refIn, amountOut: out, at: now }
+    referenceCache.delete(cacheKey)
     referenceCache.set(cacheKey, ref)
+    if (referenceCache.size > REFERENCE_CACHE_MAX) {
+      const oldest = referenceCache.keys().next().value
+      if (oldest !== undefined) referenceCache.delete(oldest)
+    }
   }
 
   const ratioBps = (input.amountOut * ref.amountIn * 10_000n) / (input.sellAmount * ref.amountOut)
@@ -118,7 +124,12 @@ export function formatImpactPercent(impactBps: number | null): string | null {
   return impactBps === null ? null : (impactBps / 100).toFixed(2)
 }
 
-// Squid answers 400 "Price impact is above 5%..." when it refuses a size.
+// Squid answers 400 "Price impact is above 5%..." or "Low liquidity, please
+// reduce swap amount" when it refuses a size.
 export function isSquidPriceImpactRefusal(status: number | undefined, message: string): boolean {
-  return status === 400 && /price impact is above/i.test(message)
+  return status === 400 && /price impact is above|low liquidity/i.test(message)
+}
+
+export function _referenceCacheSizeForTests(): number {
+  return referenceCache.size
 }
