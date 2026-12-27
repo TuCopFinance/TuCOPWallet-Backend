@@ -34,7 +34,7 @@ function setClient(client: { readContract: jest.Mock }): void {
   )
 }
 
-function holderReads(balance: bigint, pendingReward: bigint, canWithdraw = 1n) {
+function holderReads(balance: bigint, pendingReward: bigint, canWithdraw: bigint | Error = 1n) {
   return (call: ReadCall): unknown => {
     switch (call.functionName) {
       case 'balanceOf':
@@ -46,6 +46,7 @@ function holderReads(balance: bigint, pendingReward: bigint, canWithdraw = 1n) {
       case 'decimals':
         return 3
       case 'canWithdraw':
+        if (canWithdraw instanceof Error) throw canWithdraw
         return canWithdraw
       default:
         throw new Error(`unexpected read: ${call.functionName}`)
@@ -138,6 +139,23 @@ describe('allbridge positions (Celo pool closed to new deposits)', () => {
     expect(reward.displayProps.description).toBe('Rewards for supplying (withdrawals paused by Allbridge)')
     expect(reward.availableShortcutIds).toEqual([])
     expect(reward.tokens[0]).toMatchObject({ balance: '2.143063', category: 'claimable' })
+  })
+
+  it('claims no paused state when the canWithdraw read fails', async () => {
+    setClient(buildMockClient(holderReads(24_748n, 1_000n, new Error('rpc hiccup'))))
+
+    const positions = await getPositions({
+      networkId: 'celo-mainnet',
+      address: FIXTURE_WALLET,
+    })
+
+    expect(positions).toHaveLength(2)
+    const lp = positions[0] as AppTokenPosition
+    expect(lp.dataProps).not.toHaveProperty('withdrawalsPaused')
+    expect(lp.availableShortcutIds).toEqual(['withdraw'])
+    expect(lp.displayProps.description).toBe('Supplied (closed to new deposits)')
+    const reward = positions[1] as ContractPosition
+    expect(reward.availableShortcutIds).toEqual(['claim-rewards'])
   })
 
   it('emits only the reward entry when the holder has rewards but no LP', async () => {
