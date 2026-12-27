@@ -7,6 +7,10 @@ const log = createLogger('lib:swapPriceImpact')
 // dollar tokens. Squid refuses above 5% on its own.
 export const PESOS_ORO_MAX_IMPACT_BPS = 500
 export const DOLLARS_BASE_MAX_IMPACT_BPS = 100
+// A fallback pool whose small-size rate is this far below the market
+// (Mento or Squid at the same size) is treated as off market, whatever the
+// trade size.
+export const OFF_MARKET_MAX_BPS = 1500
 
 const REFERENCE_TTL_MS = 60_000
 const REFERENCE_CACHE_MAX = 500
@@ -33,6 +37,9 @@ export interface PriceImpactAssessment {
   // null when the impact could not be measured: the wallet refuses those.
   impactBps: number | null
   maxBps: number
+  // How far the route's small-size rate sits below the market; null when no
+  // market rate was available or none was asked for.
+  offMarketBps: number | null
   tooHigh: boolean
   // Sell amount that would land near the ceiling, assuming a constant-product
   // pool. A hint for the error body, never a guarantee.
@@ -48,6 +55,8 @@ export interface PriceImpactInput {
   routeKey: string
   // Quotes the same route for another input amount. Gross output, before our fee.
   quoteAt: (amountIn: bigint) => Promise<bigint | null>
+  // Market output for the same small amount, to catch a pool far off market.
+  marketAt?: (amountIn: bigint) => Promise<bigint | null>
   feeBps: number
   now?: number
 }
@@ -79,7 +88,23 @@ function unmeasured(routeKey: string, maxBps: number, now: number): PriceImpactA
     lastUnmeasuredLog.set(routeKey, now)
     log.warn(JSON.stringify({ event: 'swap_price_impact_unmeasured', route: routeKey }))
   }
-  return { impactBps: null, maxBps, tooHigh: false, maxSellAmountEstimate: null }
+  return { impactBps: null, maxBps, offMarketBps: null, tooHigh: false, maxSellAmountEstimate: null }
+}
+
+async function offMarketBps(
+  marketAt: PriceImpactInput['marketAt'],
+  refIn: bigint,
+  refOut: bigint,
+): Promise<number | null> {
+  if (!marketAt) return null
+  let market: bigint | null
+  try {
+    market = await marketAt(refIn)
+  } catch {
+    market = null
+  }
+  if (market === null || market <= 0n) return null
+  return Math.max(0, 10_000 - Number((refOut * 10_000n) / market))
 }
 
 // Price impact = how far the requested trade's rate falls below the rate the
@@ -111,12 +136,15 @@ export async function assessPriceImpact(input: PriceImpactInput): Promise<PriceI
 
   const ratioBps = (input.amountOut * ref.amountIn * 10_000n) / (input.sellAmount * ref.amountOut)
   const impactBps = Math.max(0, 10_000 - Number(ratioBps))
-  const tooHigh = impactBps > maxBps
-  const maxSellAmountEstimate = tooHigh
-    ? (input.sellAmount * BigInt(maxBps) * BigInt(10_000 - Math.min(impactBps, 9_999))) /
-      (BigInt(10_000 - maxBps) * BigInt(impactBps))
-    : null
-  return { impactBps, maxBps, tooHigh, maxSellAmountEstimate }
+  const offMarket = await offMarketBps(input.marketAt, ref.amountIn, ref.amountOut)
+  const impactTooHigh = impactBps > maxBps
+  const tooHigh = impactTooHigh || (offMarket !== null && offMarket > OFF_MARKET_MAX_BPS)
+  const maxSellAmountEstimate =
+    impactTooHigh && !(offMarket !== null && offMarket > OFF_MARKET_MAX_BPS)
+      ? (input.sellAmount * BigInt(maxBps) * BigInt(10_000 - Math.min(impactBps, 9_999))) /
+        (BigInt(10_000 - maxBps) * BigInt(impactBps))
+      : null
+  return { impactBps, maxBps, offMarketBps: offMarket, tooHigh, maxSellAmountEstimate }
 }
 
 // Same unit Squid uses for estimatedPriceImpact: a percent string.

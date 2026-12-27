@@ -48,7 +48,7 @@ describe('assessPriceImpact', () => {
   it('measures against a small quote on the same route', async () => {
     const quoteAt = jest.fn(async (amountIn: bigint) => (amountIn * 3600n * E18) / 1_000_000n)
     const a = await assessPriceImpact(usdtToCopm({ amountOut: 342_000n * E18, quoteAt }))
-    expect(a).toEqual({ impactBps: 500, maxBps: 500, tooHigh: false, maxSellAmountEstimate: null })
+    expect(a).toEqual({ impactBps: 500, maxBps: 500, offMarketBps: null, tooHigh: false, maxSellAmountEstimate: null })
     expect(quoteAt).toHaveBeenCalledWith(5_000_000n)
   })
 
@@ -110,7 +110,7 @@ describe('assessPriceImpact', () => {
   })
 
   it('returns null, never a guess, when the reference cannot be read', async () => {
-    const unmeasured = { impactBps: null, maxBps: 500, tooHigh: false, maxSellAmountEstimate: null }
+    const unmeasured = { impactBps: null, maxBps: 500, offMarketBps: null, tooHigh: false, maxSellAmountEstimate: null }
     expect(await assessPriceImpact(usdtToCopm({ quoteAt: async () => null }))).toEqual(unmeasured)
     expect(await assessPriceImpact(usdtToCopm({ routeKey: 'b', quoteAt: async () => 0n }))).toEqual(unmeasured)
     expect(
@@ -135,6 +135,40 @@ describe('assessPriceImpact', () => {
     expect(quoteAt).toHaveBeenCalledTimes(2)
     await assessPriceImpact(usdtToCopm({ quoteAt, now: 62_000 }))
     expect(quoteAt).toHaveBeenCalledTimes(3)
+  })
+
+  it('compares the small-size rate with the market when asked', async () => {
+    // Route gives 3600/USDT; market says 3700 -> 271 bps below, fine.
+    const near = await assessPriceImpact(
+      usdtToCopm({ marketAt: async (amountIn) => (amountIn * 3700n * E18) / 1_000_000n }),
+    )
+    expect(near).toMatchObject({ impactBps: 0, offMarketBps: 271, tooHigh: false })
+
+    // Market says 4500 -> 2000 bps below: off market, no size estimate.
+    const far = await assessPriceImpact(
+      usdtToCopm({ routeKey: 'far', marketAt: async (amountIn) => (amountIn * 4500n * E18) / 1_000_000n }),
+    )
+    expect(far).toMatchObject({ impactBps: 0, offMarketBps: 2000, tooHigh: true, maxSellAmountEstimate: null })
+
+    // Route better than market counts as 0.
+    const better = await assessPriceImpact(
+      usdtToCopm({ routeKey: 'better', marketAt: async (amountIn) => (amountIn * 3000n * E18) / 1_000_000n }),
+    )
+    expect(better.offMarketBps).toBe(0)
+  })
+
+  it('skips the market check when no market rate answers', async () => {
+    const none = await assessPriceImpact(usdtToCopm({ marketAt: async () => null }))
+    expect(none).toMatchObject({ impactBps: 0, offMarketBps: null, tooHigh: false })
+    const boom = await assessPriceImpact(
+      usdtToCopm({
+        routeKey: 'boom',
+        marketAt: async () => {
+          throw new Error('down')
+        },
+      }),
+    )
+    expect(boom).toMatchObject({ offMarketBps: null, tooHigh: false })
   })
 
   it('keeps the reference cache bounded', async () => {

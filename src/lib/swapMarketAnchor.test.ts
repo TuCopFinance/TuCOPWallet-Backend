@@ -1,0 +1,72 @@
+import { _resetMarketAnchorForTests, marketAmountOut } from './swapMarketAnchor'
+
+const mockGetMentoRoute: jest.Mock = jest.fn()
+const mockGetMentoQuote: jest.Mock = jest.fn()
+jest.mock('./mento', () => ({
+  getMentoRoute: (...a: unknown[]) => mockGetMentoRoute(...a),
+  getMentoQuote: (...a: unknown[]) => mockGetMentoQuote(...a),
+}))
+const mockSquidRoute: jest.Mock = jest.fn()
+jest.mock('./squid', () => ({
+  squidRoute: (...a: unknown[]) => mockSquidRoute(...a),
+}))
+
+const USDT = '0x48065fbbe25f71c9282ddf5e1cd6d6a887483d5e'
+const COPM = '0x8a567e2ae79ca692bd748ab832081c45de4041ea'
+const ROUTE = [{ from: USDT, to: COPM }]
+
+const ORIGINAL_ID = process.env.SQUID_INTEGRATOR_ID
+
+beforeEach(() => {
+  _resetMarketAnchorForTests()
+  mockGetMentoRoute.mockReset()
+  mockGetMentoQuote.mockReset()
+  mockSquidRoute.mockReset()
+  process.env.SQUID_INTEGRATOR_ID = 'test-integrator'
+})
+
+afterAll(() => {
+  if (ORIGINAL_ID === undefined) delete process.env.SQUID_INTEGRATOR_ID
+  else process.env.SQUID_INTEGRATOR_ID = ORIGINAL_ID
+})
+
+describe('marketAmountOut', () => {
+  it('uses Mento first', async () => {
+    mockGetMentoRoute.mockReturnValue(ROUTE)
+    mockGetMentoQuote.mockResolvedValue({ amountOut: 18_000n })
+    expect(await marketAmountOut(USDT, COPM, 5_000_000n, 1)).toBe(18_000n)
+    expect(mockGetMentoQuote).toHaveBeenCalledWith(ROUTE, 5_000_000n)
+    expect(mockSquidRoute).not.toHaveBeenCalled()
+  })
+
+  it('falls back to a quote-only Squid route when Mento has no price', async () => {
+    mockGetMentoRoute.mockReturnValue(ROUTE)
+    mockGetMentoQuote.mockRejectedValue(new Error('oracle has no median'))
+    mockSquidRoute.mockResolvedValue({ route: { estimate: { toAmount: '17950' } } })
+    expect(await marketAmountOut(USDT, COPM, 5_000_000n, 1)).toBe(17_950n)
+    const [body, id] = mockSquidRoute.mock.calls[0] as [Record<string, unknown>, string]
+    expect(id).toBe('test-integrator')
+    expect(body).toMatchObject({ fromToken: USDT, toToken: COPM, fromAmount: '5000000', quoteOnly: true })
+    expect(body).not.toHaveProperty('collectFees')
+  })
+
+  it('returns null when neither answers, or without an integrator id', async () => {
+    mockGetMentoRoute.mockReturnValue(null)
+    mockSquidRoute.mockRejectedValue(new Error('400'))
+    expect(await marketAmountOut(USDT, COPM, 5_000_000n, 1)).toBeNull()
+    delete process.env.SQUID_INTEGRATOR_ID
+    expect(await marketAmountOut(USDT, COPM, 6_000_000n, 1)).toBeNull()
+    expect(mockSquidRoute).toHaveBeenCalledTimes(1)
+    expect(await marketAmountOut(USDT, COPM, 0n, 1)).toBeNull()
+  })
+
+  it('caches answers, null included, for a minute', async () => {
+    mockGetMentoRoute.mockReturnValue(ROUTE)
+    mockGetMentoQuote.mockResolvedValue({ amountOut: 18_000n })
+    await marketAmountOut(USDT, COPM, 5_000_000n, 1_000)
+    await marketAmountOut(USDT, COPM, 5_000_000n, 50_000)
+    expect(mockGetMentoQuote).toHaveBeenCalledTimes(1)
+    await marketAmountOut(USDT, COPM, 5_000_000n, 62_000)
+    expect(mockGetMentoQuote).toHaveBeenCalledTimes(2)
+  })
+})
