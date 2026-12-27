@@ -142,7 +142,12 @@ function setEnv(values: Record<string, string | undefined>) {
   _resetParsedEnvForTests()
 }
 
-const RECEIPT = { status: 'success', gasUsed: 250_000n, effectiveGasPrice: 200_000_000_000n }
+const RECEIPT = {
+  status: 'success',
+  transactionHash: SAMPLE_TX_HASH,
+  gasUsed: 250_000n,
+  effectiveGasPrice: 200_000_000_000n,
+}
 
 function setupHappyPathDefaults() {
   mockRecoverAuthorizationAddress.mockResolvedValue(VALID_USER)
@@ -349,6 +354,14 @@ describe('POST /api/wri/delegate-relay', () => {
       const res = await post(validBody())
       expect([res.status, res.body.status]).toEqual([200, 'delegated'])
       expect(settled()).toEqual([['7', 'delegated', 50_000_000_000_000_000n]])
+    })
+
+    it.each(['success', 'reverted'])('lets the wallet try again when another transaction took its nonce (%s)', async (status) => {
+      setupHappyPathDefaults()
+      mockWaitForReceipt.mockResolvedValue({ ...RECEIPT, status, transactionHash: '0x' + 'ab'.repeat(32) })
+      const res = await post(validBody())
+      expect([res.status, res.body.error]).toEqual([502, 'relay tx submission failed'])
+      expect(settled()).toEqual([['7', 'not_sent', 0n]])
     })
 
     it('counts it as sent when nobody can tell', async () => {

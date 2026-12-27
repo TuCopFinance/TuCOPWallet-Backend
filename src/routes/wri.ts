@@ -515,6 +515,14 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
       hash: txHash,
       timeout: RECEIPT_TIMEOUT_MS,
     })
+    // Another service can spend from the same relay wallet. If it took this
+    // nonce, viem answers with the receipt of that transaction: this one can
+    // never be mined, so it cost nothing and the wallet can ask again.
+    if (receipt.transactionHash.toLowerCase() !== txHash) {
+      await settle({ status: 'not_sent', costWei: 0n })
+      log.error(`relay nonce taken by another transaction: hash=${txHash} minedHash=${receipt.transactionHash}`)
+      return refuse(res, 502, 'relay tx submission failed')
+    }
     costWei = receipt.gasUsed * receipt.effectiveGasPrice
     if (receipt.status !== 'success') {
       await settle({ status: 'reverted', costWei })
