@@ -7,7 +7,7 @@ import { createLogger } from '../lib/logger'
 import { NATIVE_TOKEN_SENTINEL, networkIdToChainId } from '../lib/networks'
 import { buildCacheKey } from '../lib/query'
 import { getRedis } from '../lib/redis'
-import { swapQuoteRouteTotal } from '../lib/metrics'
+import { swapQuoteRefusalsTotal, swapQuoteRouteTotal } from '../lib/metrics'
 import { logStatsigEvent } from '../lib/statsig'
 import { Sentry } from '../lib/sentry'
 import {
@@ -28,13 +28,17 @@ import {
 } from '../lib/mento'
 import { quoteTargetsAllowed, type SwapProvider } from '../lib/swapAllowlist'
 import {
+  approxUsd,
   assessPriceImpact,
   formatImpactPercent,
   isSquidPriceImpactRefusal,
   maxImpactBps,
+  type LossReference,
   type PriceImpactAssessment,
+  type RefusalReason,
 } from '../lib/swapPriceImpact'
-import { marketAmountOut } from '../lib/swapMarketAnchor'
+import { marketQuote } from '../lib/swapMarketAnchor'
+import { mentoCopmState } from '../lib/mentoMarket'
 import {
   buildMixedSwapCalldata,
   getMixedQuote,
@@ -793,7 +797,9 @@ async function shapeMentoResponse(input: {
     amountOut: quote.amountOut,
     routeKey: `mento:${input.route.map((h) => `${h.from}>${h.to}`).join(',').toLowerCase()}`,
     quoteAt: async (amountIn) => (await getMentoQuote(input.route, amountIn))?.amountOut ?? null,
+    isMarket: 'mento',
     feeBps: feeBips,
+    chargedFeeBps: chargeFee ? feeBips : 0,
   })
   // getAmountsOut has no gas figure; measured swaps cost well under this.
   const gas = (220000n * BigInt(input.route.length) + 60000n).toString()
@@ -860,6 +866,7 @@ async function shapeMentoResponse(input: {
 
   swapTx.estimatedPriceImpact = formatImpactPercent(impact.impactBps)
   noteGuaranteed(swapTx, minOut)
+  servedImpact.set(swapTx, impact)
   return { unvalidatedSwapTransaction: swapTx, details }
 }
 
@@ -1006,7 +1013,56 @@ interface PriceImpactRejection {
   impactBps: number | null
   maxBps: number
   offMarketBps: number | null
+  totalLossBps: number | null
+  reference: LossReference
+  reason: RefusalReason
+  // What the user would get if they accepted this loss: output after our
+  // fee and slippage, before the accepted re-quote.
+  guaranteedBuyAmount: bigint | null
   maxSellAmountEstimate: bigint | null
+}
+
+// Assessment behind a served quote, keyed like guaranteedOut.
+const servedImpact = new WeakMap<object, PriceImpactAssessment>()
+
+function minAfter(amountOut: bigint, feeBps: number, slippagePercentage: number): bigint {
+  const slip = BigInt(Math.max(0, Math.round(slippagePercentage * 100)))
+  const fee = BigInt(Math.max(0, Math.round(feeBps)))
+  return (amountOut * (10000n - fee) * (10000n - slip)) / 100_000_000n
+}
+
+// details.price_impact on a served chain quote. A value that could not be
+// measured is null, never 0.
+async function withImpactDetails(payload: unknown, sellToken: string, buyToken: string): Promise<unknown> {
+  const p = payload as {
+    unvalidatedSwapTransaction?: { estimatedPriceImpact?: unknown }
+    details?: Record<string, unknown>
+  } | null
+  if (!p?.details || !p.unvalidatedSwapTransaction) return payload
+  const a = servedImpact.get(p.unvalidatedSwapTransaction)
+  const raw = p.unvalidatedSwapTransaction.estimatedPriceImpact
+  const pct = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN
+  const touchesCopm = sellToken.toLowerCase() === COPM_ADDRESS || buyToken.toLowerCase() === COPM_ADDRESS
+  return {
+    ...p,
+    details: {
+      ...p.details,
+      price_impact: {
+        impact_bps: a ? a.impactBps : Number.isFinite(pct) ? Math.round(pct * 100) : null,
+        total_loss_bps: a?.totalLossBps ?? null,
+        off_market_bps: a?.offMarketBps ?? null,
+        reference: a && a.totalLossBps !== null ? a.reference : null,
+        guaranteed_buy_amount: (p.details.guaranteedBuyAmount as string | null | undefined) ?? null,
+        provider: (p.details.swapProvider as string | undefined) ?? null,
+      },
+      ...(touchesCopm
+        ? (() => {
+            const m = mentoCopmState()
+            return { mentoOpen: m.open, ...(m.nextOpenAt ? { mentoNextOpenAt: m.nextOpenAt } : {}) }
+          })()
+        : {}),
+    },
+  }
 }
 
 // Percent string (Squid's unit) -> integer bps, for clients that compare numbers.
@@ -1024,11 +1080,12 @@ function withImpactBps(body: unknown): unknown {
   }
 }
 
-function setEstimatedImpact(payload: unknown, impactBps: number | null): void {
+function setEstimatedImpact(payload: unknown, impact: PriceImpactAssessment | null): void {
   const tx = (payload as { unvalidatedSwapTransaction?: unknown } | null)?.unvalidatedSwapTransaction
   if (tx && typeof tx === 'object') {
     const target = tx as Record<string, unknown>
-    target.estimatedPriceImpact = formatImpactPercent(impactBps)
+    target.estimatedPriceImpact = formatImpactPercent(impact?.impactBps ?? null)
+    if (impact) servedImpact.set(tx, impact)
   }
 }
 
@@ -1132,8 +1189,14 @@ async function runQuote(
     : null
 
   const impactFeeBps = readIntegratorFee()?.bips ?? 0
+  const chargedFeeBps =
+    collectFees && collectFees.feeType === 'percentage' ? Math.max(0, Math.round(collectFees.feeValue * 100)) : 0
   const impactRejections: PriceImpactRejection[] = []
-  const noteImpact = (provider: SwapProvider, a: PriceImpactAssessment | null): boolean => {
+  const noteImpact = (
+    provider: SwapProvider,
+    a: PriceImpactAssessment | null,
+    amountOut?: bigint,
+  ): boolean => {
     if (!a?.tooHigh || a.impactBps === null) return false
     if (!impactRejections.some((r) => r.provider === provider)) {
       impactRejections.push({
@@ -1141,6 +1204,11 @@ async function runQuote(
         impactBps: a.impactBps,
         maxBps: a.maxBps,
         offMarketBps: a.offMarketBps,
+        totalLossBps: a.totalLossBps ?? null,
+        reference: a.reference ?? 'none',
+        reason: a.reason ?? 'amount_too_large',
+        guaranteedBuyAmount:
+          amountOut === undefined ? null : minAfter(amountOut, impactFeeBps, input.slippagePercentage),
         maxSellAmountEstimate: a.maxSellAmountEstimate,
       })
       log.warn(
@@ -1151,13 +1219,16 @@ async function runQuote(
           impactBps: a.impactBps,
           maxBps: a.maxBps,
           offMarketBps: a.offMarketBps,
+          totalLossBps: a.totalLossBps,
+          reason: a.reason,
         }),
       )
     }
     return true
   }
-  const marketAt = (amountIn: bigint): Promise<bigint | null> =>
-    marketAmountOut(input.sellToken, input.buyToken, amountIn)
+  const marketAt = (amountIn: bigint) => marketQuote(input.sellToken, input.buyToken, amountIn)
+  const acceptedBps = input.acceptedImpactBps
+  let providerFailed = false
   let v4Assessment: Promise<PriceImpactAssessment> | null = null
   const assessV4 = (direction: UniswapV4Direction, amountOut: bigint): Promise<PriceImpactAssessment> =>
     (v4Assessment ??= assessPriceImpact({
@@ -1168,7 +1239,9 @@ async function runQuote(
       routeKey: `uniswap-v4:${direction}`,
       quoteAt: async (amountIn) => (await getUniswapV4Quote(direction, amountIn))?.amountOut ?? null,
       marketAt,
+      acceptedBps,
       feeBps: impactFeeBps,
+      chargedFeeBps,
     }))
 
   try {
@@ -1237,7 +1310,7 @@ async function runQuote(
           quoteOnly: input.quoteOnly,
         })
       : shapeResponse(upstream, input, collectFees)
-    if (shouldRouteUniswap) setEstimatedImpact(providerPayload, v4Impact?.impactBps ?? null)
+    if (shouldRouteUniswap) setEstimatedImpact(providerPayload, v4Impact)
 
     let payload = providerPayload
     if (chainOn) {
@@ -1248,7 +1321,7 @@ async function runQuote(
       ) {
         throw new SwapTargetNotAllowedError(provider)
       }
-      payload = withChainDetails(providerPayload, input, collectFees)
+      payload = await withImpactDetails(withChainDetails(providerPayload, input, collectFees), input.sellToken, input.buyToken)
     }
 
     // Shadow log for the Uniswap V4 comparison. Emit whenever the pair is
@@ -1360,6 +1433,7 @@ async function runQuote(
   } catch (err) {
     if (err instanceof SwapTargetNotAllowedError) {
       reportTargetNotAllowed(err.provider)
+      providerFailed = true
     } else if (err instanceof SquidSkippedError) {
       // pinned to another provider
     } else {
@@ -1369,8 +1443,19 @@ async function runQuote(
           impactBps: null,
           maxBps: maxImpactBps(input.sellToken, input.buyToken, impactFeeBps),
           offMarketBps: null,
+          totalLossBps: null,
+          reference: 'none',
+          reason: 'amount_too_large',
+          guaranteedBuyAmount: null,
           maxSellAmountEstimate: null,
         })
+      } else if (
+        !(err instanceof SquidUpstreamError) ||
+        err.status === undefined ||
+        err.status === 429 ||
+        err.status >= 500
+      ) {
+        providerFailed = true
       }
       log.warn('squid upstream error:', err instanceof Error ? err.message : err)
       reportUpstreamFailure({
@@ -1418,7 +1503,10 @@ async function runQuote(
     const v4FailImpact = v4FailCandidate
       ? await assessV4(uniswapDirection as UniswapV4Direction, (uniswapResultOnSquidFail as { amountOut: bigint }).amountOut)
       : null
-    if (v4FailCandidate && !noteImpact('uniswap-v4', v4FailImpact)) {
+    if (
+      v4FailCandidate &&
+      !noteImpact('uniswap-v4', v4FailImpact, (uniswapResultOnSquidFail as { amountOut: bigint }).amountOut)
+    ) {
       const payload = await shapeUniswapV4Response({
         direction: uniswapDirection,
         userAddress: input.userAddress as `0x${string}`,
@@ -1431,14 +1519,17 @@ async function runQuote(
         collectFees,
         quoteOnly: input.quoteOnly,
       })
-      setEstimatedImpact(payload, v4FailImpact?.impactBps ?? null)
+      setEstimatedImpact(payload, v4FailImpact)
       if (!chainOn) {
         swapQuoteRouteTotal.inc({ route: 'uniswap_v4', outcome: 'fallback' })
         return { status: 200, body: payload }
       }
       if (quoteTargetsAllowed('uniswap-v4', payload, input.sellToken)) {
         swapQuoteRouteTotal.inc({ route: 'uniswap_v4', outcome: 'fallback' })
-        return { status: 200, body: withChainDetails(payload, input, collectFees) }
+        return {
+          status: 200,
+          body: await withImpactDetails(withChainDetails(payload, input, collectFees), input.sellToken, input.buyToken),
+        }
       }
       reportTargetNotAllowed('uniswap-v4')
     }
@@ -1471,10 +1562,12 @@ async function runQuote(
               routeKey: `uniswap-v3:${v3Quote.path}`,
               quoteAt: async (amountIn) => (await quoteV3Path(v3Quote.path, amountIn)).amountOut,
               marketAt,
+              acceptedBps,
               feeBps: impactFeeBps,
+              chargedFeeBps,
             })
           : null
-        const v3Payload = v3Quote && !noteImpact('uniswap-v3', v3Impact)
+        const v3Payload = v3Quote && !noteImpact('uniswap-v3', v3Impact, v3Quote.amountOut)
           ? await shapeUniswapV3Response({
               quote: v3Quote,
               userAddress: input.userAddress as `0x${string}`,
@@ -1485,13 +1578,17 @@ async function runQuote(
               collectFees,
             })
           : null
-        if (v3Payload) setEstimatedImpact(v3Payload, v3Impact?.impactBps ?? null)
+        if (v3Payload) setEstimatedImpact(v3Payload, v3Impact)
         if (v3Payload && quoteTargetsAllowed('uniswap-v3', v3Payload, input.sellToken)) {
           swapQuoteRouteTotal.inc({ route: 'uniswap_v3', outcome: 'fallback' })
-          return { status: 200, body: withChainDetails(v3Payload, input, collectFees) }
+          return {
+            status: 200,
+            body: await withImpactDetails(withChainDetails(v3Payload, input, collectFees), input.sellToken, input.buyToken),
+          }
         }
         if (v3Payload) reportTargetNotAllowed('uniswap-v3')
       } catch (v3Err) {
+        providerFailed = true
         log.warn('uniswap v3 fallback failed:', v3Err instanceof Error ? v3Err.message : v3Err)
       }
     }
@@ -1518,10 +1615,12 @@ async function runQuote(
               routeKey: `uniswap-v4-v3:${input.sellToken.toLowerCase()}>${input.buyToken.toLowerCase()}`,
               quoteAt: async (amountIn) => (await getMixedQuote(mixedRoute, amountIn))?.amountOut ?? null,
               marketAt,
+              acceptedBps,
               feeBps: impactFeeBps,
+              chargedFeeBps,
             })
           : null
-        const mixedPayload = mixedQuote && !noteImpact('uniswap-v4', mixedImpact)
+        const mixedPayload = mixedQuote && !noteImpact('uniswap-v4', mixedImpact, mixedQuote.amountOut)
           ? await shapeMixedResponse({
               route: mixedRoute,
               quote: mixedQuote,
@@ -1533,13 +1632,17 @@ async function runQuote(
               collectFees,
             })
           : null
-        if (mixedPayload) setEstimatedImpact(mixedPayload, mixedImpact?.impactBps ?? null)
+        if (mixedPayload) setEstimatedImpact(mixedPayload, mixedImpact)
         if (mixedPayload && quoteTargetsAllowed('uniswap-v4', mixedPayload, input.sellToken)) {
           swapQuoteRouteTotal.inc({ route: 'uniswap_v4_v3', outcome: 'fallback' })
-          return { status: 200, body: withChainDetails(mixedPayload, input, collectFees) }
+          return {
+            status: 200,
+            body: await withImpactDetails(withChainDetails(mixedPayload, input, collectFees), input.sellToken, input.buyToken),
+          }
         }
         if (mixedPayload) reportTargetNotAllowed('uniswap-v4')
       } catch (mixedErr) {
+        providerFailed = true
         log.warn(
           'uniswap v4+v3 fallback failed:',
           mixedErr instanceof Error ? mixedErr.message : mixedErr,
@@ -1579,10 +1682,14 @@ async function runQuote(
           )
         ) {
           swapQuoteRouteTotal.inc({ route: 'mento', outcome: 'fallback' })
-          return { status: 200, body: withChainDetails(mentoPayload, input, collectFees) }
+          return {
+            status: 200,
+            body: await withImpactDetails(withChainDetails(mentoPayload, input, collectFees), input.sellToken, input.buyToken),
+          }
         }
         if (mentoPayload) reportTargetNotAllowed('mento')
       } catch (mentoErr) {
+        providerFailed = true
         log.warn('mento fallback failed:', mentoErr instanceof Error ? mentoErr.message : mentoErr)
       }
     }
@@ -1616,6 +1723,7 @@ async function runQuote(
       buyToken: input.buyToken,
       providersTried: chainOn ? providersTried : null,
       priceImpactRejections: impactRejections,
+      providerFailed,
     })
     return {
       status: errorEnvelope.httpStatus,
@@ -1744,11 +1852,36 @@ async function runExactOutQuote(query: Record<string, string>): Promise<QuoteOut
   return exactOutNotCovered()
 }
 
+function sizeBucket(usd: number | null): string {
+  if (usd === null) return 'unknown'
+  if (usd < 10) return 'lt10'
+  if (usd < 50) return '10_50'
+  if (usd < 150) return '50_150'
+  if (usd < 500) return '150_500'
+  return 'gt500'
+}
+
+const REASON_LABELS = new Set(['amount_too_large', 'loss_too_large', 'no_price', 'provider_failure'])
+
+function countRefusal(query: Record<string, string>, outcome: QuoteOutcome): void {
+  const reason = (outcome.body as { reason_detail?: unknown } | null)?.reason_detail
+  if (typeof reason !== 'string' || !REASON_LABELS.has(reason)) return
+  const exactOut = typeof query.buyAmount === 'string'
+  const token = exactOut ? query.buyToken : query.sellToken
+  const amount = exactOut ? query.buyAmount : query.sellAmount
+  const usd =
+    typeof token === 'string' && typeof amount === 'string' && /^\d{1,78}$/.test(amount)
+      ? approxUsd(token, BigInt(amount))
+      : null
+  swapQuoteRefusalsTotal.inc({ reason_detail: reason, size_bucket: sizeBucket(usd) })
+}
+
 router.get('/api/swap/quote', async (req: Request, res: Response) => {
   const query = req.query as Record<string, string>
   const outcome =
     query.buyAmount !== undefined ? await runExactOutQuote(query) : await runQuote(query)
   if (outcome.retryAfter) res.setHeader('Retry-After', outcome.retryAfter)
+  countRefusal(query, outcome)
   const body = outcome.status === 200 && swapChainEnabled() ? withImpactBps(outcome.body) : outcome.body
   return res.status(outcome.status).json(body)
 })
@@ -1770,6 +1903,7 @@ function buildSwapErrorEnvelope(input: {
   buyToken: string
   providersTried?: SwapProvider[] | null
   priceImpactRejections?: readonly PriceImpactRejection[]
+  providerFailed?: boolean
 }): {
   httpStatus: number
   retryAfterSeconds: number | null
@@ -1795,6 +1929,7 @@ function buildSwapErrorEnvelope(input: {
       ...(input.providersTried
         ? { code: 'swap_unavailable', providers_tried: input.providersTried }
         : {}),
+      reason_detail: refusalReason(input.priceImpactRejections, isRateLimit || input.providerFailed === true),
       ...priceImpactFields(input.priceImpactRejections),
     },
   }
@@ -1839,18 +1974,43 @@ function suggestFallbackPair(sellToken: string, buyToken: string): string | null
   return null
 }
 
-// Present only when a fallback quoted but was refused for price impact.
+// The rejected route that would give the user the most.
+function bestRejection(rejections: readonly PriceImpactRejection[]): PriceImpactRejection {
+  const measured = rejections.filter((r) => r.guaranteedBuyAmount !== null)
+  if (measured.length === 0) return rejections.find((r) => r.impactBps !== null) ?? rejections[0]!
+  return measured.reduce((a, b) => (b.guaranteedBuyAmount! > a.guaranteedBuyAmount! ? b : a))
+}
+
+function refusalReason(
+  rejections: readonly PriceImpactRejection[] | undefined,
+  providerFailed: boolean,
+): RefusalReason | 'no_price' | 'provider_failure' {
+  const measured = (rejections ?? []).filter((r) => r.impactBps !== null)
+  if (measured.length > 0) return bestRejection(measured).reason
+  return providerFailed ? 'provider_failure' : 'no_price'
+}
+
+// Present only when a route we measured was refused for price impact. Squid
+// refuses even tiny amounts with its "price impact" message when it has no
+// liquidity, so its refusal alone says nothing about size.
 function priceImpactFields(rejections: readonly PriceImpactRejection[] | undefined): Record<string, unknown> {
-  if (!rejections || rejections.length === 0) return {}
+  if (!rejections || !rejections.some((r) => r.impactBps !== null)) return {}
   const estimates = rejections
     .map((r) => r.maxSellAmountEstimate)
     .filter((v): v is bigint => v !== null && v > 0n)
   const best = estimates.length > 0 ? estimates.reduce((a, b) => (a > b ? a : b)) : null
   const measured = rejections.find((r) => r.impactBps !== null)
+  const top = bestRejection(rejections)
   return {
     reason: 'price_impact_too_high',
     price_impact: {
       max_bps: (measured ?? rejections[0]!).maxBps,
+      impact_bps: top.impactBps,
+      total_loss_bps: top.totalLossBps,
+      off_market_bps: top.offMarketBps ?? null,
+      reference: top.totalLossBps !== null ? top.reference : null,
+      guaranteed_buy_amount: top.guaranteedBuyAmount === null ? null : top.guaranteedBuyAmount.toString(),
+      provider: top.provider,
       rejected: rejections.map((r) => ({
         provider: r.provider,
         impact_bps: r.impactBps,
