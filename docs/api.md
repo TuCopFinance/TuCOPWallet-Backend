@@ -244,7 +244,7 @@ One-time, sponsored EIP-7702 delegation setup for TuCop's Wallet Relay Infrastru
 **Operational invariants:**
 
 - The call needs the header `X-TuCOP-Device-Session` with a valid session (`/api/tucopramp/device/session`) opened by `userAddress`.
-- The wallet must hold a minimum balance in USDC, USDT, USDm or XAUt0.
+- The wallet must hold a minimum balance in USDC, USDT, USDm, COPm or XAUt0.
 - Each wallet is sponsored once per BatchExecutor.
 - If the user's EOA code already starts with `0xef0100` followed by the current BatchExecutor address, the endpoint short-circuits with `{ "status": "already_delegated" }` and submits no tx.
 - Server-side rate limiting is enforced across three tiers (per-IP, global, per-address). Callers should honor `Retry-After` headers returned on `429`.

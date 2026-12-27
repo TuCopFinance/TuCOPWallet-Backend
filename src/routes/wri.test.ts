@@ -1,17 +1,20 @@
 import request from 'supertest'
+import { keccak256, TransactionNotFoundError } from 'viem'
 
 const VALID_USER = '0x1234567890abcdef1234567890abcdef12345678'
 const RELAY_ADDRESS = '0xfacefacefacefacefacefacefacefacefaceface'
 const FIRST_EXECUTOR = '0xaE6a87E88b55644Eda54C3AA55B11944eE5E1DFe'
 const BATCH_EXECUTOR = '0x00000000000000000000000000000000000E0002'
 const SECRET = 's'.repeat(32)
-const SAMPLE_TX_HASH =
-  '0xb068ab119254432c11c0bd904a1b9ae2bf67b7d06b129b000414e3680975c137'
+const SIGNED = '0x04c0de'
+const SAMPLE_TX_HASH = keccak256(SIGNED)
 
 const mockGetTransactionCount = jest.fn()
 const mockGetCode = jest.fn()
 const mockGetBalance = jest.fn()
+const mockPrepare = jest.fn()
 const mockSendTransaction = jest.fn()
+const mockGetTransaction = jest.fn()
 const mockWaitForReceipt = jest.fn()
 const mockRecoverAuthorizationAddress = jest.fn()
 
@@ -30,13 +33,16 @@ jest.mock('../lib/wriRelay', () => ({
     publicClient: {
       getTransactionCount: (...args: unknown[]) => mockGetTransactionCount(...args),
       getCode: (...args: unknown[]) => mockGetCode(...args),
+      sendRawTransaction: (...args: unknown[]) => mockSendTransaction(...args),
+      getTransaction: (...args: unknown[]) => mockGetTransaction(...args),
       estimateFeesPerGas: async () => ({ maxFeePerGas: 200n, maxPriorityFeePerGas: 1n }),
       getBalance: (...args: unknown[]) => mockGetBalance(...args),
       waitForTransactionReceipt: (...args: unknown[]) => mockWaitForReceipt(...args),
     },
     walletClient: {
       chain: { id: 42220 },
-      sendTransaction: (...args: unknown[]) => mockSendTransaction(...args),
+      prepareTransactionRequest: async (tx: unknown) => mockPrepare(tx),
+      signTransaction: async () => SIGNED,
     },
   }),
   _resetRelayClientsForTests: () => {},
@@ -59,10 +65,12 @@ jest.mock('../lib/sentry', () => {
 })
 
 const mockReserve = jest.fn()
+const mockRecordSigned = jest.fn()
 const mockSettle = jest.fn()
 const mockHoldsMinimum = jest.fn()
 jest.mock('../lib/wriActivations', () => ({
   reserveActivation: (_db: unknown, input: unknown) => mockReserve(input),
+  recordSigned: (_db: unknown, id: string, hash: string) => mockRecordSigned(id, hash),
   settleActivation: (_db: unknown, id: string, outcome: unknown) => mockSettle(id, outcome),
   holdsMinimum: () => mockHoldsMinimum(),
 }))
@@ -148,6 +156,9 @@ describe('POST /api/wri/delegate-relay', () => {
     _resetRelayAlertThrottleForTests()
     mockSentryCaptureMessage.mockReset()
     mockReserve.mockReset().mockResolvedValue({ id: '7' })
+    mockPrepare.mockReset()
+    mockGetTransaction.mockReset()
+    mockRecordSigned.mockReset().mockResolvedValue(undefined)
     mockSettle.mockReset().mockResolvedValue(undefined)
     mockHoldsMinimum.mockReset().mockResolvedValue(true)
     mockDb.mockReset().mockReturnValue({})
@@ -236,6 +247,7 @@ describe('POST /api/wri/delegate-relay', () => {
     it.each([
       ['already_used', 409, 'activation already used'],
       ['ip_limit', 429, 'activation limit reached'],
+      ['device_limit', 429, 'activation limit reached'],
       ['hourly_limit', 429, 'activations busy'],
       ['daily_budget', 503, 'activations paused'],
     ])('sends nothing on %s', async (refused, status, error) => {
@@ -260,18 +272,61 @@ describe('POST /api/wri/delegate-relay', () => {
       expect((await post(validBody())).status).toBe(200)
       expect(mockReserve.mock.calls[0][0]).toMatchObject({ executor: BATCH_EXECUTOR, maxCostWei: 200_000_000n })
       expect(mockReserve.mock.calls[0][0].ipRef).toMatch(/^[0-9a-f]{32}$/)
-      expect(mockSendTransaction.mock.calls[0][0]).toMatchObject({ gas: 1_000_000n, maxFeePerGas: 200n })
-      expect(settled()).toEqual([
-        ['7', 'sent', undefined],
-        ['7', 'delegated', 50_000_000_000_000_000n],
-      ])
+      expect(mockPrepare.mock.calls[0][0]).toMatchObject({ gas: 1_000_000n, maxFeePerGas: 200n })
+      expect(mockReserve.mock.calls[0][0].deviceRef).toBe('d'.repeat(32))
+      expect(settled()).toEqual([['7', 'delegated', 50_000_000_000_000_000n]])
     })
 
-    it('frees the reservation when nothing was sent', async () => {
+    it('records the hash before the transaction goes out', async () => {
+      setupHappyPathDefaults()
+      expect((await post(validBody())).status).toBe(200)
+      expect(mockRecordSigned).toHaveBeenCalledWith('7', SAMPLE_TX_HASH)
+      expect(mockRecordSigned.mock.invocationCallOrder[0]).toBeLessThan(
+        mockSendTransaction.mock.invocationCallOrder[0]!,
+      )
+    })
+
+    it.each([
+      ['can not be prepared', () => mockPrepare.mockImplementation(() => { throw new Error('x') })],
+      ['can not be recorded', () => mockRecordSigned.mockRejectedValue(new Error('x'))],
+    ])('sends nothing and frees the reservation when it %s', async (_label, arrange) => {
+      setupHappyPathDefaults()
+      arrange()
+      expect((await post(validBody())).status).toBe(502)
+      expect(mockSendTransaction).not.toHaveBeenCalled()
+      expect(settled()).toEqual([['7', 'not_sent', 0n]])
+    })
+
+    it('frees the reservation when the send fails and the network has no such transaction', async () => {
       setupHappyPathDefaults()
       mockSendTransaction.mockRejectedValue(new Error('refused'))
-      expect((await post(validBody())).status).toBe(502)
+      mockGetTransaction.mockRejectedValue(new TransactionNotFoundError({ hash: SAMPLE_TX_HASH }))
+      const res = await post(validBody())
+      expect([res.status, res.body.error]).toEqual([502, 'relay tx submission failed'])
+      expect(mockGetTransaction).toHaveBeenCalledTimes(3)
+      expect(mockGetTransaction).toHaveBeenCalledWith({ hash: SAMPLE_TX_HASH })
       expect(settled()).toEqual([['7', 'not_sent', 0n]])
+    })
+
+    it('carries on when the send fails but the network has it', async () => {
+      setupHappyPathDefaults()
+      mockSendTransaction.mockRejectedValue(new Error('timeout'))
+      mockGetTransaction
+        .mockRejectedValueOnce(new TransactionNotFoundError({ hash: SAMPLE_TX_HASH }))
+        .mockResolvedValue({ hash: SAMPLE_TX_HASH })
+      const res = await post(validBody())
+      expect([res.status, res.body.status]).toEqual([200, 'delegated'])
+      expect(settled()).toEqual([['7', 'delegated', 50_000_000_000_000_000n]])
+    })
+
+    it('counts it as sent when nobody can tell', async () => {
+      setupHappyPathDefaults()
+      mockSendTransaction.mockRejectedValue(new Error('timeout'))
+      mockGetTransaction.mockRejectedValue(new Error('rpc down'))
+      mockWaitForReceipt.mockRejectedValue(new Error('timeout'))
+      const res = await post(validBody())
+      expect([res.status, res.body.error]).toEqual([502, 'relay tx unconfirmed'])
+      expect(settled()).toEqual([])
     })
 
     it('keeps the full cost counted when the receipt never came', async () => {
@@ -279,7 +334,7 @@ describe('POST /api/wri/delegate-relay', () => {
       mockWaitForReceipt.mockRejectedValue(new Error('timeout'))
       const res = await post(validBody())
       expect([res.status, res.body.error]).toEqual([502, 'relay tx unconfirmed'])
-      expect(settled()).toEqual([['7', 'sent', undefined]])
+      expect(settled()).toEqual([])
     })
 
     it('moves a wallet from the first executor to the current one', async () => {
@@ -513,7 +568,8 @@ describe('POST /api/wri/delegate-relay', () => {
     })
 
     expect(mockSendTransaction).toHaveBeenCalledTimes(1)
-    const call = mockSendTransaction.mock.calls[0]?.[0] as Record<string, unknown>
+    expect(mockSendTransaction.mock.calls[0]?.[0]).toEqual({ serializedTransaction: SIGNED })
+    const call = mockPrepare.mock.calls[0]?.[0] as Record<string, unknown>
     expect(call.value).toBe(0n)
     expect(call.to).toBe(RELAY_ADDRESS)
     const authList = call.authorizationList as Array<Record<string, unknown>>
