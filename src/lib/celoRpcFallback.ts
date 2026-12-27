@@ -76,6 +76,39 @@ function methodGroup(label: string): MethodGroup {
   return /getlogs/i.test(label) ? 'logs' : 'other'
 }
 
+export function methodName(label: string): 'getLogs' | 'getBlockNumber' | 'other' {
+  if (/getlogs/i.test(label)) return 'getLogs'
+  if (/getblocknumber/i.test(label)) return 'getBlockNumber'
+  return 'other'
+}
+
+const URL_RE = /\b(?:https?|wss?):\/\/\S+/gi
+const REASON_MAX = 80
+
+// Short reason for a failed call: the HTTP status or RPC code when the
+// error (or its cause) carries one, else the first line of the message.
+// viem puts the endpoint URL in its detail lines, so only the first line
+// is kept and any URL left in it is masked.
+export function failureReason(err: unknown): string {
+  let cur: unknown = err
+  for (let depth = 0; depth < 4 && cur && typeof cur === 'object'; depth++) {
+    const o = cur as { status?: unknown; code?: unknown; cause?: unknown }
+    if (typeof o.status === 'number') return `status ${o.status}`
+    if (typeof o.code === 'number') return `code ${o.code}`
+    cur = o.cause
+  }
+  const short =
+    err && typeof err === 'object' && typeof (err as { shortMessage?: unknown }).shortMessage === 'string'
+      ? (err as { shortMessage: string }).shortMessage
+      : err instanceof Error
+        ? err.message
+        : String(err)
+  const firstLine = short.split('\n')[0]?.trim() ?? ''
+  const name = err instanceof Error ? err.name : typeof err
+  const text = scrubString((firstLine === '' ? `${name} with no message` : firstLine).replace(URL_RE, '<url>'))
+  return text.length > REASON_MAX ? `${text.slice(0, REASON_MAX)}...` : text
+}
+
 interface SkipState {
   consecutiveFailures: number
   skipUntilMs: number | null
@@ -119,13 +152,13 @@ export function createCeloFallbackExecutor(
     return true
   }
 
-  function recordFailure(e: EndpointState, group: MethodGroup): void {
+  function recordFailure(e: EndpointState, group: MethodGroup, reason: string): void {
     const st = e.skip[group]
     st.consecutiveFailures += 1
     if (st.consecutiveFailures >= SKIP_AFTER_FAILURES && st.skipUntilMs == null) {
       st.skipUntilMs = now() + SKIP_DURATION_MS
       log.warn(
-        `endpoint skipped for ${group} calls for ${SKIP_DURATION_MS}ms after ${st.consecutiveFailures} consecutive failures: ${redactUrl(e.url)}`,
+        `endpoint skipped for ${group} calls for ${SKIP_DURATION_MS}ms after ${st.consecutiveFailures} consecutive failures: ${providerNameFromUrl(e.url)} (${reason})`,
       )
     }
   }
@@ -138,12 +171,13 @@ export function createCeloFallbackExecutor(
   return {
     async withFallback(label, invoke) {
       const group = methodGroup(label)
+      const method = methodName(label)
       const errors: Array<{ url: string; error: string }> = []
       const live = endpoints.filter((e) => !isSkipped(e.skip[group]))
       for (const e of endpoints) {
         if (!live.includes(e)) {
           celoRpcEndpointUsedTotal
-            .labels({ provider: providerNameFromUrl(e.url), outcome: 'skip' })
+            .labels({ provider: providerNameFromUrl(e.url), method, outcome: 'skip' })
             .inc()
         }
       }
@@ -169,7 +203,7 @@ export function createCeloFallbackExecutor(
           )
           recordSuccess(e, group)
           celoRpcEndpointUsedTotal
-            .labels({ provider, outcome: 'ok' })
+            .labels({ provider, method, outcome: 'ok' })
             .inc()
           return result
         } catch (err) {
@@ -178,9 +212,9 @@ export function createCeloFallbackExecutor(
           const message = scrubString(raw.trim() === '' ? `${name} with no message` : raw)
           const safeUrl = redactUrl(e.url)
           errors.push({ url: safeUrl, error: message })
-          recordFailure(e, group)
+          recordFailure(e, group, failureReason(err))
           celoRpcEndpointUsedTotal
-            .labels({ provider, outcome: 'error' })
+            .labels({ provider, method, outcome: 'error' })
             .inc()
           log.warn(`RPC ${label} failed on ${provider} (${safeUrl}): ${message} - falling back`)
         }

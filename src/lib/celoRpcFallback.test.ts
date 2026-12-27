@@ -1,5 +1,16 @@
 import type { PublicClient } from 'viem'
-import { createCeloFallbackExecutor } from './celoRpcFallback'
+import { createCeloFallbackExecutor, failureReason, methodName } from './celoRpcFallback'
+import { metricsRegistry } from './metrics'
+
+const warnMock = jest.fn()
+jest.mock('./logger', () => ({
+  createLogger: () => ({
+    debug: jest.fn(),
+    info: jest.fn(),
+    warn: (...args: unknown[]) => warnMock(...args),
+    error: jest.fn(),
+  }),
+}))
 
 const URLS = ['https://a.example', 'https://b.example']
 
@@ -98,5 +109,71 @@ describe('celo RPC fallback executor', () => {
       return 1n
     })
     expect(seen).toEqual(['https://b.example'])
+  })
+})
+
+describe('rpc failure reason and method label', () => {
+  beforeEach(() => {
+    warnMock.mockClear()
+    metricsRegistry.resetMetrics()
+  })
+
+  it('maps labels to a small method set', () => {
+    expect(methodName('getLogs outbound 1-2')).toBe('getLogs')
+    expect(methodName('getBlockNumber')).toBe('getBlockNumber')
+    expect(methodName('readContract balanceOf')).toBe('other')
+  })
+
+  it('prefers an HTTP status or RPC code, also from the cause', () => {
+    expect(failureReason(Object.assign(new Error('x'), { status: 429 }))).toBe('status 429')
+    expect(failureReason(new Error('outer', { cause: Object.assign(new Error('inner'), { code: -32005 }) }))).toBe(
+      'code -32005',
+    )
+  })
+
+  it('keeps only the first line and masks any URL', () => {
+    const err = new Error(
+      'HTTP request failed at https://celo.example/v2/SECRETKEY123\nURL: https://celo.example/v2/SECRETKEY123\nRequest body: {}',
+    )
+    const reason = failureReason(err)
+    expect(reason).toBe('HTTP request failed at <url>')
+    expect(reason).not.toMatch(/SECRETKEY123|celo\.example/)
+  })
+
+  it('uses viem shortMessage and caps the length', () => {
+    expect(failureReason(Object.assign(new Error('long\nURL: https://x.example'), { shortMessage: 'Request timed out.' }))).toBe(
+      'Request timed out.',
+    )
+    expect(failureReason(new Error('a'.repeat(200)))).toHaveLength(83)
+  })
+
+  it('the skip log names the provider and reason, never the URL', async () => {
+    const ex = createCeloFallbackExecutor({
+      urls: ['https://celo.example/v2/SECRETKEY123'],
+      now: () => 1,
+      clientFactory: () => ({}) as unknown as PublicClient,
+    })
+    for (let i = 0; i < 3; i++) {
+      await expect(
+        ex.withFallback('getLogs 1-2', async () => {
+          throw Object.assign(new Error('rate limited'), { status: 429 })
+        }),
+      ).rejects.toThrow('all RPC endpoints failed')
+    }
+    const skipLine = warnMock.mock.calls.map((c) => String(c[0])).find((m) => m.startsWith('endpoint skipped'))
+    expect(skipLine).toBe('endpoint skipped for logs calls for 300000ms after 3 consecutive failures: other (status 429)')
+  })
+
+  it('labels the endpoint counter with the method', async () => {
+    const ex = createCeloFallbackExecutor({
+      urls: ['https://a.example'],
+      now: () => 1,
+      clientFactory: () => ({}) as unknown as PublicClient,
+    })
+    await ex.withFallback('getLogs 1-2', async () => 1)
+    await ex.withFallback('getBlockNumber', async () => 1)
+    const text = await metricsRegistry.getSingleMetricAsString('celo_rpc_endpoint_used_total')
+    expect(text).toMatch(/provider="other",method="getLogs",outcome="ok"[^}]*} 1/)
+    expect(text).toMatch(/provider="other",method="getBlockNumber",outcome="ok"[^}]*} 1/)
   })
 })
