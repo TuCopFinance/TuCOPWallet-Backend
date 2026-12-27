@@ -1,6 +1,16 @@
 import request from 'supertest'
 import { app } from '../app'
-import { swapQuoteRouteTotal } from '../lib/metrics'
+import { swapQuoteRefusalsTotal, swapQuoteRouteTotal } from '../lib/metrics'
+import { _resetSquidBreakerForTests } from '../lib/squid'
+
+jest.mock('../lib/mentoMarket', () => ({
+  mentoCopmState: () => ({ open: false, nextOpenAt: '2026-12-27T23:00:00.000Z' }),
+}))
+
+async function refusalCount(reason: string, bucket: string): Promise<number> {
+  const metric = await swapQuoteRefusalsTotal.get()
+  return metric.values.find((v) => v.labels.reason_detail === reason && v.labels.size_bucket === bucket)?.value ?? 0
+}
 
 async function routeCount(route: string, outcome: string): Promise<number> {
   const metric = await swapQuoteRouteTotal.get()
@@ -161,6 +171,7 @@ describe('GET /api/swap/quote', () => {
     useRedis = false
     mockRedisGet.mockReset()
     mockRedisSet.mockReset()
+    _resetSquidBreakerForTests()
   })
 
   afterEach(() => {
@@ -977,7 +988,14 @@ describe('GET /api/swap/quote', () => {
         max_bps: 500,
         rejected: [{ provider: 'uniswap-v4', impact_bps: 1180, max_bps: 500 }],
         max_sell_amount_estimate: '776000',
+        impact_bps: 1180,
+        total_loss_bps: null,
+        off_market_bps: null,
+        reference: null,
+        guaranteed_buy_amount: '6451580000000000000000',
+        provider: 'uniswap-v4',
       })
+      expect(res.body.reason_detail).toBe('amount_too_large')
       expect(mockAssessPriceImpact).toHaveBeenCalledWith(
         expect.objectContaining({
           sellToken: USDT,
@@ -1007,6 +1025,42 @@ describe('GET /api/swap/quote', () => {
       expect(res.body).not.toHaveProperty('reason')
     })
 
+    it('chain on: a served quote carries the loss detail and the Mento state for COPm', async () => {
+      process.env.SWAP_CHAIN_ENABLED = 'true'
+      process.env.SWAP_FALLBACK_UNISWAP_V4_ENABLED = 'true'
+      process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE = 'true'
+      mockGetUniswapV4Quote.mockResolvedValueOnce({
+        amountOut: 6484000000000000000000n,
+        gasEstimate: 36719n,
+      })
+      mockAssessPriceImpact.mockResolvedValueOnce({
+        impactBps: 300,
+        maxBps: 500,
+        tooHigh: false,
+        maxSellAmountEstimate: null,
+        offMarketBps: 40,
+        totalLossBps: 340,
+        reference: 'mento',
+      })
+      fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+
+      const res = await request(app).get('/api/swap/quote?' + usdtCopmParams())
+      delete process.env.SWAP_CHAIN_ENABLED
+
+      expect(res.status).toBe(200)
+      expect(res.body.details.swapProvider).toBe('uniswap-v4')
+      expect(res.body.details.price_impact).toMatchObject({
+        impact_bps: 300,
+        total_loss_bps: 340,
+        off_market_bps: 40,
+        reference: 'mento',
+        provider: 'uniswap-v4',
+      })
+      expect(typeof res.body.details.price_impact.guaranteed_buy_amount).toBe('string')
+      expect(res.body.details.mentoOpen).toBe(false)
+      expect(res.body.details.mentoNextOpenAt).toBe('2026-12-27T23:00:00.000Z')
+    })
+
     it('a pool far off market is refused even at a small impact', async () => {
       process.env.SWAP_FALLBACK_UNISWAP_V4_ENABLED = 'true'
       process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE = 'true'
@@ -1026,10 +1080,13 @@ describe('GET /api/swap/quote', () => {
       const res = await request(app).get('/api/swap/quote?' + usdtCopmParams())
 
       expect(res.status).toBe(502)
-      expect(res.body.price_impact).toEqual({
+      expect(res.body.price_impact).toMatchObject({
         max_bps: 500,
         rejected: [{ provider: 'uniswap-v4', impact_bps: 20, max_bps: 500, off_market_bps: 2400 }],
         max_sell_amount_estimate: null,
+        impact_bps: 20,
+        off_market_bps: 2400,
+        provider: 'uniswap-v4',
       })
       expect(mockAssessPriceImpact.mock.calls[0][0].marketAt).toEqual(expect.any(Function))
     })
@@ -1066,13 +1123,68 @@ describe('GET /api/swap/quote', () => {
 
       const res = await request(app).get('/api/swap/quote?' + usdtCopmParams())
 
+      // Squid says "price impact" even for tiny amounts when it has no
+      // liquidity, so on its own it is no price, not a size refusal.
+      expect(res.status).toBe(502)
+      expect(res.body.reason).toBeUndefined()
+      expect(res.body.price_impact).toBeUndefined()
+      expect(res.body.reason_detail).toBe('no_price')
+    })
+
+    it('a measured route keeps price_impact_too_high next to an unmeasured Squid refusal', async () => {
+      process.env.SWAP_FALLBACK_UNISWAP_V4_ENABLED = 'true'
+      process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE = 'true'
+      mockGetUniswapV4Quote.mockResolvedValueOnce({ amountOut: 6484000000000000000000n, gasEstimate: 36719n })
+      mockAssessPriceImpact.mockResolvedValueOnce({
+        impactBps: 1900,
+        maxBps: 1500,
+        offMarketBps: 100,
+        totalLossBps: 1981,
+        reference: 'mento',
+        tooHigh: true,
+        reason: 'loss_too_large',
+        maxSellAmountEstimate: 900000n,
+      })
+      fetchSpy.mockResolvedValueOnce(
+        new Response(JSON.stringify({ message: 'Price impact is above 5%.', statusCode: 400 }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+
+      const res = await request(app).get('/api/swap/quote?' + usdtCopmParams({ acceptedImpactBps: '1500' }))
+
       expect(res.status).toBe(502)
       expect(res.body.reason).toBe('price_impact_too_high')
-      expect(res.body.price_impact).toEqual({
-        max_bps: 500,
-        rejected: [{ provider: 'squid', impact_bps: null, max_bps: 500 }],
-        max_sell_amount_estimate: null,
+      expect(res.body.reason_detail).toBe('loss_too_large')
+      expect(res.body.price_impact).toMatchObject({
+        impact_bps: 1900,
+        total_loss_bps: 1981,
+        off_market_bps: 100,
+        reference: 'mento',
+        provider: 'uniswap-v4',
+        max_sell_amount_estimate: '900000',
       })
+      expect(mockAssessPriceImpact).toHaveBeenCalledWith(expect.objectContaining({ acceptedBps: 1500 }))
+      expect(await refusalCount('loss_too_large', 'lt10')).toBeGreaterThanOrEqual(1)
+    })
+
+    it('without acceptedImpactBps the assessment gets no accepted loss', async () => {
+      process.env.SWAP_FALLBACK_UNISWAP_V4_ENABLED = 'true'
+      process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE = 'true'
+      mockGetUniswapV4Quote.mockResolvedValueOnce({ amountOut: 6484000000000000000000n, gasEstimate: 36719n })
+      mockAssessPriceImpact.mockResolvedValueOnce({ impactBps: 600, maxBps: 500, tooHigh: true, maxSellAmountEstimate: null })
+      fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
+
+      await request(app).get('/api/swap/quote?' + usdtCopmParams())
+
+      expect(mockAssessPriceImpact.mock.calls[0][0].acceptedBps).toBeUndefined()
+    })
+
+    it.each(['1501', '-1', '1.5', 'abc', '99999'])('refuses acceptedImpactBps=%s as a bad request', async (v) => {
+      const res = await request(app).get('/api/swap/quote?' + usdtCopmParams({ acceptedImpactBps: v }))
+      expect(res.status).toBe(400)
+      expect(res.body.error).toBe('invalid acceptedImpactBps')
     })
 
     it('active flag ON + Squid 502 + Uniswap fails: counts both routes as errors', async () => {

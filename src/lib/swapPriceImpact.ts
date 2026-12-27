@@ -11,10 +11,14 @@ export const DOLLARS_BASE_MAX_IMPACT_BPS = 100
 // (Mento or Squid at the same size) is treated as off market, whatever the
 // trade size.
 export const OFF_MARKET_MAX_BPS = 1500
+// Highest total loss a user can accept on a Pesos/Oro swap with
+// acceptedImpactBps. Never lifts the off-market cut above.
+export const ACCEPTED_LOSS_MAX_BPS = 1500
 
 const REFERENCE_TTL_MS = 60_000
 const REFERENCE_CACHE_MAX = 500
 const UNMEASURED_LOG_MS = 10 * 60_000
+const ESTIMATE_CHECKS = 3
 
 const COPM = '0x8a567e2ae79ca692bd748ab832081c45de4041ea'
 const XAUT0 = '0xaf37e8b6c9ed7f6318979f56fc287d76c30847ff'
@@ -25,6 +29,7 @@ const DOLLARS = new Set([
 ])
 
 // Roughly US$5 of each token: small enough to sit at the pool's spot price.
+const REFERENCE_USD = 5n
 const REFERENCE_AMOUNT: Readonly<Record<string, bigint>> = {
   '0x48065fbbe25f71c9282ddf5e1cd6d6a887483d5e': 5_000_000n,
   '0xceba9300f2b948710d2653dd7b07f33a8b32118c': 5_000_000n,
@@ -33,18 +38,30 @@ const REFERENCE_AMOUNT: Readonly<Record<string, bigint>> = {
   [XAUT0]: 1_500n,
 }
 
+export type LossReference = 'mento' | 'squid' | 'market' | 'none'
+export type RefusalReason = 'amount_too_large' | 'loss_too_large'
+
 export interface PriceImpactAssessment {
   // null when the impact could not be measured: the wallet refuses those.
   impactBps: number | null
+  // Ceiling the impact was held to: the default one, or the one the user
+  // accepted when that applied.
   maxBps: number
   // How far the route's small-size rate sits below the market; null when no
   // market rate was available or none was asked for.
   offMarketBps: number | null
+  // 1 - (1 - offMarket)(1 - impact): the whole loss against `reference`;
+  // null when the market rate could not be read.
+  totalLossBps: number | null
+  reference: LossReference
   tooHigh: boolean
-  // Sell amount that would land near the ceiling, assuming a constant-product
-  // pool. A hint for the error body, never a guarantee.
+  reason: RefusalReason | null
+  // Largest sell amount that stays under the ceiling that applies, checked
+  // with a real quote on the same route; null when none was found.
   maxSellAmountEstimate: bigint | null
 }
+
+export type MarketAnswer = bigint | { amountOut: bigint; source: 'mento' | 'squid' } | null
 
 export interface PriceImpactInput {
   sellToken: string
@@ -56,8 +73,14 @@ export interface PriceImpactInput {
   // Quotes the same route for another input amount. Gross output, before our fee.
   quoteAt: (amountIn: bigint) => Promise<bigint | null>
   // Market output for the same small amount, to catch a pool far off market.
-  marketAt?: (amountIn: bigint) => Promise<bigint | null>
+  marketAt?: (amountIn: bigint) => Promise<MarketAnswer>
+  // The route is the market itself (Mento): no gap to measure.
+  isMarket?: 'mento'
+  // Loss the user accepted (acceptedImpactBps), already range checked.
+  acceptedBps?: number
   feeBps: number
+  // Our fee actually taken on this route; part of the total loss.
+  chargedFeeBps?: number
   now?: number
 }
 
@@ -76,6 +99,18 @@ export function maxImpactBps(sellToken: string, buyToken: string, feeBps: number
   return PESOS_ORO_MAX_IMPACT_BPS
 }
 
+export function acceptsLoss(sellToken: string, buyToken: string): boolean {
+  return !(DOLLARS.has(sellToken.toLowerCase()) && DOLLARS.has(buyToken.toLowerCase()))
+}
+
+// Rough dollar value of a sell amount, from the same ~US$5 reference table.
+// Only for coarse buckets; null for tokens outside the table.
+export function approxUsd(sellToken: string, amount: bigint): number | null {
+  const ref = REFERENCE_AMOUNT[sellToken.toLowerCase()]
+  if (ref === undefined) return null
+  return Number((amount * REFERENCE_USD * 100n) / ref) / 100
+}
+
 function referenceAmount(sellToken: string, sellAmount: bigint): bigint {
   const tenth = sellAmount / 10n
   const fixed = REFERENCE_AMOUNT[sellToken.toLowerCase()]
@@ -88,32 +123,83 @@ function unmeasured(routeKey: string, maxBps: number, now: number): PriceImpactA
     lastUnmeasuredLog.set(routeKey, now)
     log.warn(JSON.stringify({ event: 'swap_price_impact_unmeasured', route: routeKey }))
   }
-  return { impactBps: null, maxBps, offMarketBps: null, tooHigh: false, maxSellAmountEstimate: null }
+  return {
+    impactBps: null,
+    maxBps,
+    offMarketBps: null,
+    totalLossBps: null,
+    reference: 'none',
+    tooHigh: false,
+    reason: null,
+    maxSellAmountEstimate: null,
+  }
 }
 
-async function offMarketBps(
+async function offMarket(
   marketAt: PriceImpactInput['marketAt'],
   refIn: bigint,
   refOut: bigint,
-): Promise<number | null> {
+): Promise<{ bps: number; reference: LossReference } | null> {
   if (!marketAt) return null
-  let market: bigint | null
+  let answer: MarketAnswer
   try {
-    market = await marketAt(refIn)
+    answer = await marketAt(refIn)
   } catch {
-    market = null
+    answer = null
   }
-  if (market === null || market <= 0n) return null
-  return Math.max(0, 10_000 - Number((refOut * 10_000n) / market))
+  if (answer === null) return null
+  const market = typeof answer === 'bigint' ? answer : answer.amountOut
+  if (market <= 0n) return null
+  return {
+    bps: Math.max(0, 10_000 - Number((refOut * 10_000n) / market)),
+    reference: typeof answer === 'bigint' ? 'market' : answer.source,
+  }
+}
+
+function impactAt(sellAmount: bigint, amountOut: bigint, ref: { amountIn: bigint; amountOut: bigint }): number {
+  const ratioBps = (amountOut * ref.amountIn * 10_000n) / (sellAmount * ref.amountOut)
+  return Math.max(0, 10_000 - Number(ratioBps))
+}
+
+// Impact that keeps the total loss at `totalBps` given the market gap.
+function impactForTotal(totalBps: number, offBps: number): number {
+  if (offBps >= totalBps) return 0
+  return Math.floor(10_000 - ((10_000 - totalBps) * 10_000) / (10_000 - offBps))
+}
+
+// Constant-product guess for the size that lands at `limitBps`, then checked
+// with real quotes and shrunk until it fits.
+async function sizeUnder(
+  input: PriceImpactInput,
+  ref: { amountIn: bigint; amountOut: bigint },
+  impactBps: number,
+  limitBps: number,
+): Promise<bigint | null> {
+  if (limitBps <= 0 || impactBps <= limitBps) return null
+  let size =
+    (input.sellAmount * BigInt(limitBps) * BigInt(10_000 - Math.min(impactBps, 9_999))) /
+    (BigInt(10_000 - limitBps) * BigInt(impactBps))
+  for (let i = 0; i < ESTIMATE_CHECKS && size > ref.amountIn; i++) {
+    let out: bigint | null
+    try {
+      out = await input.quoteAt(size)
+    } catch {
+      out = null
+    }
+    if (out === null || out <= 0n) return null
+    if (impactAt(size, out, ref) <= limitBps) return size
+    size = (size * 9n) / 10n
+  }
+  return null
 }
 
 // Price impact = how far the requested trade's rate falls below the rate the
 // same route gives for a small amount.
 export async function assessPriceImpact(input: PriceImpactInput): Promise<PriceImpactAssessment> {
   const now = input.now ?? Date.now()
-  const maxBps = maxImpactBps(input.sellToken, input.buyToken, input.feeBps)
+  const defaultMax = maxImpactBps(input.sellToken, input.buyToken, input.feeBps)
   const refIn = referenceAmount(input.sellToken, input.sellAmount)
-  if (refIn <= 0n || input.amountOut <= 0n) return unmeasured(input.routeKey, maxBps, now)
+  if (refIn <= 0n || input.amountOut <= 0n) return unmeasured(input.routeKey, defaultMax, now)
 
   const cacheKey = `${input.routeKey}:${refIn}`
   let ref = referenceCache.get(cacheKey)
@@ -124,7 +210,7 @@ export async function assessPriceImpact(input: PriceImpactInput): Promise<PriceI
     } catch {
       out = null
     }
-    if (out === null || out <= 0n) return unmeasured(input.routeKey, maxBps, now)
+    if (out === null || out <= 0n) return unmeasured(input.routeKey, defaultMax, now)
     ref = { amountIn: refIn, amountOut: out, at: now }
     referenceCache.delete(cacheKey)
     referenceCache.set(cacheKey, ref)
@@ -134,17 +220,51 @@ export async function assessPriceImpact(input: PriceImpactInput): Promise<PriceI
     }
   }
 
-  const ratioBps = (input.amountOut * ref.amountIn * 10_000n) / (input.sellAmount * ref.amountOut)
-  const impactBps = Math.max(0, 10_000 - Number(ratioBps))
-  const offMarket = await offMarketBps(input.marketAt, ref.amountIn, ref.amountOut)
-  const impactTooHigh = impactBps > maxBps
-  const tooHigh = impactTooHigh || (offMarket !== null && offMarket > OFF_MARKET_MAX_BPS)
-  const maxSellAmountEstimate =
-    impactTooHigh && !(offMarket !== null && offMarket > OFF_MARKET_MAX_BPS)
-      ? (input.sellAmount * BigInt(maxBps) * BigInt(10_000 - Math.min(impactBps, 9_999))) /
-        (BigInt(10_000 - maxBps) * BigInt(impactBps))
+  const impactBps = impactAt(input.sellAmount, input.amountOut, ref)
+  const gap = input.isMarket
+    ? { bps: 0, reference: input.isMarket as LossReference }
+    : await offMarket(input.marketAt, ref.amountIn, ref.amountOut)
+  const offMarketBps = input.marketAt || input.isMarket ? (gap?.bps ?? null) : null
+  const feeBps = Math.min(Math.max(0, Math.round(input.chargedFeeBps ?? 0)), 9_999)
+  const outsideImpactBps = gap === null ? null : 10_000 - ((10_000 - gap.bps) * (10_000 - feeBps)) / 10_000
+  const totalLossBps =
+    outsideImpactBps === null
+      ? null
+      : Math.round(10_000 - ((10_000 - outsideImpactBps) * (10_000 - impactBps)) / 10_000)
+  const reference: LossReference = gap?.reference ?? 'none'
+  const offMarketTooFar = offMarketBps !== null && offMarketBps > OFF_MARKET_MAX_BPS
+
+  // The accepted loss only widens the Pesos/Oro ceiling, is held to the
+  // total loss, and needs that total measured.
+  const accepted =
+    input.acceptedBps !== undefined && acceptsLoss(input.sellToken, input.buyToken)
+      ? Math.min(Math.max(0, Math.floor(input.acceptedBps)), ACCEPTED_LOSS_MAX_BPS)
       : null
-  return { impactBps, maxBps, offMarketBps: offMarket, tooHigh, maxSellAmountEstimate }
+  const widened = accepted !== null && accepted > defaultMax && totalLossBps !== null
+  const maxBps = widened ? accepted : defaultMax
+
+  let tooHigh: boolean
+  let reason: RefusalReason | null = null
+  let maxSellAmountEstimate: bigint | null = null
+  if (offMarketTooFar) {
+    tooHigh = true
+    reason = 'loss_too_large'
+  } else if (!widened) {
+    tooHigh = impactBps > defaultMax
+    if (tooHigh) {
+      reason = 'amount_too_large'
+      maxSellAmountEstimate = await sizeUnder(input, ref, impactBps, defaultMax)
+    }
+  } else if (impactBps <= defaultMax || totalLossBps! <= accepted) {
+    tooHigh = false
+  } else {
+    tooHigh = true
+    const overCap = totalLossBps! > ACCEPTED_LOSS_MAX_BPS
+    reason = overCap ? 'loss_too_large' : 'amount_too_large'
+    maxSellAmountEstimate = await sizeUnder(input, ref, impactBps, impactForTotal(accepted, outsideImpactBps!))
+  }
+
+  return { impactBps, maxBps, offMarketBps, totalLossBps, reference, tooHigh, reason, maxSellAmountEstimate }
 }
 
 // Same unit Squid uses for estimatedPriceImpact: a percent string.

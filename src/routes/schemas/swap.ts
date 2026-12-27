@@ -41,6 +41,14 @@ export const swapQuoteQuerySchema = z
     slippagePercentage: zSlippage.optional().default(0.5),
     quoteOnly: zBoolString.optional().default(false),
     atomicBatch: zBoolString.optional().default(false),
+    // Loss the user accepted after the app's warning, in bps. Absent = the
+    // default ceilings. Only widens Pesos/Oro swaps; capped server side.
+    acceptedImpactBps: z
+      .string()
+      .regex(/^\d{1,4}$/, { message: 'invalid acceptedImpactBps' })
+      .transform((v) => Number(v))
+      .refine((n) => n <= 1500, { message: 'invalid acceptedImpactBps' })
+      .optional(),
   })
   // Strict mode: any extra key triggers a "Unrecognized key" issue, which the
   // route handler converts to the canonical "unknown param" 400.
