@@ -1,9 +1,11 @@
 import { randomUUID } from 'crypto'
 import type { ErrorRequestHandler, NextFunction, Request, RequestHandler, Response } from 'express'
+import { publicClientIp } from './clientIp'
+import { EDGE_REQUEST_ID_HEADER, edgeRequestIdFrom } from './edgeRequestId'
 import { errorEnvelope, HttpError, requestIdFor } from './httpError'
 import { createLogger } from './logger'
 import { redactAddresses, scrubString } from './redact'
-import { runWithRequestContext } from './requestContext'
+import { type RequestContext, runWithRequestContext } from './requestContext'
 import { Sentry } from './sentry'
 
 const log = createLogger('lib:errors')
@@ -16,17 +18,31 @@ export function resolveRequestId(incoming: string | undefined): string {
   return candidate && SANE_REQUEST_ID.test(candidate) ? candidate : randomUUID()
 }
 
+// The app's own id wins; the edge proxy's id stands in only when the app sent
+// none, and is kept on its own either way so both logs can be joined.
 export const requestIdMiddleware: RequestHandler = (req, res, next) => {
-  const requestId = resolveRequestId(req.header(REQUEST_ID_HEADER))
+  const appId = req.header(REQUEST_ID_HEADER)?.trim()
+  const edgeRequestId = edgeRequestIdFrom(req.header(EDGE_REQUEST_ID_HEADER), req.socket?.remoteAddress)
+  const requestId = appId && SANE_REQUEST_ID.test(appId) ? appId : (edgeRequestId ?? randomUUID())
   res.locals.requestId = requestId
+  if (edgeRequestId) res.locals.edgeRequestId = edgeRequestId
   res.setHeader(REQUEST_ID_HEADER, requestId)
   Sentry.getIsolationScope().setTag('request_id', requestId)
-  runWithRequestContext({ requestId }, () => next())
+  if (edgeRequestId) Sentry.getIsolationScope().setTag('edge_request_id', edgeRequestId)
+  const ctx: RequestContext = {
+    requestId,
+    ...(edgeRequestId ? { edgeRequestId } : {}),
+    clientIp: publicClientIp(req.ip),
+  }
+  res.locals.requestContext = ctx
+  runWithRequestContext(ctx, () => next())
 }
 
 // Body parsers resume the chain from stream callbacks that run outside the
 // async context opened above, so handlers after them would lose the id.
 export const restoreRequestContext: RequestHandler = (_req, res, next) => {
+  const ctx = res.locals.requestContext as RequestContext | undefined
+  if (ctx) return runWithRequestContext(ctx, () => next())
   const requestId = res.locals.requestId
   if (typeof requestId !== 'string') return next()
   runWithRequestContext({ requestId }, () => next())

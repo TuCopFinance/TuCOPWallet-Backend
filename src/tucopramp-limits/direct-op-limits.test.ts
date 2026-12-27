@@ -53,7 +53,7 @@ beforeEach(() => {
   limits = { status: 200, body: LIMITS_BODY }
   global.fetch = jest.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input)
-    calls.push({ url, headers: (init?.headers ?? {}) as Record<string, string> })
+    calls.push({ url, headers: Object.fromEntries(new Headers(init?.headers ?? {}).entries()) })
     const r = url.endsWith('/direct/sessions/current') ? session : limits
     return new Response(JSON.stringify(r.body), { status: r.status, headers: { 'content-type': 'application/json' } })
   }) as typeof fetch
@@ -83,7 +83,9 @@ describe('GET /api/tucopramp/direct-op-limits', () => {
       'https://api.ramp.example/direct/sessions/current',
       'https://api.ramp.example/direct/limits',
     ])
-    expect(calls[1]?.headers).toEqual({ 'X-TuCOPRamp-Key': ENV.TUCOPRAMP_CONSUMER_KEY_PROD, 'X-TuCOPRamp-Party-Session': 'tps_1' })
+    const { 'x-request-id': rampId, ...sent } = calls[1]?.headers ?? {}
+    expect(sent).toEqual({ 'x-tucopramp-key': ENV.TUCOPRAMP_CONSUMER_KEY_PROD, 'x-tucopramp-party-session': 'tps_1' })
+    expect(rampId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
   })
 
   it('serves a second caller from the cache, still checking its session', async () => {

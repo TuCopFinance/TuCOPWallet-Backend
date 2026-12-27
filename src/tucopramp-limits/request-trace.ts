@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express'
 import { readSession } from '../device-attestation/tokens'
 import { env } from '../lib/env'
+import { geoFor, stripControl } from '../lib/geoip'
 import { createLogger } from '../lib/logger'
 import { emailFromBody, hashId, OTP_SEND_PATH, walletFrom } from './identity-limits'
 
@@ -8,12 +9,27 @@ const log = createLogger('tucopramp:trace')
 
 const OTP_PATHS = [OTP_SEND_PATH, /^\/direct\/sessions\/email-otp\/verify$/]
 
+// Words of the ramp's own routes. Anything else in a path is an id or
+// unknown, and is written as :id so no id ever lands in a log line.
+const ROUTE_WORDS = new Set([
+  'direct', 'p2p', 'sessions', 'current', 'email-otp', 'verify', 'nonce', 'wallet', 'me',
+  'parties', 'destinations', 'quotes', 'quote', 'payments', 'withdrawals', 'deposits', 'reactivate',
+  'rates', 'limits', 'document-types', 'banks', 'orders', 'onramp', 'offramp', 'cancel', 'proofs',
+  'proof-url', 'events', 'consumer', 'consumers', 'users', 'register', 'tx-hash', 'confirm', 'paid',
+  'release', 'dispute', 'status', 'receipt',
+])
+
 // Path shape without ids, so the line groups by route and carries no ids.
 export function rampRouteTemplate(path: string): string {
   return path
     .split('/')
-    .map((s, i) => (i === 0 || s === '' || /^[a-z][a-z0-9-]{0,20}$/.test(s) ? s : ':id'))
+    .map((s, i) => (i === 0 || s === '' || ROUTE_WORDS.has(s) ? s : ':id'))
     .join('/')
+}
+
+function userAgentForLog(raw: string | undefined): string | null {
+  const ua = raw === undefined ? undefined : stripControl(raw).trim()
+  return ua ? ua.slice(0, 120) : null
 }
 
 const MARKERS = new Set(['unsupported', 'locked', 'failed'])
@@ -64,10 +80,12 @@ export function traceRampRequest(req: Request, res: Response, prefix: string, st
       return null
     }
   })()
+  const geo = geoFor(ip)
   log.warn(
     JSON.stringify({
       event: 'ramp_request',
       request_id: (res.locals.requestId as string | undefined) ?? null,
+      edge_request_id: (res.locals.edgeRequestId as string | undefined) ?? null,
       method: req.method,
       route: rampRouteTemplate(path),
       status: res.statusCode,
@@ -79,6 +97,10 @@ export function traceRampRequest(req: Request, res: Response, prefix: string, st
       wallet: short(wallet),
       ip: short(ip),
       email_domain: short(emailDomain),
+      country: geo.country,
+      asn: geo.asn,
+      asn_org: geo.asnOrg,
+      ua: userAgentForLog(header('User-Agent')),
     }),
   )
 }

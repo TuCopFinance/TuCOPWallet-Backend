@@ -80,6 +80,7 @@ import {
   noteIdentityEvent,
 } from "../tucopramp-limits/identity-limits";
 import { peekParty, resolveParty } from "../tucopramp-limits/party";
+import { rampRequestId } from "../tucopramp-limits/ramp-call";
 import { traceEnabled, traceRampRequest } from "../tucopramp-limits/request-trace";
 import { publicClientIp } from "../lib/clientIp";
 import { getDb } from "../lib/db";
@@ -252,8 +253,6 @@ const WALLET_PASSTHROUGH_HEADERS: ReadonlyArray<string> = [
   // Proof upload: the signature covers this hash instead of the body.
   "X-Wallet-Content-Sha256",
   "Idempotency-Key",
-  // The wallet's own id for the call, so TuCOPRamp support can find it.
-  "X-Request-Id",
   // Platform routes act for a party through a session the wallet opened with
   // a signature; the token is the wallet's, not the backend's.
   "X-TuCOPRamp-Party-Session",
@@ -607,6 +606,11 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     }
   }
   forwardHeaders.set("X-TuCOPRamp-Key", cfg.key);
+  // Our request id when it is a UUID (the app's or the edge's), so ours, the
+  // wallet's and the ramp's logs share it; otherwise a fresh UUID, logged
+  // next to ours.
+  const rampId = rampRequestId(true);
+  forwardHeaders.set("X-Request-Id", rampId);
   if (forwardBody !== rawBody && forwardBody) {
     forwardHeaders.set("Content-Length", String(forwardBody.length));
   }
@@ -816,7 +820,9 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   }
   log.warn(
     `proxy ${req.method} ${logSafePath(pathAfterPrefix)} -> ${upstreamRes.status}` +
-      (requestId ? ` request_id=${requestId}` : ""),
+      ` ramp_request_id=${rampId}` +
+      (upstreamRequestId ? ` upstream_request_id=${upstreamRequestId}` : "") +
+      (requestId && requestId !== upstreamRequestId ? ` body_request_id=${requestId}` : ""),
   );
   if (warnsClientIpMissing(upstreamRes.headers.get("TuCOPRamp-Warning"))) {
     tucoprampUpstreamSignalsTotal.inc({ signal: "client_ip_missing" });

@@ -1,5 +1,5 @@
-import { fetchWithTimeout } from '../lib/http'
 import { upstreamErrorCode } from '../lib/tucoprampUpstream'
+import { rampFetch } from './ramp-call'
 import type { FeedPage, FetchPage } from './replay'
 
 const PAGE_SIZE = 200
@@ -14,7 +14,7 @@ export function eventFeed(upstream: string, key: string): FetchPage {
   return async (after: number): Promise<FeedPage> => {
     const url = `${base}/events?category=on_off_ramp&limit=${PAGE_SIZE}&after=${after}`
     for (let attempt = 0; ; attempt++) {
-      const res = await fetchWithTimeout(url, { method: 'GET', headers: { 'X-TuCOPRamp-Key': key } }, TIMEOUT_MS)
+      const res = await rampFetch('feed', url, { method: 'GET', headers: { 'X-TuCOPRamp-Key': key } }, TIMEOUT_MS)
       if (res.status === 429 && attempt < MAX_RETRIES) {
         const wait = Number(res.headers.get('retry-after'))
         await sleep(Number.isFinite(wait) && wait > 0 ? wait * 1000 : 2000 * (attempt + 1))
