@@ -87,6 +87,40 @@ describe('beforeSend', () => {
     expect(out?.request?.headers).toEqual({ 'Content-Type': 'application/json', 'User-Agent': 'okhttp/4' })
   })
 
+  it('blanks identity fields in extra and contexts and drops the client IP everywhere', () => {
+    const out = makeBeforeSend(1)(
+      event({
+        extra: {
+          body: {
+            cedula: '1234567890',
+            full_name: 'Ana Maria Perez',
+            origin: { ownership: 'third_party', holder: { full_name: 'Luisa Gomez', document_number: '9876543210' } },
+            destination: { ownership: 'own' },
+          },
+          partySession: 'tps_secret',
+          payer_cedula: '5550001111',
+          recipient_full_name: 'Carlos Ruiz',
+          order_id: 'ord_1',
+          deep: { a: { b: { c: { d: { e: { f: { g: 'Perez' } } } } } } },
+        },
+        contexts: {
+          trace: { origin: 'auto.http.otel.http', data: { 'http.client_ip': '203.0.113.9', 'http.route': '/x' } },
+          ramp: { X_Wallet_Signature: '0xsig', document_type: 'CC' },
+        },
+        user: { ip_address: '203.0.113.9' },
+        spans: [{ data: { 'http.client_ip': '203.0.113.9', 'net.peer.ip': '203.0.113.9', 'http.method': 'POST' } }],
+      } as unknown as Partial<ErrorEvent>),
+      {} as EventHint,
+    )
+    const json = JSON.stringify(out)
+    expect(json).not.toMatch(/1234567890|9876543210|5550001111|Perez|Gomez|Ruiz|tps_secret|0xsig|203\.0\.113\.9/)
+    expect(out?.extra?.order_id).toBe('ord_1')
+    expect((out?.extra?.body as { destination: unknown }).destination).toBe('<redacted>')
+    expect((out?.contexts?.trace as { origin: unknown }).origin).toBe('auto.http.otel.http')
+    expect((out?.contexts?.trace as { data: Record<string, unknown> }).data).toEqual({ 'http.route': '/x' })
+    expect(out?.spans?.[0]?.data).toEqual({ 'http.method': 'POST' })
+  })
+
   it('samples timeouts instead of dropping all of them', () => {
     const timeout = Object.assign(new Error('aborted'), { name: 'AbortError', provider: 'dia' })
     const hint = { originalException: timeout } as EventHint
