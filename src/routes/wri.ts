@@ -30,6 +30,7 @@ import {
 } from '../lib/wriActivations'
 import { getRelayClients } from '../lib/wriRelay'
 import {
+  releaseDelegateRelaySlot,
   tryAcquireDelegateRelaySlot,
   tryAcquireGlobalRelaySlot,
   WRI_GLOBAL_LIMIT_DEFAULT,
@@ -461,6 +462,15 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
       log.error('activation settle failed:', describeError(err))
     })
 
+  // Asking again at once is safe: the record above still counts toward the
+  // limits per phone and per network.
+  const refuseUnsent = async () => {
+    await releaseDelegateRelaySlot(redis, userAddressLower).catch((err) => {
+      log.warn('address slot not released:', describeError(err))
+    })
+    return refuse(res, 502, 'relay tx submission failed')
+  }
+
   // Signed here and recorded before it goes out: if the answer to the send is
   // lost, the hash tells whether it has to be paid for.
   let sent: { txHash: Hex; lost: boolean }
@@ -504,9 +514,9 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
   } catch (err) {
     log.error('activation not signed or not recorded:', describeError(err))
     await settle({ status: 'not_sent', costWei: 0n })
-    return refuse(res, 502, 'relay tx submission failed')
+    return refuseUnsent()
   }
-  if (sent.lost) return refuse(res, 502, 'relay tx submission failed')
+  if (sent.lost) return refuseUnsent()
   const { txHash } = sent
 
   let costWei: bigint | undefined
@@ -521,7 +531,7 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
     if (receipt.transactionHash.toLowerCase() !== txHash) {
       await settle({ status: 'not_sent', costWei: 0n })
       log.error(`relay nonce taken by another transaction: hash=${txHash} minedHash=${receipt.transactionHash}`)
-      return refuse(res, 502, 'relay tx submission failed')
+      return refuseUnsent()
     }
     costWei = receipt.gasUsed * receipt.effectiveGasPrice
     if (receipt.status !== 'success') {
