@@ -77,12 +77,15 @@ describe('beforeSend', () => {
             'Idempotency-Key': 'k1',
             'X-Forwarded-For': '203.0.113.9',
           },
+          env: { REMOTE_ADDR: '198.51.100.23' },
         },
       }),
       {} as EventHint,
     )
     const json = JSON.stringify(out)
     expect(out?.request?.data).toBeUndefined()
+    expect(out?.request?.env).toBeUndefined()
+    expect(json).not.toMatch(/198\.51\.100\.23/)
     expect(json).not.toMatch(/1234567890|9876543210|Perez|0xsig|tps_secret|203\.0\.113\.9|k1/)
     expect(out?.request?.headers).toEqual({ 'Content-Type': 'application/json', 'User-Agent': 'okhttp/4' })
   })

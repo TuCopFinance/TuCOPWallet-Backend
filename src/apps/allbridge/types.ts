@@ -62,6 +62,7 @@ export interface EarnDataProps {
   depositTokenId: string
   withdrawTokenId: string
   rewardsPositionIds?: string[]
+  withdrawalsPaused?: boolean
   claimType?: ClaimType
   withdrawalIncludesClaim?: boolean
   dailyYieldRatePercentage?: number
@@ -144,15 +145,6 @@ export interface TriggerResult {
 
 // Argument shapes the wallet sends with `triggerShortcut`. The names
 // match the upstream `shortcutTriggerArgs` keys to preserve parity.
-export interface DepositTriggerArgs {
-  address: string
-  networkId: NetworkId
-  positionAddress: string
-  tokenAddress: string
-  tokenDecimals: number
-  tokens: { amount: string }[]
-}
-
 export interface WithdrawTriggerArgs {
   address: string
   networkId: NetworkId

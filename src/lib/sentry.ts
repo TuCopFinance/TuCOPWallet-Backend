@@ -130,6 +130,7 @@ export function scrubEvent<T extends Event>(event: T): T {
     delete event.request.query_string
     delete event.request.cookies
     delete event.request.data
+    delete event.request.env
     if (event.request.headers) event.request.headers = keptHeaders(event.request.headers)
     if (event.request.url) event.request.url = redactUrl(event.request.url)
   }

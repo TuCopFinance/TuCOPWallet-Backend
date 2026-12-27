@@ -3,63 +3,17 @@
 // License: Apache-2.0 - see LICENSES/allbridge.md at repo root.
 //
 // Tests use a hand-built mock viem PublicClient injected via
-// `__setCeloPublicClientForTests`. The Allbridge REST API is mocked at
-// the `getAllbridgeTokenInfo` boundary so no network is required.
+// `__setCeloPublicClientForTests`. No network is used.
 
 import type { Address } from 'viem'
-import { clearAllbridgeApiCache, getAllbridgeTokenInfo } from './api'
 import { getPositions, getTokenId, getRewardPositionId } from './positions'
 import { __setCeloPublicClientForTests } from './rpc'
 import type { AppTokenPosition, ContractPosition } from './types'
 
-// Fixture wallet from upstream's positions.e2e.ts (kept in full to avoid
-// any chance of address truncation/collision).
 const FIXTURE_WALLET = '0x2222222222222222222222222222222222222222'
-// Allbridge Celo pool address (verified on Celoscan).
 const POOL_ADDRESS_LOWER = '0xfb2c7c10e731ebe96dabdf4a96d656bfe8e2b5af'
 const POOL_ADDRESS_CHECKSUM = '0xfb2C7c10e731EBe96Dabdf4A96D656Bfe8e2b5Af'
-// USDC on Celo.
-const USDC_LOWER = '0xceba9300f2b948710d2653dd7b07f33a8b32118c'
-const USDC_CHECKSUM = '0xceBA9300f2b948710d2653dD7B07f33A8B32118C'
-
-jest.mock('./api', () => {
-  const actual = jest.requireActual('./api')
-  return {
-    ...actual,
-    getAllbridgeTokenInfo: jest.fn(async () => ({
-      tokens: [
-        {
-          name: 'USDC',
-          poolAddress: POOL_ADDRESS_CHECKSUM,
-          tokenAddress: USDC_CHECKSUM,
-          decimals: 6,
-          symbol: 'USDC',
-          poolInfo: {
-            aValue: '20',
-            dValue: '0',
-            tokenBalance: '0',
-            vUsdBalance: '0',
-            totalLpAmount: '0',
-            accRewardPerShareP: '0',
-            p: 52,
-          },
-          feeShare: '0.0015',
-          apr: '0.05',
-          apr7d: '0.04',
-          apr30d: '0.045',
-          lpRate: '1',
-        },
-      ],
-      chainId: 42220,
-      bridgeAddress: '0x0000000000000000000000000000000000000000',
-      swapAddress: '0x0000000000000000000000000000000000000000',
-      transferTime: {},
-      confirmations: 1,
-      txCostAmount: { swap: '0', transfer: '0', maxAmount: '0' },
-    })),
-    clearAllbridgeApiCache: actual.clearAllbridgeApiCache,
-  }
-})
+const USDT_LOWER = '0x48065fbbe25f71c9282ddf5e1cd6d6a887483d5e'
 
 interface ReadCall {
   address: Address
@@ -74,33 +28,99 @@ function buildMockClient(
   }
 }
 
-describe('allbridge positions', () => {
+function setClient(client: { readContract: jest.Mock }): void {
+  __setCeloPublicClientForTests(
+    client as unknown as Parameters<typeof __setCeloPublicClientForTests>[0],
+  )
+}
+
+function holderReads(balance: bigint, pendingReward: bigint, canWithdraw: bigint | Error = 1n) {
+  return (call: ReadCall): unknown => {
+    switch (call.functionName) {
+      case 'balanceOf':
+        return balance
+      case 'pendingReward':
+        return pendingReward
+      case 'totalSupply':
+        return 47_125_884n
+      case 'decimals':
+        return 3
+      case 'canWithdraw':
+        if (canWithdraw instanceof Error) throw canWithdraw
+        return canWithdraw
+      default:
+        throw new Error(`unexpected read: ${call.functionName}`)
+    }
+  }
+}
+
+describe('allbridge positions (Celo pool closed to new deposits)', () => {
+  const fetchSpy = jest.spyOn(globalThis, 'fetch')
+
   beforeEach(() => {
-    clearAllbridgeApiCache()
     __setCeloPublicClientForTests(null)
+    fetchSpy.mockClear()
   })
 
-  it('emits an AppTokenPosition with non-zero LP balance and a reward ContractPosition', async () => {
-    const lpDecimals = 3
-    const lpBalance = 1_234_567n
-    const totalSupply = 9_999_888n
-    const pendingReward = 250_000n
+  afterAll(() => {
+    fetchSpy.mockRestore()
+  })
 
-    const mockClient = buildMockClient((call) => {
-      switch (call.functionName) {
-        case 'balanceOf':
-          return lpBalance
-        case 'pendingReward':
-          return pendingReward
-        case 'totalSupply':
-          return totalSupply
-        case 'decimals':
-          return lpDecimals
-        default:
-          throw new Error(`unexpected read: ${call.functionName}`)
-      }
+  it('returns nothing for the catalogue (no address) and reads nothing', async () => {
+    const client = buildMockClient(() => {
+      throw new Error('should not be called')
     })
-    __setCeloPublicClientForTests(mockClient as unknown as Parameters<typeof __setCeloPublicClientForTests>[0])
+    setClient(client)
+
+    const positions = await getPositions({ networkId: 'celo-mainnet' })
+
+    expect(positions).toEqual([])
+    expect(client.readContract).not.toHaveBeenCalled()
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it('keeps a holder position visible with withdraw only, plus the reward entry', async () => {
+    setClient(buildMockClient(holderReads(12_374n, 250_000n)))
+
+    const positions = await getPositions({
+      networkId: 'celo-mainnet',
+      address: FIXTURE_WALLET,
+    })
+
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(positions).toHaveLength(2)
+
+    const lp = positions[0] as AppTokenPosition
+    expect(lp.type).toBe('app-token')
+    expect(lp.appId).toBe('allbridge')
+    expect(lp.positionId).toBe(`celo-mainnet:${POOL_ADDRESS_LOWER}`)
+    expect(lp.balance).toBe('12.374')
+    expect(lp.supply).toBe('47125.884')
+    expect(lp.availableShortcutIds).toEqual(['withdraw'])
+    expect(lp.shortcutTriggerArgs).toEqual({
+      withdraw: { tokenDecimals: 3, positionAddress: POOL_ADDRESS_LOWER },
+    })
+    expect(lp.displayProps.description).toBe('Supplied (closed to new deposits)')
+    expect(lp.dataProps?.yieldRates?.[0]?.percentage).toBe(0)
+    expect(lp.dataProps?.depositTokenId).toBe(`celo-mainnet:${USDT_LOWER}`)
+    expect(lp.tokens[0]).toMatchObject({
+      tokenId: `celo-mainnet:${USDT_LOWER}`,
+      symbol: 'USDT',
+      decimals: 6,
+    })
+    expect(lp.dataProps?.rewardsPositionIds).toEqual([
+      `celo-mainnet:${POOL_ADDRESS_LOWER}:supply-incentives`,
+    ])
+    expect(lp.dataProps?.withdrawalsPaused).toBe(false)
+
+    const reward = positions[1] as ContractPosition
+    expect(reward.type).toBe('contract-position')
+    expect(reward.availableShortcutIds).toEqual(['claim-rewards'])
+    expect(reward.tokens[0]).toMatchObject({ balance: '0.25', category: 'claimable' })
+  })
+
+  it('flags paused withdrawals and offers no shortcut while the pool has them off', async () => {
+    setClient(buildMockClient(holderReads(24_748n, 2_143_063n, 0n)))
 
     const positions = await getPositions({
       networkId: 'celo-mainnet',
@@ -108,155 +128,68 @@ describe('allbridge positions', () => {
     })
 
     expect(positions).toHaveLength(2)
-
     const lp = positions[0] as AppTokenPosition
-    expect(lp.type).toBe('app-token')
-    expect(lp.appId).toBe('allbridge')
-    expect(lp.appName).toBe('Allbridge')
-    expect(lp.networkId).toBe('celo-mainnet')
-
-    // PARITY: positionId for app-token-definition == tokenId of the pool.
-    expect(lp.positionId).toBe(`celo-mainnet:${POOL_ADDRESS_LOWER}`)
-    expect(lp.address).toBe(POOL_ADDRESS_LOWER)
-
-    expect(lp.availableShortcutIds).toEqual(['deposit', 'withdraw'])
-    // PARITY: shortcutTriggerArgs keys + field names must match what the
-    // wallet sends in prepareTransactions.ts.
-    expect(lp.shortcutTriggerArgs).toEqual({
-      deposit: {
-        tokenAddress: USDC_LOWER,
-        tokenDecimals: 6,
-        positionAddress: POOL_ADDRESS_LOWER,
-      },
-      withdraw: {
-        tokenDecimals: lpDecimals,
-        positionAddress: POOL_ADDRESS_LOWER,
-      },
-      'swap-deposit': {
-        tokenAddress: USDC_LOWER,
-        positionAddress: POOL_ADDRESS_LOWER,
-      },
-    })
-
-    // PARITY: depositTokenId / withdrawTokenId format.
-    expect(lp.dataProps?.depositTokenId).toBe(`celo-mainnet:${USDC_LOWER}`)
-    expect(lp.dataProps?.withdrawTokenId).toBe(`celo-mainnet:${POOL_ADDRESS_LOWER}`)
-    expect(lp.dataProps?.termsUrl).toBe(
-      'https://allbridge.io/assets/docs/Allbridge%20-%20Terms%20and%20Conditions.pdf',
-    )
-    expect(lp.dataProps?.contractCreatedAt).toBe('2024-05-08T09:09:55.000Z')
-
-    // 1_234_567 wei at lpDecimals=3 -> "1234.567"
-    expect(lp.balance).toBe('1234.567')
-    expect(lp.supply).toBe('9999.888')
-    expect(lp.pricePerShare).toEqual(['1'])
-    expect(lp.tokens).toHaveLength(1)
-    expect(lp.tokens[0]).toMatchObject({
-      type: 'base-token',
-      tokenId: `celo-mainnet:${USDC_LOWER}`,
-      address: USDC_LOWER,
-      symbol: 'USDC',
-      decimals: 6,
-    })
-
-    expect(lp.dataProps?.earningItems).toEqual([
-      {
-        amount: '0.25',
-        label: 'Earnings',
-        tokenId: `celo-mainnet:${USDC_LOWER}`,
-      },
-    ])
-    expect(lp.dataProps?.rewardsPositionIds).toEqual([
-      `celo-mainnet:${POOL_ADDRESS_LOWER}:supply-incentives`,
-    ])
+    expect(lp.balance).toBe('24.748')
+    expect(lp.dataProps?.withdrawalsPaused).toBe(true)
+    expect(lp.availableShortcutIds).toEqual([])
+    expect(lp.shortcutTriggerArgs).toEqual({})
+    expect(lp.displayProps.description).toBe('Supplied (withdrawals paused by Allbridge)')
 
     const reward = positions[1] as ContractPosition
-    expect(reward.type).toBe('contract-position')
-    expect(reward.positionId).toBe(
-      `celo-mainnet:${POOL_ADDRESS_LOWER}:supply-incentives`,
-    )
-    expect(reward.availableShortcutIds).toEqual(['claim-rewards'])
-    expect(reward.shortcutTriggerArgs).toEqual({
-      'claim-rewards': { positionAddress: POOL_ADDRESS_LOWER },
-    })
-    expect(reward.tokens[0]).toMatchObject({
-      type: 'base-token',
-      tokenId: `celo-mainnet:${USDC_LOWER}`,
-      address: USDC_LOWER,
-      category: 'claimable',
-      balance: '0.25',
-    })
+    expect(reward.displayProps.description).toBe('Rewards for supplying (withdrawals paused by Allbridge)')
+    expect(reward.availableShortcutIds).toEqual([])
+    expect(reward.tokens[0]).toMatchObject({ balance: '2.143063', category: 'claimable' })
   })
 
-  it('omits the LP position when no address provided is wrong - emits LP with zero balance', async () => {
-    const mockClient = buildMockClient((call) => {
-      switch (call.functionName) {
-        case 'totalSupply':
-          return 1_000_000n
-        case 'decimals':
-          return 6
-        default:
-          throw new Error(`unexpected read: ${call.functionName}`)
-      }
-    })
-    __setCeloPublicClientForTests(mockClient as unknown as Parameters<typeof __setCeloPublicClientForTests>[0])
+  it('claims no paused state when the canWithdraw read fails', async () => {
+    setClient(buildMockClient(holderReads(24_748n, 1_000n, new Error('rpc hiccup'))))
 
-    const positions = await getPositions({ networkId: 'celo-mainnet' })
-    // Without `address` we always emit the LP catalogue entry (so the
-    // wallet can list available pools) but no reward position.
-    expect(positions).toHaveLength(1)
+    const positions = await getPositions({
+      networkId: 'celo-mainnet',
+      address: FIXTURE_WALLET,
+    })
+
+    expect(positions).toHaveLength(2)
     const lp = positions[0] as AppTokenPosition
-    expect(lp.type).toBe('app-token')
-    expect(lp.balance).toBe('0')
-    expect(lp.tokens[0]?.balance).toBe('0')
+    expect(lp.dataProps).not.toHaveProperty('withdrawalsPaused')
+    expect(lp.availableShortcutIds).toEqual(['withdraw'])
+    expect(lp.displayProps.description).toBe('Supplied (closed to new deposits)')
+    const reward = positions[1] as ContractPosition
+    expect(reward.availableShortcutIds).toEqual(['claim-rewards'])
   })
 
-  it('omits the LP entry when the user has zero balance and zero rewards', async () => {
-    const mockClient = buildMockClient((call) => {
-      switch (call.functionName) {
-        case 'balanceOf':
-          return 0n
-        case 'pendingReward':
-          return 0n
-        case 'totalSupply':
-          return 1_000n
-        case 'decimals':
-          return 6
-        default:
-          throw new Error(`unexpected read: ${call.functionName}`)
-      }
-    })
-    __setCeloPublicClientForTests(mockClient as unknown as Parameters<typeof __setCeloPublicClientForTests>[0])
+  it('emits only the reward entry when the holder has rewards but no LP', async () => {
+    setClient(buildMockClient(holderReads(0n, 1_000n)))
 
     const positions = await getPositions({
       networkId: 'celo-mainnet',
       address: FIXTURE_WALLET,
     })
-    expect(positions).toHaveLength(0)
+
+    expect(positions).toHaveLength(1)
+    expect(positions[0]?.type).toBe('contract-position')
   })
 
-  it('snapshot of full position shape (regression guard for parity)', async () => {
-    const mockClient = buildMockClient((call) => {
-      switch (call.functionName) {
-        case 'balanceOf':
-          return 5_000_000n
-        case 'pendingReward':
-          return 0n
-        case 'totalSupply':
-          return 10_000_000n
-        case 'decimals':
-          return 6
-        default:
-          throw new Error(`unexpected read: ${call.functionName}`)
-      }
-    })
-    __setCeloPublicClientForTests(mockClient as unknown as Parameters<typeof __setCeloPublicClientForTests>[0])
+  it('returns nothing for a wallet with no LP and no rewards', async () => {
+    setClient(buildMockClient(holderReads(0n, 0n)))
 
     const positions = await getPositions({
       networkId: 'celo-mainnet',
       address: FIXTURE_WALLET,
     })
-    expect(positions).toMatchSnapshot()
+
+    expect(positions).toEqual([])
+  })
+
+  it('throws pool_reads when the pool read fails', async () => {
+    setClient(
+      buildMockClient(() => {
+        throw new Error('rpc down')
+      }),
+    )
+    await expect(
+      getPositions({ networkId: 'celo-mainnet', address: FIXTURE_WALLET }),
+    ).rejects.toMatchObject({ reason: 'pool_reads' })
   })
 
   it('tokenId / positionId helpers match upstream byte-for-byte', () => {
@@ -269,22 +202,5 @@ describe('allbridge positions', () => {
         poolAddress: POOL_ADDRESS_CHECKSUM,
       }),
     ).toBe(`celo-mainnet:${POOL_ADDRESS_LOWER}:supply-incentives`)
-  })
-
-  it('throws instead of answering empty when token info is unavailable', async () => {
-    jest.mocked(getAllbridgeTokenInfo).mockResolvedValueOnce(undefined)
-    await expect(getPositions({ networkId: 'celo-mainnet', address: FIXTURE_WALLET })).rejects.toMatchObject({
-      reason: 'token_info',
-    })
-  })
-
-  it('throws when every pool read fails', async () => {
-    const mockClient = buildMockClient(() => {
-      throw new Error('rpc down')
-    })
-    __setCeloPublicClientForTests(mockClient as unknown as Parameters<typeof __setCeloPublicClientForTests>[0])
-    await expect(getPositions({ networkId: 'celo-mainnet', address: FIXTURE_WALLET })).rejects.toMatchObject({
-      reason: 'pool_reads',
-    })
   })
 })

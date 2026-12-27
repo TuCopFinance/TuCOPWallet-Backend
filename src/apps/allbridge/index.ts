@@ -14,7 +14,6 @@ export {
 } from './positions'
 export {
   getShortcuts,
-  triggerDeposit,
   triggerWithdraw,
   triggerClaimRewards,
 } from './shortcuts'
@@ -23,7 +22,6 @@ export type {
   BaseToken,
   ClaimRewardsTriggerArgs,
   ContractPosition,
-  DepositTriggerArgs,
   EarnDataProps,
   NetworkId,
   Position,

@@ -11,13 +11,11 @@ jest.mock('../lib/db', () => ({
 
 const allbridgeGetPositionsMock = jest.fn()
 const allbridgeGetShortcutsMock = jest.fn()
-const allbridgeTriggerDepositMock = jest.fn()
 const allbridgeTriggerWithdrawMock = jest.fn()
 const allbridgeTriggerClaimRewardsMock = jest.fn()
 jest.mock('../apps/allbridge', () => ({
   getPositions: (args: unknown) => allbridgeGetPositionsMock(args),
   getShortcuts: () => allbridgeGetShortcutsMock(),
-  triggerDeposit: (args: unknown) => allbridgeTriggerDepositMock(args),
   triggerWithdraw: (args: unknown) => allbridgeTriggerWithdrawMock(args),
   triggerClaimRewards: (args: unknown) => allbridgeTriggerClaimRewardsMock(args),
 }))
@@ -115,7 +113,6 @@ function buildNeeruApp(category: number, balance = '0') {
 beforeEach(() => {
   allbridgeGetPositionsMock.mockReset()
   allbridgeGetShortcutsMock.mockReset()
-  allbridgeTriggerDepositMock.mockReset()
   allbridgeTriggerWithdrawMock.mockReset()
   allbridgeTriggerClaimRewardsMock.mockReset()
   neeruGetEarnPositionsMock.mockReset()
@@ -568,8 +565,29 @@ describe('POST /hooks-api/triggerShortcut', () => {
     expect(res.body.error).toBe('shortcut build failed')
   })
 
-  it('happy-path Allbridge deposit forwards to triggerDeposit', async () => {
-    allbridgeTriggerDepositMock.mockResolvedValueOnce({
+  it.each(['deposit', 'swap-deposit'])(
+    'refuses Allbridge %s with 410 allbridge_closed and builds no tx',
+    async (shortcutId) => {
+      const res = await request(app)
+        .post('/hooks-api/triggerShortcut')
+        .send({
+          address: USER,
+          appId: 'allbridge',
+          networkId: 'celo-mainnet',
+          shortcutId,
+          positionAddress: '0xfb2c7c10e731ebe96dabdf4a96d656bfe8e2b5af',
+          tokenAddress: '0x48065fbbe25f71c9282ddf5e1cd6d6a887483d5e',
+          tokenDecimals: 6,
+          tokens: [{ amount: '1.5' }],
+        })
+      expect(res.status).toBe(410)
+      expect(res.body).toEqual({ error: 'allbridge_closed' })
+      expect(allbridgeTriggerWithdrawMock).not.toHaveBeenCalled()
+    },
+  )
+
+  it('still builds the Allbridge withdraw tx for holders', async () => {
+    allbridgeTriggerWithdrawMock.mockResolvedValueOnce({
       transactions: [SAMPLE_TX],
     })
     const res = await request(app)
@@ -578,15 +596,14 @@ describe('POST /hooks-api/triggerShortcut', () => {
         address: USER,
         appId: 'allbridge',
         networkId: 'celo-mainnet',
-        shortcutId: 'deposit',
+        shortcutId: 'withdraw',
         positionAddress: '0xfb2c7c10e731ebe96dabdf4a96d656bfe8e2b5af',
-        tokenAddress: '0xceba9300f2b948710d2653dd7b07f33a8b32118c',
-        tokenDecimals: 6,
+        tokenDecimals: 3,
         tokens: [{ amount: '1.5' }],
       })
     expect(res.status).toBe(200)
     expect(res.body.data.transactions).toHaveLength(1)
-    expect(allbridgeTriggerDepositMock).toHaveBeenCalledTimes(1)
+    expect(allbridgeTriggerWithdrawMock).toHaveBeenCalledTimes(1)
   })
 
   it('400s on an unknown shortcutId for Allbridge', async () => {
