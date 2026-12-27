@@ -17,6 +17,7 @@ import {
 } from '../neeru-abi'
 import { NEERU_DEPOSIT_TOKEN_ADDRESS, NEERU_FREE_WINDOW_SECS } from '../config'
 import { annualEffectivePercent, monthlyYieldPercent } from './positions'
+import { markClosedFromChain } from './trigger'
 
 const log = createLogger('hooks-api:neeru:detail')
 
@@ -52,9 +53,11 @@ export type NeeruTermStatus = 'active' | 'claimable' | 'pending'
 export interface CurrentPayoutIfClosed {
   amount: string
   interest: string
-  penaltyBps: number
-  interestAfterPenalty: string
-  total: string
+  // Null when the live read failed. The two amounts that depend on it are then
+  // null too, but only while isEarly.
+  penaltyBps: number | null
+  interestAfterPenalty: string | null
+  total: string | null
   isEarly: boolean
 }
 
@@ -290,7 +293,7 @@ export async function getNeeruPositionDetail(
     secsByCategory.set(c, secs)
   }
 
-  let penaltyBps: number
+  let penaltyBps: number | null = null
   if (penaltyCached && penaltyCache) {
     penaltyBps = penaltyCache.bps
   } else if (penaltyIdx !== null) {
@@ -299,11 +302,8 @@ export async function getNeeruPositionDetail(
       penaltyBps = Number(BigInt(r.result as bigint | number | string))
       penaltyCache = { fetchedAtMs: now(), bps: penaltyBps }
     } else {
-      log.warn('penalty read failed - defaulting to 0')
-      penaltyBps = 0
+      log.warn('read c failed - payout left unknown')
     }
-  } else {
-    penaltyBps = 0
   }
 
   // `decimals` MUST come from the live token or a fresh cache. Defaulting to
@@ -352,9 +352,19 @@ export async function getNeeruPositionDetail(
         ? BigInt(accruedR.result as bigint | number | string)
         : 0n
 
+    const endTs = Number(row.end_ts)
+
     let rateRaw = 0n
     if (positionsR && positionsR.status === 'success') {
       const tuple = positionsR.result as readonly unknown[]
+      // Past the window the row that follows this one may not be indexed yet,
+      // so a closed row stays listed until the indexer catches up.
+      const awaitingIndexer =
+        row.category !== 0 && endTs !== 0 && tsNow >= endTs + (freeWindowSecs ?? 0)
+      if (tuple[2] === true && !awaitingIndexer) {
+        await markClosedFromChain(args.db, row.position_id)
+        continue
+      }
       rateRaw = BigInt(tuple[7] as bigint | number | string)
     } else {
       log.warn(
@@ -366,17 +376,13 @@ export async function getNeeruPositionDetail(
     const amountStr = decimalString(amountWei, decimals)
     const accruedStr = decimalString(accruedWei, decimals)
     const secs = secsByCategory.get(row.category) ?? 0n
-    const endTs = Number(row.end_ts)
     const isEarly = row.category !== 0 && tsNow < endTs
 
-    let interestAfterPenaltyWei: bigint
-    if (isEarly && penaltyBps > 0) {
-      const factor = BPS_DENOM - BigInt(penaltyBps)
-      interestAfterPenaltyWei = (accruedWei * factor) / BPS_DENOM
-    } else {
-      interestAfterPenaltyWei = accruedWei
+    let interestAfterPenaltyWei: bigint | null = accruedWei
+    if (isEarly) {
+      interestAfterPenaltyWei =
+        penaltyBps === null ? null : (accruedWei * (BPS_DENOM - BigInt(penaltyBps))) / BPS_DENOM
     }
-    const totalWei = amountWei + interestAfterPenaltyWei
 
     const monthlyPct = monthlyYieldPercent(rateRaw)
     const term =
@@ -412,8 +418,12 @@ export async function getNeeruPositionDetail(
         amount: amountStr,
         interest: accruedStr,
         penaltyBps,
-        interestAfterPenalty: decimalString(interestAfterPenaltyWei, decimals),
-        total: decimalString(totalWei, decimals),
+        interestAfterPenalty:
+          interestAfterPenaltyWei === null ? null : decimalString(interestAfterPenaltyWei, decimals),
+        total:
+          interestAfterPenaltyWei === null
+            ? null
+            : decimalString(amountWei + interestAfterPenaltyWei, decimals),
         isEarly,
       },
     })

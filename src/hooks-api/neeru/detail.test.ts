@@ -30,6 +30,8 @@ interface FakeRpcOpts {
   rateByPositionId?: Map<string, bigint>
   failAccruedFor?: Set<string>
   failPositionsFor?: Set<string>
+  failPenalty?: boolean
+  closedOnChain?: Set<string>
 }
 
 function buildFakeRpc(opts: FakeRpcOpts = {}): {
@@ -87,7 +89,7 @@ function buildFakeRpc(opts: FakeRpcOpts = {}): {
             result: [
               '0x0000000000000000000000000000000000000000',
               0,
-              false,
+              opts.closedOnChain?.has(id) ?? false,
               0n,
               0n,
               0n,
@@ -97,6 +99,7 @@ function buildFakeRpc(opts: FakeRpcOpts = {}): {
           }
         }
         if (call.functionName === FN.c) {
+          if (opts.failPenalty) return { status: 'failure', error: new Error('rpc fail') }
           return { status: 'success', result: penaltyBps }
         }
         if (call.functionName === 'decimals') {
@@ -426,6 +429,78 @@ describe('getNeeruPositionDetail', () => {
     expect(p.currentPayoutIfClosed.total).toBe('11821')
   })
 
+  describe('rows the chain shows closed', () => {
+    const DAY = 86_400
+    const END_TS = 1_800_000_000
+    const row = (id: string, category: number, endTs: number) => ({
+      position_id: id,
+      category,
+      amount: '1000000000000000000000',
+      start_ts: String(END_TS - 30 * DAY),
+      end_ts: String(endTs),
+      deposit_block: '1',
+      deposit_tx_hash: '0x' + '1'.repeat(64),
+    })
+    const load = async (args: {
+      rows: ReturnType<typeof row>[]
+      nowTs: number
+      closed?: string[]
+      failed?: string[]
+      freeWindowSecs?: number | null
+    }) => {
+      const { rpc } = buildFakeRpc({
+        closedOnChain: new Set(args.closed ?? []),
+        failPositionsFor: new Set(args.failed ?? []),
+      })
+      const { db, queries } = buildFakeDb({ rows: args.rows, lastScannedBlock: '1' })
+      const res = await getNeeruPositionDetail({
+        address: USER,
+        db: db as never,
+        rpc,
+        nowSeconds: () => args.nowTs,
+        freeWindowSecs: args.freeWindowSecs === undefined ? 7 * DAY : args.freeWindowSecs,
+      })
+      return {
+        ids: res.positions.map((p) => p.positionId),
+        updated: queries.filter((q) => q.sql.startsWith('UPDATE')).map((q) => q.params[0]),
+      }
+    }
+
+    it('drops only the closed row and saves it as closed', async () => {
+      const out = await load({
+        rows: [row('1', 1, END_TS), row('2', 1, END_TS), row('3', 0, 0)],
+        nowTs: END_TS - DAY,
+        closed: ['1', '3'],
+      })
+      expect(out).toEqual({ ids: ['2'], updated: ['1', '3'] })
+    })
+
+    it('drops a row closed inside the free window', async () => {
+      const out = await load({ rows: [row('1', 1, END_TS)], nowTs: END_TS + 7 * DAY - 1, closed: ['1'] })
+      expect(out).toEqual({ ids: [], updated: ['1'] })
+    })
+
+    it('keeps a closed row past the window until the indexer catches up', async () => {
+      const out = await load({ rows: [row('1', 1, END_TS)], nowTs: END_TS + 7 * DAY, closed: ['1'] })
+      expect(out).toEqual({ ids: ['1'], updated: [] })
+    })
+
+    it('keeps a closed row past its end when no window is configured', async () => {
+      const out = await load({
+        rows: [row('1', 1, END_TS)],
+        nowTs: END_TS,
+        closed: ['1'],
+        freeWindowSecs: null,
+      })
+      expect(out).toEqual({ ids: ['1'], updated: [] })
+    })
+
+    it('keeps the row when the read fails', async () => {
+      const out = await load({ rows: [row('1', 1, END_TS)], nowTs: END_TS - DAY, failed: ['1'] })
+      expect(out).toEqual({ ids: ['1'], updated: [] })
+    })
+  })
+
   it('defaults accruedInterest to "0" when the multicall entry fails', async () => {
     const { rpc } = buildFakeRpc({
       penaltyBps: 2000n,
@@ -543,8 +618,14 @@ describe('getNeeruPositionDetail', () => {
       }
     }
 
-    async function detailAt(nowTs: number, row: FakeRow, freeWindowSecs: number | null = W) {
+    async function detailAt(
+      nowTs: number,
+      row: FakeRow,
+      freeWindowSecs: number | null = W,
+      failPenalty = false,
+    ) {
       const { rpc } = buildFakeRpc({
+        failPenalty,
         penaltyBps: 2000n,
         secsByCategory: new Map([[1, 2_592_000n]]),
         accruedByPositionId: new Map([[row.position_id, ACCRUED]]),
@@ -575,6 +656,25 @@ describe('getNeeruPositionDetail', () => {
       expect(p.freeUntilTs).toBe(END + W)
       expect(p.currentPayoutIfClosed.isEarly).toBe(true)
       expect(p.currentPayoutIfClosed.interestAfterPenalty).toBe('160')
+    })
+
+    it('leaves the early payout unknown when the live read fails', async () => {
+      const { p } = await detailAt(END - 3 * 86_400, termRow(), W, true)
+      expect(p.currentPayoutIfClosed).toEqual({
+        amount: '20000',
+        interest: '200',
+        penaltyBps: null,
+        interestAfterPenalty: null,
+        total: null,
+        isEarly: true,
+      })
+    })
+
+    it('keeps the full payout from endTs on when the live read fails', async () => {
+      const { p } = await detailAt(END + 86_400, termRow(), W, true)
+      expect(p.currentPayoutIfClosed.penaltyBps).toBeNull()
+      expect(p.currentPayoutIfClosed.interestAfterPenalty).toBe('200')
+      expect(p.currentPayoutIfClosed.total).toBe('20200')
     })
 
     it('applies no penalty from endTs on', async () => {
