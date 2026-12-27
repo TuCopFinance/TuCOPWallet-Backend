@@ -177,3 +177,43 @@ describe('rpc failure reason and method label', () => {
     expect(text).toMatch(/provider="other",method="getBlockNumber",outcome="ok"[^}]*} 1/)
   })
 })
+
+describe('blockscout and getLogs', () => {
+  const BS = 'https://celo.blockscout.com/api/eth-rpc'
+  const OTHER = 'https://a.example'
+
+  function executor(urls: string[]) {
+    const used: string[] = []
+    const ex = createCeloFallbackExecutor({
+      urls,
+      now: () => 1,
+      clientFactory: (u) => ({ url: u }) as unknown as PublicClient,
+    })
+    const call = (label: string, fail: string[] = []) =>
+      ex.withFallback(label, async (c) => {
+        const url = (c as unknown as { url: string }).url
+        used.push(url)
+        if (fail.includes(url)) throw new Error('down')
+        return url
+      })
+    return { call, used }
+  }
+
+  it('never sends getLogs to blockscout', async () => {
+    const { call, used } = executor([BS, OTHER])
+    expect(await call('getLogs 1-2')).toBe(OTHER)
+    await expect(call('getLogs 3-4', [OTHER])).rejects.toThrow('all RPC endpoints failed')
+    expect(used).toEqual([OTHER, OTHER])
+  })
+
+  it('still uses blockscout for other methods', async () => {
+    const { call, used } = executor([BS, OTHER])
+    expect(await call('getTransactionReceipt')).toBe(BS)
+    expect(used).toEqual([BS])
+  })
+
+  it('keeps blockscout for getLogs when it is the only endpoint', async () => {
+    const { call } = executor([BS])
+    expect(await call('getLogs 1-2')).toBe(BS)
+  })
+})

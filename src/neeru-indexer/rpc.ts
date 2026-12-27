@@ -262,7 +262,11 @@ export function createNeeruRpc(
     invoke: (client: PublicClient) => Promise<T>,
   ): Promise<T> {
     const errors: Array<{ endpoint: string; error: string }> = []
+    // Blockscout's eth-rpc answers eth_getLogs with a Cloudflare challenge
+    // page; its failures there would also skip it for every other method.
+    const noLogs = label === 'getLogs' && endpoints.some((e) => e.name !== 'blockscout')
     for (const endpoint of endpoints) {
+      if (noLogs && endpoint.name === 'blockscout') continue
       if (isSkipped(endpoint.name)) continue
       try {
         const result = await invoke(endpoint.client)

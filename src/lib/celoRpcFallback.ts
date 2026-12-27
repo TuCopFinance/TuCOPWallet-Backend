@@ -142,6 +142,11 @@ export function createCeloFallbackExecutor(
     },
   }))
 
+  // Blockscout's eth-rpc answers eth_getLogs with a Cloudflare challenge
+  // page, so it only serves the other methods (receipts above all).
+  const withoutBlockscout = endpoints.filter((e) => providerNameFromUrl(e.url) !== 'blockscout')
+  const logsEndpoints = withoutBlockscout.length > 0 ? withoutBlockscout : endpoints
+
   function isSkipped(st: SkipState): boolean {
     if (st.skipUntilMs == null) return false
     if (now() >= st.skipUntilMs) {
@@ -173,8 +178,9 @@ export function createCeloFallbackExecutor(
       const group = methodGroup(label)
       const method = methodName(label)
       const errors: Array<{ url: string; error: string }> = []
-      const live = endpoints.filter((e) => !isSkipped(e.skip[group]))
-      for (const e of endpoints) {
+      const eligible = group === 'logs' ? logsEndpoints : endpoints
+      const live = eligible.filter((e) => !isSkipped(e.skip[group]))
+      for (const e of eligible) {
         if (!live.includes(e)) {
           celoRpcEndpointUsedTotal
             .labels({ provider: providerNameFromUrl(e.url), method, outcome: 'skip' })
@@ -183,7 +189,7 @@ export function createCeloFallbackExecutor(
       }
       // Every endpoint in its skip window: try them all instead of failing
       // without a single attempt.
-      const candidates = live.length > 0 ? live : endpoints
+      const candidates = live.length > 0 ? live : eligible
       for (const e of candidates) {
         const provider = providerNameFromUrl(e.url)
         try {

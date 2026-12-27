@@ -479,3 +479,38 @@ describe('createNeeruRpc', () => {
     expect(ankrCalls).toBe(5) // unchanged from tick 5
   })
 })
+
+describe('createNeeruRpc getLogs and blockscout', () => {
+  it('sends getLogs past blockscout, and keeps it for other methods', async () => {
+    const calls: string[] = []
+    const client = (name: string, failLogs: boolean, failBlock = false): PublicClient =>
+      ({
+        request: async () => {
+          calls.push(`${name}:logs`)
+          if (failLogs) throw new Error('down')
+          return []
+        },
+        getBlockNumber: async () => {
+          calls.push(`${name}:block`)
+          if (failBlock) throw new Error('down')
+          return 5n
+        },
+      }) as unknown as PublicClient
+    const rpc = createNeeruRpc({
+      endpoints: {
+        blockscout: client('blockscout', true),
+        // Forno comes before blockscout; its block reads fail so the last
+        // call shows blockscout was not skipped by the getLogs calls.
+        forno: client('forno', false, true),
+        ankr: client('ankr', false),
+        drpc: client('drpc', false),
+        primary: client('primary', false),
+      },
+    })
+    const args = { address: '0x0000000000000000000000000000000000000001' as const, topics: [], fromBlock: 1n, toBlock: 2n }
+    for (let i = 0; i < 4; i++) await rpc.getLogs(args)
+    expect(calls.filter((c) => c.startsWith('blockscout'))).toEqual([])
+    expect(await rpc.getBlockNumber()).toBe(5n)
+    expect(calls[calls.length - 1]).toBe('blockscout:block')
+  })
+})
