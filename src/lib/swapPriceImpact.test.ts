@@ -1,0 +1,155 @@
+import {
+  _resetPriceImpactForTests,
+  assessPriceImpact,
+  formatImpactPercent,
+  isSquidPriceImpactRefusal,
+  maxImpactBps,
+  type PriceImpactInput,
+} from './swapPriceImpact'
+
+const USDT = '0x48065fbbe25f71c9282ddf5e1cd6d6a887483d5e'
+const USDC = '0xceba9300f2b948710d2653dd7b07f33a8b32118c'
+const COPM = '0x8a567e2ae79ca692bd748ab832081c45de4041ea'
+const XAUT0 = '0xaf37e8b6c9ed7f6318979f56fc287d76c30847ff'
+
+const E18 = 10n ** 18n
+
+// Reference route: 1 USDT = 3600 COPm at small size.
+function usdtToCopm(overrides: Partial<PriceImpactInput> = {}): PriceImpactInput {
+  return {
+    sellToken: USDT,
+    buyToken: COPM,
+    sellAmount: 100_000_000n,
+    amountOut: 360_000n * E18,
+    routeKey: 'uniswap-v4:USDT_TO_COPM',
+    quoteAt: async (amountIn) => (amountIn * 3600n * E18) / 1_000_000n,
+    feeBps: 50,
+    now: 1,
+    ...overrides,
+  }
+}
+
+beforeEach(() => {
+  _resetPriceImpactForTests()
+})
+
+describe('maxImpactBps', () => {
+  it('5% with Pesos or Oro, 1% plus our fee between dollars', () => {
+    expect(maxImpactBps(USDT, COPM, 50)).toBe(500)
+    expect(maxImpactBps(COPM, USDC, 50)).toBe(500)
+    expect(maxImpactBps(USDT, XAUT0, 50)).toBe(500)
+    expect(maxImpactBps(USDC, USDT, 50)).toBe(150)
+    expect(maxImpactBps(USDC, USDT, 0)).toBe(100)
+  })
+})
+
+describe('assessPriceImpact', () => {
+  it('measures against a small quote on the same route', async () => {
+    const quoteAt = jest.fn(async (amountIn: bigint) => (amountIn * 3600n * E18) / 1_000_000n)
+    const a = await assessPriceImpact(usdtToCopm({ amountOut: 342_000n * E18, quoteAt }))
+    expect(a).toEqual({ impactBps: 500, maxBps: 500, tooHigh: false, maxSellAmountEstimate: null })
+    expect(quoteAt).toHaveBeenCalledWith(5_000_000n)
+  })
+
+  it('refuses just past 5%, with a size estimate under the requested one', async () => {
+    const a = await assessPriceImpact(usdtToCopm({ amountOut: 341_000n * E18 }))
+    expect(a.impactBps).toBe(528)
+    expect(a.tooHigh).toBe(true)
+    expect(a.maxSellAmountEstimate! < 100_000_000n).toBe(true)
+    expect(a.maxSellAmountEstimate! > 80_000_000n).toBe(true)
+  })
+
+  it('works the other way, for gold and between dollars', async () => {
+    const copmToUsdt = await assessPriceImpact({
+      sellToken: COPM,
+      buyToken: USDT,
+      sellAmount: 360_000n * E18,
+      amountOut: 80_000_000n,
+      routeKey: 'uniswap-v4:COPM_TO_USDT',
+      quoteAt: async (amountIn) => (amountIn * 1_000_000n) / (3600n * E18),
+      feeBps: 50,
+      now: 1,
+    })
+    expect(copmToUsdt).toMatchObject({ impactBps: 2000, tooHigh: true, maxBps: 500 })
+
+    const gold = await assessPriceImpact({
+      sellToken: USDT,
+      buyToken: XAUT0,
+      sellAmount: 4_000_000_000n,
+      amountOut: 990_000n,
+      routeKey: 'uniswap-v3:gold',
+      quoteAt: async (amountIn) => amountIn / 4000n,
+      feeBps: 50,
+      now: 1,
+    })
+    expect(gold).toMatchObject({ impactBps: 100, tooHigh: false })
+
+    const dollars = await assessPriceImpact({
+      sellToken: USDC,
+      buyToken: USDT,
+      sellAmount: 1_000_000_000n,
+      amountOut: 984_000_000n,
+      routeKey: 'uniswap-v3:dollars',
+      quoteAt: async (amountIn) => amountIn,
+      feeBps: 50,
+      now: 1,
+    })
+    expect(dollars).toMatchObject({ impactBps: 160, maxBps: 150, tooHigh: true })
+  })
+
+  it('a rate at or above the small quote is zero impact', async () => {
+    const a = await assessPriceImpact(usdtToCopm({ amountOut: 361_000n * E18 }))
+    expect(a.impactBps).toBe(0)
+  })
+
+  it('uses a tenth of the trade as reference for small trades', async () => {
+    const quoteAt = jest.fn(async (amountIn: bigint) => (amountIn * 3600n * E18) / 1_000_000n)
+    await assessPriceImpact(usdtToCopm({ sellAmount: 10_000_000n, amountOut: 36_000n * E18, quoteAt }))
+    expect(quoteAt).toHaveBeenCalledWith(1_000_000n)
+  })
+
+  it('returns null, never a guess, when the reference cannot be read', async () => {
+    const unmeasured = { impactBps: null, maxBps: 500, tooHigh: false, maxSellAmountEstimate: null }
+    expect(await assessPriceImpact(usdtToCopm({ quoteAt: async () => null }))).toEqual(unmeasured)
+    expect(await assessPriceImpact(usdtToCopm({ routeKey: 'b', quoteAt: async () => 0n }))).toEqual(unmeasured)
+    expect(
+      await assessPriceImpact(
+        usdtToCopm({
+          routeKey: 'c',
+          quoteAt: async () => {
+            throw new Error('rpc down')
+          },
+        }),
+      ),
+    ).toEqual(unmeasured)
+    expect(await assessPriceImpact(usdtToCopm({ routeKey: 'd', sellAmount: 5n }))).toEqual(unmeasured)
+  })
+
+  it('reuses the reference quote for a minute, per route', async () => {
+    const quoteAt = jest.fn(async (amountIn: bigint) => (amountIn * 3600n * E18) / 1_000_000n)
+    await assessPriceImpact(usdtToCopm({ quoteAt, now: 1_000 }))
+    await assessPriceImpact(usdtToCopm({ quoteAt, now: 50_000 }))
+    expect(quoteAt).toHaveBeenCalledTimes(1)
+    await assessPriceImpact(usdtToCopm({ quoteAt, routeKey: 'other', now: 50_000 }))
+    expect(quoteAt).toHaveBeenCalledTimes(2)
+    await assessPriceImpact(usdtToCopm({ quoteAt, now: 62_000 }))
+    expect(quoteAt).toHaveBeenCalledTimes(3)
+  })
+})
+
+describe('formatImpactPercent', () => {
+  it('uses the percent string Squid uses', () => {
+    expect(formatImpactPercent(1180)).toBe('11.80')
+    expect(formatImpactPercent(0)).toBe('0.00')
+    expect(formatImpactPercent(null)).toBeNull()
+  })
+})
+
+describe('isSquidPriceImpactRefusal', () => {
+  it('matches Squid 400 price-impact refusals only', () => {
+    const msg = 'Squid upstream 400: {"message":"Price impact is above 5%. Try reducing the swap amount."}'
+    expect(isSquidPriceImpactRefusal(400, msg)).toBe(true)
+    expect(isSquidPriceImpactRefusal(429, msg)).toBe(false)
+    expect(isSquidPriceImpactRefusal(400, 'Squid upstream 400: bad token')).toBe(false)
+  })
+})
