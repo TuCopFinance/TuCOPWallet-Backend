@@ -10,7 +10,14 @@ const CELO_CHAIN = '42220'
 // Quote-only probe address: no balance, no allowance, never signs.
 const PROBE_ADDRESS = '0x000000000000000000000000000000000000dEaD'
 
-const anchorCache = new Map<string, { amountOut: bigint | null; at: number }>()
+export type MarketSource = 'mento' | 'squid'
+
+export interface MarketQuote {
+  amountOut: bigint
+  source: MarketSource
+}
+
+const anchorCache = new Map<string, { quote: MarketQuote | null; at: number }>()
 
 export function _resetMarketAnchorForTests(): void {
   anchorCache.clear()
@@ -53,29 +60,45 @@ async function fromSquid(sellToken: string, buyToken: string, amountIn: bigint):
 }
 
 // Market output for a small amount, from Mento's oracle-priced pools first and
-// Squid's aggregated route second. Used only to spot a fallback pool that is
-// far from the market; null when neither answers.
+// Squid's aggregated route second, with the source that answered. Used to spot
+// a fallback pool that is far from the market and to name the loss reference;
+// null when neither answers.
+export async function marketQuote(
+  sellToken: string,
+  buyToken: string,
+  amountIn: bigint,
+  now: number = Date.now(),
+): Promise<MarketQuote | null> {
+  if (amountIn <= 0n) return null
+  const key = `${sellToken.toLowerCase()}>${buyToken.toLowerCase()}:${amountIn}`
+  const hit = anchorCache.get(key)
+  if (hit && now - hit.at < ANCHOR_TTL_MS) return hit.quote
+
+  const mento = await fromMento(sellToken, buyToken, amountIn)
+  const squid = mento === null ? await fromSquid(sellToken, buyToken, amountIn) : null
+  const quote: MarketQuote | null =
+    mento !== null
+      ? { amountOut: mento, source: 'mento' }
+      : squid !== null
+        ? { amountOut: squid, source: 'squid' }
+        : null
+  if (quote === null) {
+    log.info(JSON.stringify({ event: 'swap_market_anchor_unavailable', pair: key.split(':')[0] }))
+  }
+  anchorCache.delete(key)
+  anchorCache.set(key, { quote, at: now })
+  if (anchorCache.size > ANCHOR_CACHE_MAX) {
+    const oldest = anchorCache.keys().next().value
+    if (oldest !== undefined) anchorCache.delete(oldest)
+  }
+  return quote
+}
+
 export async function marketAmountOut(
   sellToken: string,
   buyToken: string,
   amountIn: bigint,
   now: number = Date.now(),
 ): Promise<bigint | null> {
-  if (amountIn <= 0n) return null
-  const key = `${sellToken.toLowerCase()}>${buyToken.toLowerCase()}:${amountIn}`
-  const hit = anchorCache.get(key)
-  if (hit && now - hit.at < ANCHOR_TTL_MS) return hit.amountOut
-
-  const amountOut =
-    (await fromMento(sellToken, buyToken, amountIn)) ?? (await fromSquid(sellToken, buyToken, amountIn))
-  if (amountOut === null) {
-    log.info(JSON.stringify({ event: 'swap_market_anchor_unavailable', pair: key.split(':')[0] }))
-  }
-  anchorCache.delete(key)
-  anchorCache.set(key, { amountOut, at: now })
-  if (anchorCache.size > ANCHOR_CACHE_MAX) {
-    const oldest = anchorCache.keys().next().value
-    if (oldest !== undefined) anchorCache.delete(oldest)
-  }
-  return amountOut
+  return (await marketQuote(sellToken, buyToken, amountIn, now))?.amountOut ?? null
 }

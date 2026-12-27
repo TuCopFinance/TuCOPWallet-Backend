@@ -177,6 +177,16 @@ export const swapQuoteRouteTotal = new Counter({
   registers: [metricsRegistry],
 })
 
+// Swap quotes refused, per reason and rough dollar size. reason_detail:
+// amount_too_large|loss_too_large|no_price|provider_failure. size_bucket:
+// lt10|10_50|50_150|150_500|gt500|unknown.
+export const swapQuoteRefusalsTotal = new Counter({
+  name: 'swap_quote_refusals_total',
+  help: 'Swap quotes refused by reason and size bucket',
+  labelNames: ['reason_detail', 'size_bucket'],
+  registers: [metricsRegistry],
+})
+
 // Squid upstream outcomes. Labels: outcome (ok|429|5xx|breaker_open|
 // timeout|other). Grafana alert when 5xx or breaker_open rate exceeds
 // baseline.
