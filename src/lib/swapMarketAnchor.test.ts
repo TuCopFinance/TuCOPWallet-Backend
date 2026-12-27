@@ -10,6 +10,10 @@ const mockSquidRoute: jest.Mock = jest.fn()
 jest.mock('./squid', () => ({
   squidRoute: (...a: unknown[]) => mockSquidRoute(...a),
 }))
+const mockReadIntegratorFee: jest.Mock = jest.fn()
+jest.mock('./uniswapV4Executor', () => ({
+  readIntegratorFee: () => mockReadIntegratorFee(),
+}))
 
 const USDT = '0x48065fbbe25f71c9282ddf5e1cd6d6a887483d5e'
 const COPM = '0x8a567e2ae79ca692bd748ab832081c45de4041ea'
@@ -22,6 +26,7 @@ beforeEach(() => {
   mockGetMentoRoute.mockReset()
   mockGetMentoQuote.mockReset()
   mockSquidRoute.mockReset()
+  mockReadIntegratorFee.mockReset().mockReturnValue(null)
   process.env.SQUID_INTEGRATOR_ID = 'test-integrator'
 })
 
@@ -81,6 +86,7 @@ describe('fees Squid takes on its own', () => {
     mockGetMentoRoute.mockReturnValue(null)
     mockSquidRoute.mockResolvedValue({ route: { estimate: { toAmount, feeCosts } } })
   }
+  beforeEach(() => mockReadIntegratorFee.mockReturnValue({ bips: 50 }))
 
   it('adds back fees taken from the sell token', async () => {
     answer('9950', [fee('Integrator fee', '12500', USDT), fee('Service fee', '12500', USDT.toUpperCase().replace('0X', '0x'))])
@@ -103,8 +109,19 @@ describe('fees Squid takes on its own', () => {
     ['an unreadable amount', [fee('Integrator fee', '1.5', USDT)]],
     ['an unrelated cost', [fee('Gas receiver fee', '12500', USDT)]],
     ['a fee as large as the amount', [fee('Integrator fee', '5000000', USDT)]],
-  ])('keeps the quoted output with %s', async (_label, feeCosts) => {
+    ['only one of the two fees readable', [fee('Integrator fee', '12500', USDT), fee('Service fee', '', USDT)]],
+  ])('assumes our configured fee with %s', async (_label, feeCosts) => {
     answer('9950', feeCosts)
+    expect(await marketQuote(USDT, COPM, 5_000_000n, 1)).toEqual({
+      amountOut: 10_000n,
+      netAmountOut: 9_950n,
+      source: 'squid',
+    })
+  })
+
+  it('keeps the quoted output when no fee is reported or configured', async () => {
+    mockReadIntegratorFee.mockReturnValue(null)
+    answer('9950')
     expect((await marketQuote(USDT, COPM, 5_000_000n, 1))?.amountOut).toBe(9_950n)
   })
 })

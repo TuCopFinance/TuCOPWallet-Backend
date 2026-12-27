@@ -1,6 +1,7 @@
 import { createLogger } from './logger'
 import { getMentoQuote, getMentoRoute } from './mento'
 import { squidRoute, type SquidFeeCost } from './squid'
+import { readIntegratorFee } from './uniswapV4Executor'
 
 const log = createLogger('lib:swapMarketAnchor')
 
@@ -40,9 +41,10 @@ async function fromMento(sellToken: string, buyToken: string, amountIn: bigint):
 }
 
 // Squid takes the fee tied to our integrator id even when the request asks for
-// none, so its output is already net of it. Adds back only what the answer
-// reports, on the side it was taken from; anything unreadable leaves the
-// output as quoted, which can understate a loss but never inflate it.
+// none, so its output is already net of it. Adds back what the answer
+// reports, on the side it was taken from. When that can't be read it assumes
+// our configured fee, which covers Squid's share too: a reference that is too
+// high only makes the loss limits stricter, one that is too low loosens them.
 function beforeFees(
   out: bigint,
   amountIn: bigint,
@@ -52,7 +54,7 @@ function beforeFees(
 ): bigint {
   let sold = 0n
   let bought = 0n
-  let unreadable = feeCosts === undefined
+  let unreadable = false
   for (const fee of feeCosts ?? []) {
     if (!/^(integrator|service)/i.test(fee.name ?? '')) continue
     const token = fee.token?.address?.toLowerCase()
@@ -61,11 +63,23 @@ function beforeFees(
     else if (amount !== null && token === buyToken.toLowerCase()) bought += amount
     else unreadable = true
   }
-  if (unreadable && !unreadableFeesLogged) {
+  const reported = sold < amountIn ? ((out + bought) * amountIn) / (amountIn - sold) : out
+  if (!unreadable && reported > out) return reported
+  if (!unreadableFeesLogged) {
     unreadableFeesLogged = true
-    log.warn(JSON.stringify({ event: 'swap_market_anchor_fees_unreadable', sellToken, buyToken, feeCosts: feeCosts ?? null }))
+    log.warn(
+      JSON.stringify({
+        event: 'swap_market_anchor_fees_unreadable',
+        assumed: true,
+        sellToken,
+        buyToken,
+        feeCosts: feeCosts ?? null,
+      }),
+    )
   }
-  return sold >= amountIn ? out : ((out + bought) * amountIn) / (amountIn - sold)
+  const kept = BigInt(10_000 - Math.min(Math.max(0, Math.round(readIntegratorFee()?.bips ?? 0)), 9_999))
+  const assumed = (out * 10_000n + kept - 1n) / kept
+  return assumed > reported ? assumed : reported
 }
 
 async function fromSquid(
