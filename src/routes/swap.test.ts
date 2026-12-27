@@ -972,8 +972,7 @@ describe('GET /api/swap/quote', () => {
 
       expect(res.status).toBe(502)
       expect(res.body.reason).toBe('price_impact_too_high')
-      expect(res.body.error).toBe('price_impact_too_high')
-      expect(res.body.message).toMatch(/smaller amount/)
+      expect(res.body.error).toBe('squid_unavailable')
       expect(res.body.price_impact).toEqual({
         max_bps: 500,
         rejected: [{ provider: 'uniswap-v4', impact_bps: 1180, max_bps: 500 }],

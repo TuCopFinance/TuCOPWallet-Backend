@@ -1779,17 +1779,16 @@ function buildSwapErrorEnvelope(input: {
   const routeLabel = pairLabel(input.sellToken, input.buyToken)
   const fallbackHint = suggestFallbackPair(input.sellToken, input.buyToken)
   const retryAfterSeconds = parseRetryAfterSeconds(input.retryAfter)
-  const impactRefused = !isRateLimit && (input.priceImpactRejections?.length ?? 0) > 0
   return {
     httpStatus: isRateLimit ? 429 : 502,
     retryAfterSeconds,
     body: {
-      error: isRateLimit ? 'squid_rate_limited' : impactRefused ? 'price_impact_too_high' : 'squid_unavailable',
+      // Kept as is for wallets in stores; price-impact refusals are told
+      // apart by `reason`.
+      error: isRateLimit ? 'squid_rate_limited' : 'squid_unavailable',
       message: isRateLimit
         ? 'rate limited by squid, retry'
-        : impactRefused
-          ? 'price impact too high for this amount, try a smaller amount'
-          : 'squid upstream unavailable',
+        : 'squid upstream unavailable',
       route: routeLabel,
       fallback_hint: fallbackHint,
       retry_after_seconds: retryAfterSeconds,
