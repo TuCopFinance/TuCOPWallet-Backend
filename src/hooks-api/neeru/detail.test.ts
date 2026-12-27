@@ -134,11 +134,16 @@ function buildFakeDb(opts: {
   rows: ReadonlyArray<FakeRow>
   lastScannedBlock?: string
   lastScanAt?: Date | null
+  history?: ReadonlyArray<{ position_id: string; amount: string; renewed_from_id: string | null }>
 }) {
   const queries: { sql: string; params: readonly unknown[] }[] = []
   const db = {
     query: jest.fn(async (sql: string, params: readonly unknown[] = []) => {
       queries.push({ sql, params })
+      if (sql.includes('FROM neeru_positions h')) {
+        const history = opts.history ?? []
+        return { rows: history, rowCount: history.length }
+      }
       if (sql.includes('FROM neeru_positions')) {
         return { rows: opts.rows, rowCount: opts.rows.length }
       }
@@ -501,7 +506,7 @@ describe('getNeeruPositionDetail', () => {
     })
   })
 
-  it('defaults accruedInterest to "0" when the multicall entry fails', async () => {
+  it('leaves the interest and payout unknown when the multicall entry fails', async () => {
     const { rpc } = buildFakeRpc({
       penaltyBps: 2000n,
       secsByCategory: new Map([[1, BigInt(7 * 86_400)]]),
@@ -534,11 +539,90 @@ describe('getNeeruPositionDetail', () => {
     })
 
     const p = res.positions[0]!
-    expect(p.accruedInterest).toBe('0')
-    expect(p.currentPayoutIfClosed.interest).toBe('0')
-    // 500 + 0 * (1 - penalty) = 500
-    expect(p.currentPayoutIfClosed.interestAfterPenalty).toBe('0')
-    expect(p.currentPayoutIfClosed.total).toBe('500')
+    expect(p.amount).toBe('500')
+    expect(p.accruedInterest).toBeNull()
+    expect(p.currentPayoutIfClosed.interest).toBeNull()
+    expect(p.currentPayoutIfClosed.interestAfterPenalty).toBeNull()
+    expect(p.currentPayoutIfClosed.total).toBeNull()
+    expect(p.currentPayoutIfClosed.penaltyBps).toBe(2000)
+  })
+
+  describe('original amount', () => {
+    const wei = (n: bigint): string => (n * 10n ** 18n).toString()
+    const link = (id: string, amount: bigint, from: string | null) => ({
+      position_id: id,
+      amount: wei(amount),
+      renewed_from_id: from,
+    })
+
+    async function load(
+      open: ReturnType<typeof link>,
+      history: ReadonlyArray<ReturnType<typeof link>>,
+    ) {
+      const { rpc } = buildFakeRpc({ secsByCategory: new Map([[1, 2_592_000n]]) })
+      const { db, queries } = buildFakeDb({
+        rows: [
+          {
+            ...open,
+            category: 1,
+            start_ts: '1700000000',
+            end_ts: '1900000000',
+            deposit_block: '1',
+            deposit_tx_hash: TX_HASH_1,
+          },
+        ],
+        history,
+        lastScannedBlock: '1',
+      })
+      const res = await getNeeruPositionDetail({
+        address: USER,
+        db: db as never,
+        rpc,
+        nowSeconds: () => 1_800_000_000,
+      })
+      const { originalAmount, capitalizedInterestTotal, renewalCount } = res.positions[0]!
+      return { origin: { originalAmount, capitalizedInterestTotal, renewalCount }, queries }
+    }
+
+    const unknown = { originalAmount: null, capitalizedInterestTotal: null, renewalCount: null }
+
+    it('adds up every renewal back to the first position', async () => {
+      const open = link('9', 20_606n, '5')
+      const { origin } = await load(open, [
+        open,
+        link('5', 20_402n, '3'),
+        link('3', 20_200n, '1'),
+        link('1', 20_000n, null),
+        link('2', 7n, null),
+      ])
+      expect(origin).toEqual({
+        originalAmount: '20000',
+        capitalizedInterestTotal: '606',
+        renewalCount: 3,
+      })
+    })
+
+    it('is the amount itself, with no extra query, when never renewed', async () => {
+      const { origin, queries } = await load(link('9', 500n, null), [])
+      expect(origin).toEqual({
+        originalAmount: '500',
+        capitalizedInterestTotal: '0',
+        renewalCount: 0,
+      })
+      expect(queries.some((q) => q.sql.includes('neeru_positions h'))).toBe(false)
+    })
+
+    it('is unknown when a link is missing', async () => {
+      const open = link('9', 20_606n, '5')
+      const { origin } = await load(open, [open, link('5', 20_402n, '3')])
+      expect(origin).toEqual(unknown)
+    })
+
+    it('is unknown when the links loop or an earlier amount is larger', async () => {
+      const open = link('9', 20_606n, '5')
+      expect((await load(open, [open, link('5', 20_606n, '9')])).origin).toEqual(unknown)
+      expect((await load(open, [open, link('5', 20_607n, null)])).origin).toEqual(unknown)
+    })
   })
 
   it('caches the penalty and per-category reads across calls within TTL', async () => {
