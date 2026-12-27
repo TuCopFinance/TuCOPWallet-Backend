@@ -39,7 +39,7 @@ export interface TwoStepOutcome {
 
 export interface TwoStepQuoteOptions {
   emitEvents?: boolean
-  // Leaves our fee out: it is charged on the second step only.
+  // Leaves our fee out, and Squid with it: it is charged on the second step only.
   withoutFee?: boolean
   marketAt?: (amountIn: bigint) => Promise<MarketAnswer>
 }

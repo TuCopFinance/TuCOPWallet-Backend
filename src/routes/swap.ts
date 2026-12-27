@@ -1099,8 +1099,12 @@ async function runQuote(
   } & TwoStepQuoteOptions = {},
 ): Promise<QuoteOutcome> {
   const emitEvents = opts.emitEvents !== false
+  // Squid takes the fee tied to our integrator id even when the request asks
+  // for none, so a quote without our fee can't come from it.
   const allows = (provider: SwapProvider): boolean =>
-    (!opts.only || opts.only === provider) && !(opts.skip ?? []).includes(provider)
+    (!opts.only || opts.only === provider) &&
+    !(opts.skip ?? []).includes(provider) &&
+    !(opts.withoutFee && provider === 'squid')
   // Read process.env directly (rather than via the zod-frozen env proxy) so
   // tests can flip the value at runtime; zod already validated at boot.
   const integratorId = process.env.SQUID_INTEGRATOR_ID

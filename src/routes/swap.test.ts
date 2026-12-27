@@ -1464,6 +1464,8 @@ describe('GET /api/swap/quote', () => {
         process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
         process.env.SQUID_INTEGRATOR_FEE_ADDRESS = COLLECTOR
         process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = '0.5'
+        mockGetUniswapV3Quote.mockResolvedValue({ path: V3_PATH, amountOut: 1_000_000n, gasEstimate: 1n })
+        mockGetErc20Allowance.mockResolvedValue(0n)
         fetchSpy.mockImplementation(async (_url: string, init: { body: string }) => {
           const q = JSON.parse(init.body) as Sent
           const amount = BigInt(q.fromAmount)
@@ -1489,9 +1491,7 @@ describe('GET /api/swap/quote', () => {
           total_loss_bps: 200,
           reference: 'squid_reverse',
         })
-        const first = sent().find((q) => q.fromToken === USDC && q.toToken === USDT && q.fromAddress === USER)
-        expect(first).toBeDefined()
-        expect(first).not.toHaveProperty('collectFees')
+        expect(res.body.details.swapProvider).toBe('uniswap-v3')
         const { next_leg, ...details } = res.body.details
         expect(details.fee).toMatchObject({ percentage: '0', recipient: null })
         expect(JSON.stringify([res.body.unvalidatedSwapTransaction, details]).toLowerCase()).not.toContain(
@@ -1509,21 +1509,16 @@ describe('GET /api/swap/quote', () => {
         expect(second.body.details.fee.percentage).toBe('0.5')
       })
 
-      it('the first step on Uniswap V3 pays no fee to us either', async () => {
-        const squid = fetchSpy.getMockImplementation()!
-        fetchSpy.mockImplementation(async (url: string, init: { body: string }) => {
-          const q = JSON.parse(init.body) as Sent
-          return q.fromToken === USDC && q.fromAddress.toLowerCase() === USER
-            ? new Response('', { status: 502 })
-            : squid(url, init)
-        })
-        mockGetUniswapV3Quote.mockResolvedValue({ path: V3_PATH, amountOut: 999_000n, gasEstimate: 1n })
-        mockGetErc20Allowance.mockResolvedValue(0n)
+      it('never asks Squid for the first step: it would take our fee twice', async () => {
+        const firstStepOnSquid = (): Sent[] =>
+          sent().filter((q) => q.fromToken === USDC && q.toToken === USDT && q.fromAddress === USER)
+        await request(app).get(toPesos({ twoStep: 'true' }))
+        expect(firstStepOnSquid()).toHaveLength(0)
+
+        mockGetUniswapV3Quote.mockResolvedValue(null)
         const res = await request(app).get(toPesos({ twoStep: 'true' }))
-        expect(res.status).toBe(200)
-        expect(res.body.details.swapProvider).toBe('uniswap-v3')
-        expect(res.body.unvalidatedSwapTransaction.buyAmount).toBe('999000')
-        expect(res.body.unvalidatedSwapTransaction.data.toLowerCase()).not.toContain(COLLECTOR.slice(2).toLowerCase())
+        expect(res.status).toBe(502)
+        expect(firstStepOnSquid()).toHaveLength(0)
       })
 
       it('without the param the refusal stays as it was, from one Squid call', async () => {
