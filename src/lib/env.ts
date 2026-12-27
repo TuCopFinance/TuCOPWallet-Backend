@@ -424,6 +424,14 @@ const envSchema = z.object({
   TUCOPRAMP_CONSUMER_KEY_PROD: z.string().optional(),
   // Read-only key for GET /events (replay). Unset: the consumer key is used.
   TUCOPRAMP_EVENTS_KEY: z.string().optional(),
+  // Every 15 min, reads the event feed for pay operations still open after
+  // 45 min and applies the notices we missed. Needs TUCOPRAMP_EVENTS_KEY (the
+  // consumer key is never used for it). Re-read each run.
+  TUCOPRAMP_PAY_SWEEP_ENABLED: z
+    .string()
+    .optional()
+    .default('false')
+    .transform((v) => v === 'true'),
 
   // Signing secret for the inbound TuCOPRamp webhook receiver
   // (`POST /api/tucopramp/webhooks/p2p`). Issued by the TuCOPRamp console
