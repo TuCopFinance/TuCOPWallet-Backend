@@ -1,6 +1,5 @@
 import {
   triggerClaimRewards as allbridgeTriggerClaimRewards,
-  triggerDeposit as allbridgeTriggerDeposit,
   triggerWithdraw as allbridgeTriggerWithdraw,
 } from '../../apps/allbridge'
 import { HEX_ADDRESS_RE } from '../../lib/hex'
@@ -49,35 +48,8 @@ export async function dispatchAllbridge(
   address: string,
   body: AllbridgeTriggerBody,
 ): Promise<DispatchResult> {
-  if (shortcutId === 'deposit') {
-    const positionAddress = body.positionAddress
-    const tokenAddress = body.tokenAddress
-    const tokenDecimals = body.tokenDecimals
-    const tokens = body.tokens
-    if (
-      typeof positionAddress !== 'string' ||
-      !HEX_ADDRESS_RE.test(positionAddress)
-    ) {
-      return { ok: false, status: 400, error: 'invalid positionAddress' }
-    }
-    if (typeof tokenAddress !== 'string' || !HEX_ADDRESS_RE.test(tokenAddress)) {
-      return { ok: false, status: 400, error: 'invalid tokenAddress' }
-    }
-    if (!isPositiveInt(tokenDecimals)) {
-      return { ok: false, status: 400, error: 'invalid tokenDecimals' }
-    }
-    if (!isAllbridgeTokens(tokens)) {
-      return { ok: false, status: 400, error: 'invalid tokens' }
-    }
-    const result = await allbridgeTriggerDeposit({
-      address,
-      networkId: 'celo-mainnet',
-      positionAddress,
-      tokenAddress,
-      tokenDecimals,
-      tokens,
-    })
-    return { ok: true, payload: result }
+  if (shortcutId === 'deposit' || shortcutId === 'swap-deposit') {
+    return { ok: false, status: 410, error: 'allbridge_closed' }
   }
   if (shortcutId === 'withdraw') {
     const positionAddress = body.positionAddress

@@ -16,36 +16,25 @@
 //   filled in when simulation failed - removing it surfaces the same
 //   "wallet computes gas locally" code path on success.
 //
-// - `swap-deposit` is intentionally NOT ported here. It needs a Squid
-//   posthook builder; this PR is positions + simple shortcuts only. PR
-//   5 (`feat/hooks-api-trigger-shortcut`) layers swap-deposit on top.
+// - `deposit` and `swap-deposit` are not offered: the Celo pool takes no
+//   new deposits. Holders keep `withdraw` and `claim-rewards`.
 //
 // - `categoryof claim-rewards` upstream is `'claim'`; mirrored here.
 
-import { encodeFunctionData, erc20Abi, parseUnits, type Address, type Hex } from 'viem'
+import { encodeFunctionData, parseUnits, type Address, type Hex } from 'viem'
 import { APP_ID } from './manifest'
 import { poolAbi } from './abis/pool'
 import type {
   ClaimRewardsTriggerArgs,
-  DepositTriggerArgs,
   PreparedTransaction,
   ShortcutDefinition,
   TriggerResult,
   WithdrawTriggerArgs,
 } from './types'
-import { getCeloFallbackPublicClient } from './rpc'
 
 const NETWORK_ID = 'celo-mainnet' as const
 
 const SHORTCUTS: ShortcutDefinition[] = [
-  {
-    id: 'deposit',
-    appId: APP_ID,
-    name: 'Deposit',
-    description: 'Lend your assets to earn interest',
-    networkIds: [NETWORK_ID],
-    category: 'deposit',
-  },
   {
     id: 'withdraw',
     appId: APP_ID,
@@ -62,14 +51,6 @@ const SHORTCUTS: ShortcutDefinition[] = [
     networkIds: [NETWORK_ID],
     category: 'claim',
   },
-  {
-    id: 'swap-deposit',
-    appId: APP_ID,
-    name: 'Swap & Deposit',
-    description: 'Swap assets and lend them to earn interest',
-    networkIds: [NETWORK_ID],
-    category: 'swap-deposit',
-  },
 ]
 
 export function getShortcuts(): ShortcutDefinition[] {
@@ -84,45 +65,6 @@ function tx(
   value = '0',
 ): PreparedTransaction {
   return { to, data, value, networkId: NETWORK_ID }
-}
-
-export async function triggerDeposit(args: DepositTriggerArgs): Promise<TriggerResult> {
-  const { address, positionAddress, tokenAddress, tokenDecimals, tokens } = args
-  if (tokens.length !== 1 || tokens[0] === undefined) {
-    throw new Error('triggerDeposit: tokens must have length 1')
-  }
-
-  const amount = parseUnits(tokens[0].amount, tokenDecimals)
-  const wallet = address as Address
-  const spender = positionAddress as Address
-  const token = tokenAddress as Address
-
-  const client = getCeloFallbackPublicClient()
-  const allowance = (await client.readContract({
-    address: token,
-    abi: erc20Abi,
-    functionName: 'allowance',
-    args: [wallet, spender],
-  })) as bigint
-
-  const out: PreparedTransaction[] = []
-  if (allowance < amount) {
-    const approveData = encodeFunctionData({
-      abi: erc20Abi,
-      functionName: 'approve',
-      args: [spender, amount],
-    })
-    out.push(tx(token, approveData))
-  }
-
-  const depositData = encodeFunctionData({
-    abi: poolAbi,
-    functionName: 'deposit',
-    args: [amount],
-  })
-  out.push(tx(spender, depositData))
-
-  return { transactions: out }
 }
 
 export async function triggerWithdraw(args: WithdrawTriggerArgs): Promise<TriggerResult> {

@@ -10,7 +10,7 @@
 //   layer and can layer token-info resolution on top. To keep the public
 //   shape exactly the one the wallet expects, this file emits final
 //   `AppTokenPosition` and `ContractPosition` JSON directly, with token
-//   `symbol`/`decimals` from the Allbridge API and `priceUsd` defaulted
+//   `symbol`/`decimals` from the static pool entry in ./api and `priceUsd` defaulted
 //   to "0" (PR 4 can populate it from the wallet's token-info service).
 //
 // - `BigNumber.js` dependency dropped. APR is computed with Number; same
@@ -32,7 +32,7 @@
 import type { Address } from 'viem'
 import { createLogger } from '../../lib/logger'
 import { APP_ID, APP_NAME } from './manifest'
-import { getAllbridgeTokenInfo, type TokenInfo } from './api'
+import { CELO_POOL, type TokenInfo } from './api'
 import { poolAbi } from './abis/pool'
 import {
   ALLBRIDGE_CONTRACT_CREATED_AT,
@@ -85,13 +85,6 @@ function toDecimalString(value: bigint, decimals: number): SerializedDecimalNumb
   return negative ? `-${out}` : out
 }
 
-function computeAprPercent(apr7d: string): number {
-  // Upstream: `new BigNumber(tokenInfo.apr7d).toNumber() * 100`. APR is
-  // a display number, Number-precision is fine here.
-  const n = Number(apr7d)
-  if (!Number.isFinite(n)) return 0
-  return n * 100
-}
 
 interface ReadResults {
   balance?: bigint
@@ -206,7 +199,6 @@ function buildLpPosition(
   const underlyingTokenId = getTokenId({ networkId, address: tokenAddr })
   const manageUrl = `${ALLBRIDGE_POOLS_BASE_URL}?chain=${NETWORK_ID_TO_ALLBRIDGE_CHAIN[networkId]}`
 
-  const apr = computeAprPercent(tokenInfo.apr7d)
   const lpDecimals = metrics.lpDecimals
   const lpBalance =
     metrics.balance !== undefined
@@ -235,7 +227,7 @@ function buildLpPosition(
     label: tokenInfo.symbol,
     displayProps: {
       title: tokenInfo.symbol,
-      description: `Supplied (APR: ${apr.toFixed(2)}%)`,
+      description: 'Supplied (closed to new deposits)',
       imageUrl: ALLBRIDGE_LOGO,
       manageUrl,
     },
@@ -248,7 +240,7 @@ function buildLpPosition(
       tvl,
       yieldRates: [
         {
-          percentage: apr,
+          percentage: 0,
           label: YIELD_RATE_LABEL,
           tokenId: underlyingTokenId,
         },
@@ -270,19 +262,10 @@ function buildLpPosition(
         balance: '0',
       },
     ],
-    availableShortcutIds: ['deposit', 'withdraw'],
+    availableShortcutIds: ['withdraw'],
     shortcutTriggerArgs: {
-      deposit: {
-        tokenAddress: tokenAddr,
-        tokenDecimals: tokenInfo.decimals,
-        positionAddress: poolAddr,
-      },
       withdraw: {
         tokenDecimals: lpDecimals,
-        positionAddress: poolAddr,
-      },
-      'swap-deposit': {
-        tokenAddress: tokenAddr,
         positionAddress: poolAddr,
       },
     },
@@ -296,7 +279,7 @@ function buildLpPosition(
 }
 
 export class AllbridgeUnavailableError extends Error {
-  constructor(readonly reason: 'token_info' | 'pool_reads') {
+  constructor(readonly reason: 'pool_reads') {
     super(`allbridge ${reason} unavailable`)
     this.name = 'AllbridgeUnavailableError'
   }
@@ -311,52 +294,29 @@ export async function getPositions({
   networkId,
   address,
 }: GetPositionsArgs): Promise<Position[]> {
-  const tokenInfos = (await getAllbridgeTokenInfo({ networkId }))?.tokens
-  if (!tokenInfos) throw new AllbridgeUnavailableError('token_info')
+  if (!address) return []
 
-  const metricsList = await Promise.all(
-    tokenInfos.map(async (tokenInfo) => {
-      try {
-        return await readPoolMetrics(tokenInfo, address)
-      } catch (err) {
-        log.warn(
-          `pool read failed for ${tokenInfo.poolAddress}: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        )
-        return null
-      }
-    }),
-  )
-
-  if (tokenInfos.length > 0 && metricsList.every((m) => m === null)) {
+  let metrics: ReadResults
+  try {
+    metrics = await readPoolMetrics(CELO_POOL, address)
+  } catch (err) {
+    log.warn(`pool read failed: ${err instanceof Error ? err.name : 'unknown'}`)
     throw new AllbridgeUnavailableError('pool_reads')
   }
 
+  const hasBalance = metrics.balance !== undefined && metrics.balance > 0n
+  const hasReward = metrics.pendingReward !== undefined && metrics.pendingReward > 0n
+
   const out: Position[] = []
-  for (let i = 0; i < tokenInfos.length; i++) {
-    const tokenInfo = tokenInfos[i]
-    const metrics = metricsList[i]
-    if (!tokenInfo || !metrics) continue
-
-    const hasBalance = metrics.balance !== undefined && metrics.balance > 0n
-    const hasReward = metrics.pendingReward !== undefined && metrics.pendingReward > 0n
-    const showLp = !address || hasBalance
-
-    let rewardPositionId: string | undefined
-    let rewardPosition: ContractPosition | undefined
-    if (hasReward && metrics.pendingReward !== undefined) {
-      rewardPosition = buildRewardPosition(networkId, tokenInfo, metrics.pendingReward)
-      rewardPositionId = rewardPosition.positionId
-    }
-
-    if (showLp) {
-      out.push(buildLpPosition(networkId, tokenInfo, metrics, rewardPositionId))
-    }
-    if (rewardPosition) {
-      out.push(rewardPosition)
-    }
+  let rewardPosition: ContractPosition | undefined
+  if (hasReward && metrics.pendingReward !== undefined) {
+    rewardPosition = buildRewardPosition(networkId, CELO_POOL, metrics.pendingReward)
   }
-
+  if (hasBalance) {
+    out.push(buildLpPosition(networkId, CELO_POOL, metrics, rewardPosition?.positionId))
+  }
+  if (rewardPosition) {
+    out.push(rewardPosition)
+  }
   return out
 }

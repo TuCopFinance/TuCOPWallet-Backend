@@ -10,19 +10,15 @@ import { __setCeloPublicClientForTests } from './rpc'
 import {
   getShortcuts,
   triggerClaimRewards,
-  triggerDeposit,
   triggerWithdraw,
 } from './shortcuts'
 
 const USER: Address = '0x2222222222222222222222222222222222222222'
 const POOL: Address = '0xfb2c7c10e731ebe96dabdf4a96d656bfe8e2b5af'
-const USDC: Address = '0xceba9300f2b948710d2653dd7b07f33a8b32118c'
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/
 const HEX_RE = /^0x[0-9a-fA-F]*$/
 
-const APPROVE_SELECTOR = toFunctionSelector('approve(address,uint256)')
-const DEPOSIT_SELECTOR = toFunctionSelector('deposit(uint256)')
 const WITHDRAW_SELECTOR = toFunctionSelector('withdraw(uint256)')
 const CLAIM_REWARDS_SELECTOR = toFunctionSelector('claimRewards()')
 
@@ -39,11 +35,11 @@ describe('allbridge shortcuts', () => {
   })
 
   describe('getShortcuts', () => {
-    it('returns the 4 expected shortcut definitions with appId=allbridge', () => {
+    it('offers only withdraw and claim-rewards (pool closed to new deposits)', () => {
       const shortcuts = getShortcuts()
-      expect(shortcuts).toHaveLength(4)
+      expect(shortcuts).toHaveLength(2)
       const ids = shortcuts.map((s) => s.id).sort()
-      expect(ids).toEqual(['claim-rewards', 'deposit', 'swap-deposit', 'withdraw'])
+      expect(ids).toEqual(['claim-rewards', 'withdraw'])
       for (const s of shortcuts) {
         expect(s.appId).toBe('allbridge')
         expect(s.networkIds).toEqual(['celo-mainnet'])
@@ -55,72 +51,6 @@ describe('allbridge shortcuts', () => {
       const b = getShortcuts()
       a[0]!.name = 'tampered'
       expect(b[0]!.name).not.toBe('tampered')
-    })
-  })
-
-  describe('triggerDeposit', () => {
-    it('emits [approve, deposit] when allowance < amount', async () => {
-      __setCeloPublicClientForTests({
-        readContract: jest.fn(async () => 0n),
-      } as unknown as Parameters<typeof __setCeloPublicClientForTests>[0])
-
-      const result = await triggerDeposit({
-        address: USER,
-        networkId: 'celo-mainnet',
-        positionAddress: POOL,
-        tokenAddress: USDC,
-        tokenDecimals: 6,
-        tokens: [{ amount: '100' }],
-      })
-
-      expect(result.transactions).toHaveLength(2)
-      const [approveTx, depositTx] = result.transactions
-      assertValidTx(approveTx!)
-      assertValidTx(depositTx!)
-
-      expect(approveTx!.to).toBe(USDC)
-      expect(approveTx!.data.slice(0, 10)).toBe(APPROVE_SELECTOR)
-
-      expect(depositTx!.to).toBe(POOL)
-      expect(depositTx!.data.slice(0, 10)).toBe(DEPOSIT_SELECTOR)
-    })
-
-    it('skips approve when allowance already covers the amount', async () => {
-      __setCeloPublicClientForTests({
-        readContract: jest.fn(async () => 10n ** 30n), // huge
-      } as unknown as Parameters<typeof __setCeloPublicClientForTests>[0])
-
-      const result = await triggerDeposit({
-        address: USER,
-        networkId: 'celo-mainnet',
-        positionAddress: POOL,
-        tokenAddress: USDC,
-        tokenDecimals: 6,
-        tokens: [{ amount: '100' }],
-      })
-
-      expect(result.transactions).toHaveLength(1)
-      const [depositTx] = result.transactions
-      assertValidTx(depositTx!)
-      expect(depositTx!.to).toBe(POOL)
-      expect(depositTx!.data.slice(0, 10)).toBe(DEPOSIT_SELECTOR)
-    })
-
-    it('rejects tokens with length != 1', async () => {
-      __setCeloPublicClientForTests({
-        readContract: jest.fn(async () => 0n),
-      } as unknown as Parameters<typeof __setCeloPublicClientForTests>[0])
-
-      await expect(
-        triggerDeposit({
-          address: USER,
-          networkId: 'celo-mainnet',
-          positionAddress: POOL,
-          tokenAddress: USDC,
-          tokenDecimals: 6,
-          tokens: [],
-        }),
-      ).rejects.toThrow('tokens must have length 1')
     })
   })
 
