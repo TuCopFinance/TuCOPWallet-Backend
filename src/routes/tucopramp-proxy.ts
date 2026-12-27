@@ -75,6 +75,13 @@ import { deviceGateFor, sendDeviceRejection } from "../device-attestation/gate";
 import { devicePartyGateFor } from "../device-attestation/party-binding";
 import deviceRouter from "../device-attestation/routes";
 import { reportLimitsFailure } from "../tucopramp-limits/report";
+import {
+  checkIdentityLimits,
+  noteIdentityEvent,
+} from "../tucopramp-limits/identity-limits";
+import { peekParty, resolveParty } from "../tucopramp-limits/party";
+import { rampRequestId } from "../tucopramp-limits/ramp-call";
+import { traceEnabled, traceRampRequest } from "../tucopramp-limits/request-trace";
 import { publicClientIp } from "../lib/clientIp";
 import { getDb } from "../lib/db";
 import { env } from "../lib/env";
@@ -246,8 +253,6 @@ const WALLET_PASSTHROUGH_HEADERS: ReadonlyArray<string> = [
   // Proof upload: the signature covers this hash instead of the body.
   "X-Wallet-Content-Sha256",
   "Idempotency-Key",
-  // The wallet's own id for the call, so TuCOPRamp support can find it.
-  "X-Request-Id",
   // Platform routes act for a party through a session the wallet opened with
   // a signature; the token is the wallet's, not the backend's.
   "X-TuCOPRamp-Party-Session",
@@ -345,6 +350,22 @@ router.get("/health/tucopramp-proxy", (_req: Request, res: ExpressResponse) => {
     enabled: cfg.enabled,
     upstream: cfg.upstream,
   });
+});
+
+// One trace line per call, written when the answer goes out, whatever
+// answered it (the guards below, a mounted router or upstream).
+router.use(PROXY_PATH_PREFIX, (req: Request, res: ExpressResponse, next) => {
+  if (traceEnabled()) {
+    const startedAt = Date.now();
+    res.on("finish", () => {
+      try {
+        traceRampRequest(req, res, PROXY_PATH_PREFIX, startedAt);
+      } catch {
+        // A trace line is never worth a failed response.
+      }
+    });
+  }
+  next();
 });
 
 // Express matches routes case-insensitively, while the checks in this file
@@ -585,6 +606,11 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     }
   }
   forwardHeaders.set("X-TuCOPRamp-Key", cfg.key);
+  // Our request id when it is a UUID (the app's or the edge's), so ours, the
+  // wallet's and the ramp's logs share it; otherwise a fresh UUID, logged
+  // next to ours.
+  const rampId = rampRequestId(true);
+  forwardHeaders.set("X-Request-Id", rampId);
   if (forwardBody !== rawBody && forwardBody) {
     forwardHeaders.set("Content-Length", String(forwardBody.length));
   }
@@ -692,6 +718,31 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     return sendHookResponse(res, limitHook.reject);
   }
 
+  const partyUpstream = cfg.upstream;
+  const partyKey = cfg.key;
+  const identity = await checkIdentityLimits({
+    method,
+    path: matchPath,
+    body: rawBody,
+    header: (name) => req.header(name),
+    partyFor: async (token, askUpstream) => {
+      const party = askUpstream
+        ? await resolveParty(token, partyUpstream, partyKey)
+        : peekParty(token);
+      if (!party) return null;
+      return party.kind === "party" ? party.partyId : null;
+    },
+    now: Date.now(),
+  });
+  if (identity.kind === "reject") {
+    await runAfter(limitHook, { status: identity.status, body: Buffer.alloc(0) });
+    setErrorTags(res, { action: "identity_limits" });
+    if (identity.status === 429) {
+      res.setHeader("Retry-After", String(identity.retryAfterSec));
+    }
+    return sendError(res, identity.status, identity.code);
+  }
+
   let upstreamRes: Response;
   try {
     upstreamRes = await fetchWithTimeout(
@@ -730,6 +781,7 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
     return sendHookResponse(res, limitOverride);
   }
 
+  noteIdentityEvent(method, matchPath, upstreamRes.status);
   res.status(upstreamRes.status);
   for (const hdr of UPSTREAM_RESPONSE_HEADERS_TO_FORWARD) {
     const value = upstreamRes.headers.get(hdr);
@@ -768,7 +820,9 @@ router.all(PROXY_ROUTE_PATTERNS, async (req: Request, res: ExpressResponse) => {
   }
   log.warn(
     `proxy ${req.method} ${logSafePath(pathAfterPrefix)} -> ${upstreamRes.status}` +
-      (requestId ? ` request_id=${requestId}` : ""),
+      ` ramp_request_id=${rampId}` +
+      (upstreamRequestId ? ` upstream_request_id=${upstreamRequestId}` : "") +
+      (requestId && requestId !== upstreamRequestId ? ` body_request_id=${requestId}` : ""),
   );
   if (warnsClientIpMissing(upstreamRes.headers.get("TuCOPRamp-Warning"))) {
     tucoprampUpstreamSignalsTotal.inc({ signal: "client_ip_missing" });

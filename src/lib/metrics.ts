@@ -241,6 +241,13 @@ export async function refreshRelayBalanceMetric(): Promise<void> {
 // TuCOPRamp answers that concern the relay as a whole. Labels: signal
 // (service_paused | client_ip_missing | api_key_suspended |
 // integrator_limit_exceeded | client_ip_required).
+export const tucoprampBackendCallsTotal = new Counter({
+  name: 'tucopramp_backend_calls_total',
+  help: 'Calls this backend makes to TuCOPRamp outside the proxy, by caller',
+  labelNames: ['caller', 'sent_ip', 'status_class'],
+  registers: [metricsRegistry],
+})
+
 export const tucoprampUpstreamSignalsTotal = new Counter({
   name: 'tucopramp_upstream_signals_total',
   help: 'TuCOPRamp answers that concern the whole relay, by signal',
@@ -252,6 +259,15 @@ export const tucoprampWebhookEventsTotal = new Counter({
   name: 'tucopramp_webhook_events_total',
   help: 'Inbound TuCOPRamp webhook events by type and outcome',
   labelNames: ['type', 'outcome'],
+  registers: [metricsRegistry],
+})
+
+// Ramp proxy identity events for the hourly digest, and the per-identity
+// limiter's own outcomes. No identity labels.
+export const rampIdentityEventsTotal = new Counter({
+  name: 'tucopramp_identity_events_total',
+  help: 'Ramp proxy parties, codes and orders created, and identity limiter outcomes',
+  labelNames: ['event'],
   registers: [metricsRegistry],
 })
 

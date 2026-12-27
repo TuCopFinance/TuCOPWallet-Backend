@@ -471,6 +471,13 @@ const envSchema = z.object({
   // a call without a valid session. Only set enforce on the owner's word.
   DEVICE_ATTESTATION_MODE: z.enum(['off', 'monitor', 'enforce']).optional().default('off'),
   DEVICE_SESSION_SECRET: z.string().min(32).optional(),
+  // Edge proxy that sets X-Edge-Request-Id: comma list of hostnames or IPs.
+  // Unset = the header is never trusted.
+  EDGE_PROXY_HOST: z.string().optional(),
+  // Local DB-IP Lite (or MaxMind) files for country and network in logs.
+  // Missing or unreadable = "unknown"; nothing is ever looked up outside.
+  RAMP_GEO_COUNTRY_MMDB: z.string().optional(),
+  RAMP_GEO_ASN_MMDB: z.string().optional(),
   // Google Cloud service account key, JSON. Never logged.
   PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON: z.string().optional(),
   DEVICE_ATTESTATION_ANDROID_PACKAGE: z.string().min(1).optional(),

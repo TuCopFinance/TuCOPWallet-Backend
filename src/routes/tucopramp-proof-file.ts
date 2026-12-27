@@ -8,12 +8,11 @@
 // or Sentry.
 
 import type { Request, Response as ExpressResponse } from 'express'
-import { publicClientIp } from '../lib/clientIp'
 import { markCaptured, reportUpstreamFailure, setErrorTags } from '../lib/errorReporting'
 import { sendError } from '../lib/httpError'
-import { fetchWithTimeout } from '../lib/http'
 import { createLogger } from '../lib/logger'
 import { clientUserAgent, upstreamErrorCode } from '../lib/tucoprampUpstream'
+import { rampFetch } from '../tucopramp-limits/ramp-call'
 
 const log = createLogger('routes:tucopramp-proof-file')
 
@@ -37,7 +36,6 @@ const WALLET_HEADERS = [
   'X-Wallet-Timestamp',
   'X-Wallet-Nonce',
   'X-Wallet-Signature',
-  'X-Request-Id',
 ] as const
 const FILE_STATUS_CODES: Readonly<Record<number, string>> = {
   403: 'forbidden',
@@ -129,8 +127,6 @@ export async function proofFileHandler(
     if (value !== undefined) headers.set(name, value)
   }
   headers.set('X-TuCOPRamp-Key', cfg.key)
-  const clientIp = publicClientIp(req.ip)
-  if (clientIp) headers.set('X-TuCOPRamp-Client-IP', clientIp)
   const userAgent = clientUserAgent(req.header('User-Agent'))
   if (userAgent) headers.set('X-TuCOPRamp-Client-User-Agent', userAgent)
 
@@ -138,10 +134,12 @@ export async function proofFileHandler(
   let linkRes: Response
   let linkBody: Buffer
   try {
-    linkRes = await fetchWithTimeout(
+    linkRes = await rampFetch(
+      'proof_url',
       `${base}/p2p/orders/${orderId}/proof-url?kind=${kind}`,
       { method: 'GET', headers, redirect: 'manual' },
       PROOF_URL_TIMEOUT_MS,
+      { primary: true },
     )
     linkBody = await readCapped(linkRes, 64 * 1024)
   } catch {

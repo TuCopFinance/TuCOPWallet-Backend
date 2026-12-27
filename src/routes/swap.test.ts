@@ -67,7 +67,7 @@ jest.mock('../lib/mento', () => {
   const actual = jest.requireActual('../lib/mento')
   return {
     ...actual,
-    getMentoQuote: (route: unknown, amountIn: bigint) => mockGetMentoQuote(route, amountIn),
+    getMentoQuote: (...args: unknown[]) => mockGetMentoQuote(...args),
   }
 })
 
@@ -1890,6 +1890,7 @@ describe('GET /api/swap/quote', () => {
         expect(tx.appFeePercentageIncludedInPrice).toBe('0.5')
         expect(tx.buyAmount).toBe('994500')
         expect(mockGetMentoQuote.mock.calls[0]![1]).toBe(995_000n)
+        expect(mockGetMentoQuote.mock.calls[0]![2]).toEqual({ toExecute: true })
         expect(res.body.details.fee).toEqual({
           percentage: '0.5',
           collection: 'separate_call',

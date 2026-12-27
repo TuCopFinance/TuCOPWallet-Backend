@@ -1,5 +1,5 @@
 import { createHash } from 'crypto'
-import { fetchWithTimeout } from '../lib/http'
+import { rampFetch } from './ramp-call'
 
 // Party behind a party session, from TuCOPRamp's GET /direct/sessions/current.
 // Cached by a hash of the token (never the token itself) for a few minutes,
@@ -19,6 +19,11 @@ export function _resetPartyCacheForTests(): void {
   cache.clear()
 }
 
+export function peekParty(token: string, now: number = Date.now()): PartyLookup | null {
+  const hit = cache.get(createHash('sha256').update(token).digest('hex'))
+  return hit && hit.expiresAt > now ? hit.value : null
+}
+
 export async function resolveParty(
   token: string,
   upstream: string,
@@ -30,7 +35,8 @@ export async function resolveParty(
   const hit = cache.get(cacheKey)
   if (hit && hit.expiresAt > now) return hit.value
 
-  const res = await fetchWithTimeout(
+  const res = await rampFetch(
+    'party',
     `${upstream.replace(/\/+$/, '')}/direct/sessions/current`,
     {
       method: 'GET',

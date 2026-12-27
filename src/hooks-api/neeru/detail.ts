@@ -17,6 +17,7 @@ import {
 } from '../neeru-abi'
 import { NEERU_DEPOSIT_TOKEN_ADDRESS, NEERU_FREE_WINDOW_SECS } from '../config'
 import { annualEffectivePercent, monthlyYieldPercent } from './positions'
+import { markClosedFromChain } from './trigger'
 
 const log = createLogger('hooks-api:neeru:detail')
 
@@ -47,23 +48,37 @@ interface OpenRow {
   previous_amount: string | null
 }
 
+type HistoryRow = Pick<OpenRow, 'position_id' | 'amount' | 'renewed_from_id'>
+
+// What the person first put in and what every renewal since then added. All
+// three are null when the chain of renewals cannot be fully resolved.
+interface PositionOrigin {
+  originalAmount: string | null
+  capitalizedInterestTotal: string | null
+  renewalCount: number | null
+}
+
 export type NeeruTermStatus = 'active' | 'claimable' | 'pending'
 
 export interface CurrentPayoutIfClosed {
   amount: string
-  interest: string
-  penaltyBps: number
-  interestAfterPenalty: string
-  total: string
+  interest: string | null
+  // Null when the live read failed. The two amounts that depend on it are then
+  // null too, but only while isEarly. All three amounts are null when the
+  // interest itself could not be read.
+  penaltyBps: number | null
+  interestAfterPenalty: string | null
+  total: string | null
   isEarly: boolean
 }
 
-export interface NeeruPositionDetail {
+export interface NeeruPositionDetail extends Partial<PositionOrigin> {
   positionId: string
   category: number
   categoryLabel: string
   amount: string
-  accruedInterest: string
+  // Null when it could not be read, like every payout amount that needs it.
+  accruedInterest: string | null
   monthlyRatePercentage: number
   annualEffectivePercentage: number
   startTs: number
@@ -138,6 +153,36 @@ export function termStatus(
   if (nowTs < endTs) return { status: 'active', freeUntilTs }
   if (nowTs < freeUntilTs) return { status: 'claimable', freeUntilTs }
   return { status: 'pending', freeUntilTs }
+}
+
+async function loadHistory(db: Pool, address: string): Promise<Map<string, HistoryRow>> {
+  const { rows } = await db.query<HistoryRow>(
+    `SELECT h.position_id::text AS position_id,
+            h.amount::text AS amount,
+            h.renewed_from_id::text AS renewed_from_id
+       FROM neeru_positions h
+      WHERE h.user_address = $1`,
+    [address],
+  )
+  return new Map(rows.map((r) => [r.position_id, r]))
+}
+
+// Follows renewed_from_id back to the first position. Null when a link is
+// missing or the amounts do not add up, so the caller never shows a guess.
+export function resolveOrigin(
+  row: HistoryRow,
+  history: ReadonlyMap<string, HistoryRow>,
+): { amount: bigint; renewals: number } | null {
+  const seen = new Set([row.position_id])
+  let current = row
+  while (current.renewed_from_id != null) {
+    const previous = history.get(current.renewed_from_id)
+    if (!previous || seen.has(previous.position_id)) return null
+    if (BigInt(previous.amount) > BigInt(current.amount)) return null
+    seen.add(previous.position_id)
+    current = previous
+  }
+  return { amount: BigInt(current.amount), renewals: seen.size - 1 }
 }
 
 export async function getNeeruPositionDetail(
@@ -290,7 +335,7 @@ export async function getNeeruPositionDetail(
     secsByCategory.set(c, secs)
   }
 
-  let penaltyBps: number
+  let penaltyBps: number | null = null
   if (penaltyCached && penaltyCache) {
     penaltyBps = penaltyCache.bps
   } else if (penaltyIdx !== null) {
@@ -299,11 +344,8 @@ export async function getNeeruPositionDetail(
       penaltyBps = Number(BigInt(r.result as bigint | number | string))
       penaltyCache = { fetchedAtMs: now(), bps: penaltyBps }
     } else {
-      log.warn('penalty read failed - defaulting to 0')
-      penaltyBps = 0
+      log.warn('read c failed - payout left unknown')
     }
-  } else {
-    penaltyBps = 0
   }
 
   // `decimals` MUST come from the live token or a fresh cache. Defaulting to
@@ -337,6 +379,21 @@ export async function getNeeruPositionDetail(
     )
   }
 
+  const history = rows.some((r) => r.renewed_from_id != null)
+    ? await loadHistory(args.db, address)
+    : new Map<string, HistoryRow>()
+  const originOf = (row: OpenRow, tokenDecimals: number): PositionOrigin => {
+    const origin = resolveOrigin(row, history)
+    if (origin === null) {
+      return { originalAmount: null, capitalizedInterestTotal: null, renewalCount: null }
+    }
+    return {
+      originalAmount: decimalString(origin.amount, tokenDecimals),
+      capitalizedInterestTotal: decimalString(BigInt(row.amount) - origin.amount, tokenDecimals),
+      renewalCount: origin.renewals,
+    }
+  }
+
   const positions: NeeruPositionDetail[] = []
   const tsNow = nowSeconds()
   const freeWindowSecs =
@@ -350,11 +407,22 @@ export async function getNeeruPositionDetail(
     const accruedWei =
       accruedR && accruedR.status === 'success'
         ? BigInt(accruedR.result as bigint | number | string)
-        : 0n
+        : null
+    if (accruedWei === null) log.warn('read b failed - interest left unknown')
+
+    const endTs = Number(row.end_ts)
 
     let rateRaw = 0n
     if (positionsR && positionsR.status === 'success') {
       const tuple = positionsR.result as readonly unknown[]
+      // Our index can be behind the chain here, so the row stays listed until
+      // the indexer catches up.
+      const awaitingIndexer =
+        row.category !== 0 && endTs !== 0 && tsNow >= endTs + (freeWindowSecs ?? 0)
+      if (tuple[2] === true && !awaitingIndexer) {
+        await markClosedFromChain(args.db, row.position_id)
+        continue
+      }
       rateRaw = BigInt(tuple[7] as bigint | number | string)
     } else {
       log.warn(
@@ -364,19 +432,15 @@ export async function getNeeruPositionDetail(
 
     const amountWei = BigInt(row.amount)
     const amountStr = decimalString(amountWei, decimals)
-    const accruedStr = decimalString(accruedWei, decimals)
+    const accruedStr = accruedWei === null ? null : decimalString(accruedWei, decimals)
     const secs = secsByCategory.get(row.category) ?? 0n
-    const endTs = Number(row.end_ts)
     const isEarly = row.category !== 0 && tsNow < endTs
 
-    let interestAfterPenaltyWei: bigint
-    if (isEarly && penaltyBps > 0) {
-      const factor = BPS_DENOM - BigInt(penaltyBps)
-      interestAfterPenaltyWei = (accruedWei * factor) / BPS_DENOM
-    } else {
-      interestAfterPenaltyWei = accruedWei
+    let interestAfterPenaltyWei: bigint | null = accruedWei
+    if (isEarly && accruedWei !== null) {
+      interestAfterPenaltyWei =
+        penaltyBps === null ? null : (accruedWei * (BPS_DENOM - BigInt(penaltyBps))) / BPS_DENOM
     }
-    const totalWei = amountWei + interestAfterPenaltyWei
 
     const monthlyPct = monthlyYieldPercent(rateRaw)
     const term =
@@ -408,12 +472,17 @@ export async function getNeeruPositionDetail(
             ),
           }
         : {}),
+      ...originOf(row, decimals),
       currentPayoutIfClosed: {
         amount: amountStr,
         interest: accruedStr,
         penaltyBps,
-        interestAfterPenalty: decimalString(interestAfterPenaltyWei, decimals),
-        total: decimalString(totalWei, decimals),
+        interestAfterPenalty:
+          interestAfterPenaltyWei === null ? null : decimalString(interestAfterPenaltyWei, decimals),
+        total:
+          interestAfterPenaltyWei === null
+            ? null
+            : decimalString(amountWei + interestAfterPenaltyWei, decimals),
         isEarly,
       },
     })

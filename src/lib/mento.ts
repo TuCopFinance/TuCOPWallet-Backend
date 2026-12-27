@@ -1,6 +1,7 @@
 import { decodeFunctionResult, encodeFunctionData } from 'viem'
 import { createLogger } from './logger'
 import { getCeloPublicClient } from './celoClient'
+import { fitsMentoNetFlow } from './mentoLimits'
 
 const log = createLogger('mento')
 
@@ -84,10 +85,13 @@ export interface MentoQuoteResult {
 }
 
 // Returns null when the Router cannot price the route (for COPm this is the
-// oracle having no fresh median); any other failure throws.
+// oracle having no fresh median) or, for a swap that will be sent, when it would
+// revert on the Broker's net-flow limit; any other failure throws. Price probes
+// leave toExecute out, since a full limit does not make the price wrong.
 export async function getMentoQuote(
   route: readonly MentoHop[],
   amountIn: bigint,
+  { toExecute = false }: { toExecute?: boolean } = {},
 ): Promise<MentoQuoteResult | null> {
   if (amountIn <= 0n) return null
   const data = encodeFunctionData({
@@ -115,6 +119,19 @@ export async function getMentoQuote(
   })
   const amountOut = amounts[amounts.length - 1]
   if (amountOut === undefined || amountOut === 0n) return null
+  const limited = toExecute ? route.findIndex((h) => h.factory === VIRTUAL_POOL_FACTORY) : -1
+  if (limited !== -1) {
+    const fits = await fitsMentoNetFlow({
+      tokenIn: route[limited]!.from,
+      tokenOut: route[limited]!.to,
+      amountIn: amounts[limited]!,
+      amountOut: amounts[limited + 1]!,
+    })
+    if (!fits) {
+      log.warn('mento route over the net-flow limit')
+      return null
+    }
+  }
   return { amountOut }
 }
 

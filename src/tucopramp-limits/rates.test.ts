@@ -6,7 +6,7 @@ jest.mock('../lib/http', () => ({ fetchWithTimeout: (...a: unknown[]) => mockFet
 import { _resetRatesForTests, fiatPerUsdc, fiatToUnits, isFiat } from './rates'
 
 function answer(status: number, body: unknown) {
-  return { ok: status >= 200 && status < 300, status, json: async () => body }
+  return { ok: status >= 200 && status < 300, status, headers: new Headers(), json: async () => body }
 }
 
 beforeEach(() => {

@@ -111,10 +111,10 @@ export interface SquidRouteRequest {
   collectFees?: SquidCollectFees
 }
 
-interface SquidFeeCost {
+export interface SquidFeeCost {
   amount?: string
   name?: string
-  token?: { symbol?: string; decimals?: number }
+  token?: { address?: string; symbol?: string; decimals?: number }
 }
 
 interface SquidGasCost {
