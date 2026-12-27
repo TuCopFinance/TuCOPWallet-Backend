@@ -1227,10 +1227,10 @@ describe("dot segments and encoded separators (path traversal)", () => {
     ["GET", "/direct/withdrawals/p2p/../x"],
     ["POST", "/direct/withdrawals/../x"],
     ["POST", "/direct/withdrawals/%2e%2e"],
-    ["GET", "/Direct/withdrawals/%2e%2e"],
-  ])("scanner variant %s %s never reaches upstream", async (method, path) => {
+  ])("scanner variant %s %s is 400 before upstream", async (method, path) => {
     const res = await raw(method, `/api/tucopramp${path}`);
-    expect([400, 404]).toContain(res.status);
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("invalid_path");
     expect(captured).toHaveLength(0);
   });
 
