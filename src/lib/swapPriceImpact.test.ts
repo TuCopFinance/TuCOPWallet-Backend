@@ -309,6 +309,67 @@ describe('accepted loss', () => {
     expect(a).toMatchObject({ tooHigh: true, reason: 'loss_too_large', reference: 'squid', maxSellAmountEstimate: null })
   })
 
+  // Route `offBps` below a 3600 market for small amounts, then `impactBps`
+  // more for the requested size.
+  function shaped(offBps: number, impactBps: number, overrides: Partial<PriceImpactInput> = {}): PriceImpactInput {
+    const rate = (3600n * BigInt(10_000 - offBps) * E18) / 10_000n
+    return usdtToCopm({
+      routeKey: `shaped:${offBps}:${impactBps}`,
+      amountOut: (100n * rate * BigInt(10_000 - impactBps)) / 10_000n,
+      quoteAt: async (amountIn) => (amountIn * rate) / 1_000_000n,
+      marketAt: async (amountIn) => ({ amountOut: (amountIn * 3600n * E18) / 1_000_000n, source: 'mento' }),
+      ...overrides,
+    })
+  }
+
+  it('holds the accepted loss to the total even when the impact alone is small', async () => {
+    const a = await assessPriceImpact(shaped(1000, 400, { acceptedBps: 900 }))
+    expect(a.impactBps).toBe(400)
+    expect(a.offMarketBps).toBe(1000)
+    expect(a).toMatchObject({ tooHigh: true, reason: 'amount_too_large', maxBps: 900 })
+    const b = await assessPriceImpact(shaped(1200, 400, { acceptedBps: 900 }))
+    expect(b.totalLossBps! > 1500).toBe(true)
+    expect(b).toMatchObject({ tooHigh: true, reason: 'loss_too_large' })
+  })
+
+  it('stops a total past 15% without the field too', async () => {
+    const a = await assessPriceImpact(shaped(1400, 400))
+    expect(a.totalLossBps! > 1500).toBe(true)
+    expect(a).toMatchObject({ tooHigh: true, reason: 'loss_too_large' })
+  })
+
+  it('serves a total just under 15% when 15% was accepted', async () => {
+    const a = await assessPriceImpact(shaped(1100, 440, { acceptedBps: 1500 }))
+    expect(a.totalLossBps! <= 1500 && a.totalLossBps! >= 1480).toBe(true)
+    expect(a).toMatchObject({ tooHigh: false, maxBps: 1500 })
+  })
+
+  it('without the field, a Pesos total past 5% asks for a smaller amount even at a small impact', async () => {
+    const a = await assessPriceImpact(shaped(300, 300))
+    expect(a.impactBps).toBe(300)
+    expect(a).toMatchObject({ tooHigh: true, reason: 'amount_too_large', maxBps: 500 })
+  })
+
+  it('the suggested size fits the 5% total, not just the 5% impact', async () => {
+    const market = async (amountIn: bigint) => ({ amountOut: (amountIn * 3600n * E18) / 1_000_000n, source: 'mento' as const })
+    const offRate = async (amountIn: bigint) => (curvedQuote(amountIn) * 9_800n) / 10_000n
+    const a = await assessPriceImpact(curved(80, { quoteAt: offRate, amountOut: (curvedQuote(80_000_000n) * 9_800n) / 10_000n, marketAt: market, routeKey: 'est-total', chargedFeeBps: 50 }))
+    expect(a).toMatchObject({ tooHigh: true, reason: 'amount_too_large', maxBps: 500 })
+    const est = a.maxSellAmountEstimate!
+    expect(est > 0n).toBe(true)
+    const check = await assessPriceImpact(
+      curved(Number(est) / 1e6, {
+        quoteAt: offRate,
+        amountOut: (curvedQuote(est) * 9_800n) / 10_000n,
+        marketAt: market,
+        routeKey: 'est-total-check',
+        chargedFeeBps: 50,
+      }),
+    )
+    expect(check.totalLossBps! <= 500).toBe(true)
+    expect(check.tooHigh).toBe(false)
+  })
+
   it('does not widen dollar pairs', async () => {
     const a = await assessPriceImpact({
       sellToken: USDC,

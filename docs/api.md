@@ -155,7 +155,7 @@ Drop-in replacement for Valora's `getSwapQuote` cloud function. Backend POSTs to
 | `userAddress` | yes | `0x` + 40 lowercase hex | EOA used for `fromAddress` and `toAddress` upstream |
 | `slippagePercentage` | no | decimal in `[0, 100]` | defaults to `0.5` |
 | `atomicBatch` | no | `'true'` or `'false'` | defaults to `'false'`. Set to `'true'` when the wallet will run `details.batchCalls` as one atomic EIP-7702 batch. Only changes Mento quotes (see below). |
-| `acceptedImpactBps` | no | integer string `0`..`1500` | the loss in bps the user accepted after a warning. Absent = the default ceilings. Only widens Pesos/Oro (COPm, XAUt0) swaps, never dollar pairs, and is held to the total loss against a named market reference. Out of range = 400 `invalid acceptedImpactBps`. |
+| `acceptedImpactBps` | no | integer string `0`..`1500` | the loss in bps the user accepted after a warning. Absent = the default ceilings (Pesos/Oro: 5% on the total loss when it is measured, else on the impact). Only widens Pesos/Oro (COPm, XAUt0) swaps, never dollar pairs, and is held to the total loss against a named market reference. A measured total above 15% is always refused (`loss_too_large`). Out of range = 400 `invalid acceptedImpactBps`. |
 | `quoteOnly` | no | `'true'` or `'false'` | defaults to `'false'`. Set to `'true'` for planning quotes (multi-step `dollarsSpend` flows that fan out 3-5 parallel quotes for the same user); Squid skips the `transactionRequest` build, and per their team this path does NOT charge the wallet-based 10 RPS bucket. Refetch with `quoteOnly=false` (or omit it) on commit once the user picks a route; that single call IS the one that counts against the bucket. |
 
 **Success response (shape):**

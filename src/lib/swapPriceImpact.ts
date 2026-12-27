@@ -234,14 +234,19 @@ export async function assessPriceImpact(input: PriceImpactInput): Promise<PriceI
   const reference: LossReference = gap?.reference ?? 'none'
   const offMarketTooFar = offMarketBps !== null && offMarketBps > OFF_MARKET_MAX_BPS
 
-  // The accepted loss only widens the Pesos/Oro ceiling, is held to the
-  // total loss, and needs that total measured.
+  // Pesos/Oro are held to the total loss whenever it is measured; the
+  // accepted loss only widens that ceiling. Every pair stops at the 15% total.
+  const pesos = acceptsLoss(input.sellToken, input.buyToken)
   const accepted =
-    input.acceptedBps !== undefined && acceptsLoss(input.sellToken, input.buyToken)
+    input.acceptedBps !== undefined && pesos
       ? Math.min(Math.max(0, Math.floor(input.acceptedBps)), ACCEPTED_LOSS_MAX_BPS)
       : null
   const widened = accepted !== null && accepted > defaultMax && totalLossBps !== null
   const maxBps = widened ? accepted : defaultMax
+  const onTotal = pesos && totalLossBps !== null
+
+  const fitTarget = (): number =>
+    onTotal ? impactForTotal(Math.min(maxBps, ACCEPTED_LOSS_MAX_BPS), outsideImpactBps!) : maxBps
 
   let tooHigh: boolean
   let reason: RefusalReason | null = null
@@ -249,19 +254,16 @@ export async function assessPriceImpact(input: PriceImpactInput): Promise<PriceI
   if (offMarketTooFar) {
     tooHigh = true
     reason = 'loss_too_large'
-  } else if (!widened) {
-    tooHigh = impactBps > defaultMax
+  } else if (totalLossBps !== null && totalLossBps > ACCEPTED_LOSS_MAX_BPS) {
+    tooHigh = true
+    reason = 'loss_too_large'
+    maxSellAmountEstimate = await sizeUnder(input, ref, impactBps, fitTarget())
+  } else {
+    tooHigh = onTotal ? totalLossBps! > maxBps : impactBps > maxBps
     if (tooHigh) {
       reason = 'amount_too_large'
-      maxSellAmountEstimate = await sizeUnder(input, ref, impactBps, defaultMax)
+      maxSellAmountEstimate = await sizeUnder(input, ref, impactBps, fitTarget())
     }
-  } else if (impactBps <= defaultMax || totalLossBps! <= accepted) {
-    tooHigh = false
-  } else {
-    tooHigh = true
-    const overCap = totalLossBps! > ACCEPTED_LOSS_MAX_BPS
-    reason = overCap ? 'loss_too_large' : 'amount_too_large'
-    maxSellAmountEstimate = await sizeUnder(input, ref, impactBps, impactForTotal(accepted, outsideImpactBps!))
   }
 
   return { impactBps, maxBps, offMarketBps, totalLossBps, reference, tooHigh, reason, maxSellAmountEstimate }
