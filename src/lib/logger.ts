@@ -1,5 +1,5 @@
 import { pseudonymizeAddresses } from './pii'
-import { getRequestId } from './requestContext'
+import { getRequestContext } from './requestContext'
 
 type Level = 'debug' | 'info' | 'warn' | 'error'
 type LogFn = (msg: string, data?: unknown) => void
@@ -75,9 +75,12 @@ export function createLogger(namespace: string): Logger {
       level === 'warn' ? console.warn : level === 'error' ? console.error : console.log
     return ((...rawArgs: unknown[]) => {
       const args = rawArgs.map((arg) => scrubArg(arg))
-      const requestId = getRequestId()
-      if (requestId) {
-        target.call(console, tag, `[request_id=${requestId}]`, ...args)
+      const ctx = getRequestContext()
+      if (ctx?.requestId) {
+        const ids = ctx.edgeRequestId
+          ? `[request_id=${ctx.requestId} edge_request_id=${ctx.edgeRequestId}]`
+          : `[request_id=${ctx.requestId}]`
+        target.call(console, tag, ids, ...args)
       } else {
         target.call(console, tag, ...args)
       }

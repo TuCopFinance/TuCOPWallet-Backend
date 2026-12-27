@@ -1,6 +1,6 @@
 import type { Pool } from 'pg'
 import { env } from '../lib/env'
-import { fetchWithTimeout } from '../lib/http'
+import { rampFetch } from './ramp-call'
 import { createLogger } from '../lib/logger'
 
 const log = createLogger('tucopramp-limits:rates')
@@ -59,10 +59,12 @@ export async function fiatPerUsdc(currency: string, now: number = Date.now()): P
   if (!upstream || !key) return null
   try {
     const query = ccy === 'COP' ? '' : `?currency=${encodeURIComponent(ccy)}`
-    const res = await fetchWithTimeout(
+    const res = await rampFetch(
+      'rates',
       `${upstream.replace(/\/+$/, '')}/direct/rates${query}`,
       { method: 'GET', headers: { 'X-TuCOPRamp-Key': key } },
       TIMEOUT_MS,
+      { noClientIp: true },
     )
     if (!res.ok) throw new Error(`rates answered ${res.status}`)
     const body = (await res.json()) as { rate?: { value?: unknown; quote?: unknown; observed_at?: unknown } }

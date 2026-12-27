@@ -1,9 +1,9 @@
 import { Router, type Request, type Response } from 'express'
 import { env } from '../lib/env'
 import { markCaptured, setErrorTags } from '../lib/errorReporting'
-import { fetchWithTimeout } from '../lib/http'
 import { sendError } from '../lib/httpError'
 import { resolveParty } from './party'
+import { rampFetch } from './ramp-call'
 import { reportLimitsFailure } from './report'
 
 export const DIRECT_OP_LIMITS_PATH = '/api/tucopramp/direct-op-limits'
@@ -84,10 +84,12 @@ router.get(DIRECT_OP_LIMITS_PATH, async (req: Request, res: Response) => {
     if (cached && cached.expiresAt > now) return res.json(cached.value)
     if (party.kind === 'no_party') return sendError(res, 409, 'party_required')
 
-    const up = await fetchWithTimeout(
+    const up = await rampFetch(
+      'direct_op_limits',
       `${upstream.replace(/\/+$/, '')}/direct/limits`,
       { method: 'GET', headers: { 'X-TuCOPRamp-Key': consumerKey, 'X-TuCOPRamp-Party-Session': session } },
       TIMEOUT_MS,
+      { primary: true },
     )
     if (up.status === 401) return sendError(res, 401, 'party_session_invalid')
     if (!up.ok) throw new Error(`direct/limits answered ${up.status}`)

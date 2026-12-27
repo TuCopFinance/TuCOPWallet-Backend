@@ -241,6 +241,13 @@ export async function refreshRelayBalanceMetric(): Promise<void> {
 // TuCOPRamp answers that concern the relay as a whole. Labels: signal
 // (service_paused | client_ip_missing | api_key_suspended |
 // integrator_limit_exceeded | client_ip_required).
+export const tucoprampBackendCallsTotal = new Counter({
+  name: 'tucopramp_backend_calls_total',
+  help: 'Calls this backend makes to TuCOPRamp outside the proxy, by caller',
+  labelNames: ['caller', 'sent_ip', 'status_class'],
+  registers: [metricsRegistry],
+})
+
 export const tucoprampUpstreamSignalsTotal = new Counter({
   name: 'tucopramp_upstream_signals_total',
   help: 'TuCOPRamp answers that concern the whole relay, by signal',

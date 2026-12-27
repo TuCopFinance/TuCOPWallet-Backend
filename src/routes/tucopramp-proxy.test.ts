@@ -674,17 +674,28 @@ describe("platform routes outside /direct", () => {
 });
 
 describe("P2P wallet signature headers", () => {
-  it("forwards the nonce and the request id untouched", async () => {
-    await request(app)
+  it("forwards the nonce, and our request id when it is a UUID", async () => {
+    const walletId = "2c4e6a8b-0d1f-4a3b-9c5d-7e9f1a2b3c4d";
+    const res = await request(app)
       .get("/api/tucopramp/p2p/orders")
       .set("X-Wallet-Address", "0x81dcf9160237d0ef0d4db27cfb2ea9743547f882")
       .set("X-Wallet-Timestamp", "1735689600")
       .set("X-Wallet-Nonce", "b3f1c2d4e5a60718293a4b5c6d7e8f90")
       .set("X-Wallet-Signature", "0xsig")
-      .set("X-Request-Id", "req_wallet_1");
+      .set("X-Request-Id", walletId);
     const h = captured[0]!.init.headers!;
     expect(h.get("X-Wallet-Nonce")).toBe("b3f1c2d4e5a60718293a4b5c6d7e8f90");
-    expect(h.get("X-Request-Id")).toBe("req_wallet_1");
+    expect(h.get("X-Request-Id")).toBe(walletId);
+    expect(res.headers["x-request-id"]).toBe(walletId);
+  });
+
+  it("sends a fresh UUID when our request id is not a UUID", async () => {
+    await request(app)
+      .get("/api/tucopramp/p2p/orders")
+      .set("X-Wallet-Address", "0x81dcf9160237d0ef0d4db27cfb2ea9743547f882")
+      .set("X-Request-Id", "req_wallet_1");
+    const sent = captured[0]!.init.headers!.get("X-Request-Id");
+    expect(sent).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 
   it("forwards X-Wallet-Content-Sha256 on the proof upload", async () => {
