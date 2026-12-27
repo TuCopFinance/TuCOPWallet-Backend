@@ -32,14 +32,17 @@ import {
   approxUsd,
   assessPriceImpact,
   formatImpactPercent,
+  assessMeasuredLoss,
   lossAgainstMarket,
   isSquidPriceImpactRefusal,
   maxImpactBps,
+  OFF_MARKET_MAX_BPS,
   type LossReference,
+  type MarketLoss,
   type PriceImpactAssessment,
   type RefusalReason,
 } from '../lib/swapPriceImpact'
-import { marketQuote } from '../lib/swapMarketAnchor'
+import { isPesosDollarPair, marketReference, officialGapBps } from '../lib/swapPesosReference'
 import { mentoCopmState } from '../lib/mentoMarket'
 import {
   buildMixedSwapCalldata,
@@ -175,6 +178,8 @@ class SwapTargetNotAllowedError extends Error {
 
 // Thrown when a pinned quote skips Squid; not an upstream failure.
 class SquidSkippedError extends Error {}
+// Squid priced the swap, but at a loss over the ceiling that applies.
+class SquidLossTooHighError extends Error {}
 
 const METRIC_ROUTE: Readonly<Record<SwapProvider, string>> = {
   squid: 'squid',
@@ -1033,12 +1038,16 @@ function minAfter(amountOut: bigint, feeBps: number, slippagePercentage: number)
   return (amountOut * (10000n - fee) * (10000n - slip)) / 100_000_000n
 }
 
-// Cost of a Squid quote, shown to the user as cost_bps. Kept apart from
-// total_loss_bps, which clients refuse quotes on.
+// Cost of a Squid quote, shown to the user as cost_bps. It is also its
+// total_loss_bps when the price it is measured against could be checked.
 const squidLoss = new WeakMap<object, { totalLossBps: number; reference: LossReference }>()
 
 // Longest a ready Squid quote waits for the figure above.
 const COST_WAIT_MS = 1_000
+// The same when the loss may decide: the user accepted one, or the impact
+// Squid reports is already close to the 5% ceiling.
+const DECIDING_WAIT_MS = 4_000
+const DECIDING_IMPACT_BPS = 300
 
 async function within<T>(ms: number, work: Promise<T | null>): Promise<T | null> {
   let timer: NodeJS.Timeout | undefined
@@ -1052,12 +1061,50 @@ async function within<T>(ms: number, work: Promise<T | null>): Promise<T | null>
   }
 }
 
+function noteServedImpact(payload: unknown, impact: PriceImpactAssessment): void {
+  const tx = (payload as { unvalidatedSwapTransaction?: unknown } | null)?.unvalidatedSwapTransaction
+  if (tx && typeof tx === 'object') servedImpact.set(tx, impact)
+}
+
 function noteSquidLoss(
   payload: unknown,
   loss: { totalLossBps: number; reference: LossReference },
 ): void {
   const tx = (payload as { unvalidatedSwapTransaction?: unknown } | null)?.unvalidatedSwapTransaction
   if (tx && typeof tx === 'object') squidLoss.set(tx, loss)
+}
+
+// The loss of a Squid quote, held to the ceilings the other providers have.
+// Only for COPm against a dollar token, and only when the small-amount price
+// comes from Mento, or from Squid itself and sits within the official rate's
+// band. null when it can't be held to one.
+async function assessSquidLoss(input: {
+  sellToken: string
+  buyToken: string
+  loss: MarketLoss
+  impactBps: number | null
+  acceptedBps?: number
+}): Promise<PriceImpactAssessment | null> {
+  const { sellToken, buyToken, loss } = input
+  if (!isPesosDollarPair(sellToken, buyToken)) return null
+  const ownPrice = loss.reference === 'squid'
+  if (!ownPrice && loss.reference !== 'mento' && loss.reference !== 'squid_reverse') return null
+  const gapBps = ownPrice ? await officialGapBps(sellToken, buyToken, loss.smallIn, loss.smallOut) : null
+  if (ownPrice && gapBps === null) return null
+  if (gapBps !== null && gapBps > OFF_MARKET_MAX_BPS) {
+    log.warn(
+      JSON.stringify({ event: 'squid_reference_off_market', pair: pairLabel(sellToken, buyToken), gapBps }),
+    )
+    return null
+  }
+  return assessMeasuredLoss({
+    // Squid may leave the impact out; it is never above the total.
+    impactBps: input.impactBps ?? loss.totalLossBps,
+    totalLossBps: loss.totalLossBps,
+    offMarketBps: gapBps,
+    reference: ownPrice ? 'squid_small' : loss.reference,
+    acceptedBps: input.acceptedBps,
+  })
 }
 
 // details.price_impact on a served chain quote. A value that could not be
@@ -1119,6 +1166,19 @@ function setEstimatedImpact(payload: unknown, impact: PriceImpactAssessment | nu
     target.estimatedPriceImpact = formatImpactPercent(impact?.impactBps ?? null)
     if (impact) servedImpact.set(tx, impact)
   }
+}
+
+async function isDelegatedWallet(address: string): Promise<boolean> {
+  try {
+    return await isEip7702Delegated(address as `0x${string}`)
+  } catch (err) {
+    log.warn('7702 delegation read failed:', err instanceof Error ? err.message : err)
+    return false
+  }
+}
+
+function withoutTotal(a: PriceImpactAssessment | null): PriceImpactAssessment | null {
+  return a && { ...a, totalLossBps: null, reference: 'none' }
 }
 
 async function runQuote(
@@ -1237,6 +1297,7 @@ async function runQuote(
     provider: SwapProvider,
     a: PriceImpactAssessment | null,
     amountOut?: bigint,
+    guaranteed?: bigint | null,
   ): boolean => {
     if (!a?.tooHigh || a.impactBps === null) return false
     if (!impactRejections.some((r) => r.provider === provider)) {
@@ -1249,7 +1310,8 @@ async function runQuote(
         reference: a.reference ?? 'none',
         reason: a.reason ?? 'amount_too_large',
         guaranteedBuyAmount:
-          amountOut === undefined ? null : minAfter(amountOut, impactFeeBps, input.slippagePercentage),
+          guaranteed ??
+          (amountOut === undefined ? null : minAfter(amountOut, impactFeeBps, input.slippagePercentage)),
         maxSellAmountEstimate: a.maxSellAmountEstimate,
       })
       log.warn(
@@ -1268,7 +1330,7 @@ async function runQuote(
     return true
   }
   const marketAt =
-    opts.marketAt ?? ((amountIn: bigint) => marketQuote(input.sellToken, input.buyToken, amountIn))
+    opts.marketAt ?? ((amountIn: bigint) => marketReference(input.sellToken, input.buyToken, amountIn))
   const acceptedBps = input.acceptedImpactBps
   let providerFailed = false
   let v4Assessment: Promise<PriceImpactAssessment> | null = null
@@ -1369,8 +1431,32 @@ async function runQuote(
       : shapeResponse(upstream, input, collectFees)
     if (shouldRouteUniswap) setEstimatedImpact(providerPayload, v4Impact)
     else if (squidPriced && marketLoss) {
-      const lossOf = await within(COST_WAIT_MS, marketLoss)
-      if (lossOf) noteSquidLoss(providerPayload, lossOf(BigInt(squidToAmount)))
+      const reported = Number(upstream.route?.estimate?.aggregatePriceImpact ?? NaN)
+      const impactBps = Number.isFinite(reported) ? Math.round(reported * 100) : null
+      const deciding =
+        isPesosDollarPair(input.sellToken, input.buyToken) &&
+        (acceptedBps !== undefined || impactBps === null || impactBps >= DECIDING_IMPACT_BPS)
+      const lossOf = await within(deciding ? DECIDING_WAIT_MS : COST_WAIT_MS, marketLoss)
+      if (lossOf) {
+        const loss = lossOf(BigInt(squidToAmount))
+        noteSquidLoss(providerPayload, loss)
+        // The two-step quote holds the total of both steps itself.
+        const held = opts.marketAt
+          ? null
+          : await assessSquidLoss({
+              sellToken: input.sellToken,
+              buyToken: input.buyToken,
+              loss,
+              impactBps,
+              acceptedBps,
+            })
+        if (held) {
+          const min = upstream.route?.estimate?.toAmountMin
+          const guaranteed = typeof min === 'string' && /^\d+$/.test(min) ? BigInt(min) : null
+          if (noteImpact('squid', held, undefined, guaranteed)) throw new SquidLossTooHighError()
+          noteServedImpact(providerPayload, held)
+        }
+      }
     }
 
     let payload = providerPayload
@@ -1495,8 +1581,8 @@ async function runQuote(
     if (err instanceof SwapTargetNotAllowedError) {
       reportTargetNotAllowed(err.provider)
       providerFailed = true
-    } else if (err instanceof SquidSkippedError) {
-      // pinned to another provider
+    } else if (err instanceof SquidSkippedError || err instanceof SquidLossTooHighError) {
+      // pinned to another provider, or refused above for its loss
     } else {
       if (err instanceof SquidUpstreamError && isSquidPriceImpactRefusal(err.status, err.message)) {
         impactRejections.push({
@@ -1667,6 +1753,9 @@ async function runQuote(
       if (!providersTried.includes('uniswap-v4')) providersTried.push('uniswap-v4')
       try {
         const mixedQuote = await getMixedQuote(mixedRoute, BigInt(input.sellAmount))
+        // Only a 7702 wallet can sign this route. For the rest a refusal says
+        // how much fits, with no loss to accept and no output.
+        const canSign = mixedQuote !== null && (await isDelegatedWallet(input.userAddress))
         const mixedImpact = mixedQuote
           ? await assessPriceImpact({
               sellToken: input.sellToken,
@@ -1676,12 +1765,17 @@ async function runQuote(
               routeKey: `uniswap-v4-v3:${input.sellToken.toLowerCase()}>${input.buyToken.toLowerCase()}`,
               quoteAt: async (amountIn) => (await getMixedQuote(mixedRoute, amountIn))?.amountOut ?? null,
               marketAt,
-              acceptedBps,
+              acceptedBps: canSign ? acceptedBps : undefined,
               feeBps: impactFeeBps,
               chargedFeeBps,
             })
           : null
-        const mixedPayload = mixedQuote && !noteImpact('uniswap-v4', mixedImpact, mixedQuote.amountOut)
+        const mixedPayload = mixedQuote &&
+          !noteImpact(
+            'uniswap-v4',
+            canSign ? mixedImpact : withoutTotal(mixedImpact),
+            canSign ? mixedQuote.amountOut : undefined,
+          )
           ? await shapeMixedResponse({
               route: mixedRoute,
               quote: mixedQuote,

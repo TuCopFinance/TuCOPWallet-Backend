@@ -2,12 +2,11 @@ import { createHmac, timingSafeEqual } from 'crypto'
 import { z } from 'zod'
 import { firstZodIssueAsError, zBoolString } from '../routes/schemas/common'
 import { createLogger } from './logger'
-import { copUsdRate } from './mentoMarket'
 import { swapQuoteRouteTotal } from './metrics'
+import { pesosMarket, type PesosSource } from './swapPesosReference'
 import { marketQuote } from './swapMarketAnchor'
 import {
   ACCEPTED_LOSS_MAX_BPS,
-  OFF_MARKET_MAX_BPS,
   PESOS_ORO_MAX_IMPACT_BPS,
   type MarketAnswer,
 } from './swapPriceImpact'
@@ -48,8 +47,6 @@ export interface TwoStepDeps {
   chainEnabled: boolean
   runQuote: (query: Record<string, string>, opts?: TwoStepQuoteOptions) => Promise<TwoStepOutcome>
 }
-
-type PesosReference = 'mento' | 'squid' | 'squid_reverse'
 
 // amountOut / amountIn, both in base units.
 interface Rate {
@@ -142,29 +139,14 @@ interface QuoteBody {
   details?: Record<string, unknown>
 }
 
-// COPm per USDT. Squid can refuse USDT -> COPm at any size and still quote
-// COPm -> USDT. That rate inverted includes the seller's own costs, so it
-// can only overstate the loss, never hide it. It may read the same pool the
-// swap uses, so the official rate checks that the pool has not drifted away.
+// COPm per USDT.
 async function pesosRate(): Promise<
-  { rate: Rate; reference: PesosReference } | 'off_market' | null
+  { rate: Rate; reference: PesosSource } | 'off_market' | null
 > {
-  const direct = await marketQuote(USDT, COPM, SMALL_AMOUNT[USDT]!)
-  if (direct) {
-    return { rate: { amountIn: SMALL_AMOUNT[USDT]!, amountOut: direct.amountOut }, reference: direct.source }
-  }
-  const [reverse, official] = await Promise.all([
-    marketQuote(COPM, USDT, SMALL_AMOUNT[COPM]!),
-    copUsdRate(),
-  ])
-  if (reverse?.source !== 'squid' || !official) return null
-  const rate = { amountIn: reverse.netAmountOut, amountOut: SMALL_AMOUNT[COPM]! }
-  const expected =
-    (rate.amountIn * 10n ** 12n * official.denominator) / official.numerator
-  if (expected <= 0n) return null
-  const gap = rate.amountOut > expected ? rate.amountOut - expected : expected - rate.amountOut
-  if (gap * 10_000n > expected * BigInt(OFF_MARKET_MAX_BPS)) return 'off_market'
-  return { rate, reference: 'squid_reverse' }
+  const amountIn = SMALL_AMOUNT[USDT]!
+  const quote = await pesosMarket(USDT, amountIn)
+  if (quote === null || quote === 'off_market') return quote
+  return { rate: { amountIn, amountOut: quote.amountOut }, reference: quote.source }
 }
 
 async function dollarsRate(sellToken: string): Promise<Rate | null> {
@@ -187,7 +169,7 @@ interface TotalImpact {
   total_loss_bps: number
   // What is left of the total once size impact and our fee are taken out.
   off_market_bps: number | null
-  reference: PesosReference
+  reference: PesosSource
   guaranteed_buy_amount: string | null
   provider: string | null
 }
@@ -207,7 +189,7 @@ function totalImpact(input: {
   secondLoss: StepLoss
   secondImpactBps: number | null
   secondFeeBps: number
-  reference: PesosReference
+  reference: PesosSource
   guaranteedBuyAmount: unknown
   provider: unknown
 }): TotalImpact {
