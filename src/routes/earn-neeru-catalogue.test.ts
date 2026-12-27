@@ -61,7 +61,7 @@ const CAT_SECS: readonly bigint[] = [
 
 const MIN_AMOUNT = 50n * 10n ** 18n
 
-function buildFakeRpc(): NeeruIndexerRpcClient {
+function buildFakeRpc(opts: { readC?: bigint } = {}): NeeruIndexerRpcClient {
   const rpc: NeeruIndexerRpcClient = {
     getBlockNumber: async () => 1n,
     getBlock: async () => ({ number: 1n, timestamp: 0n }),
@@ -89,6 +89,9 @@ function buildFakeRpc(): NeeruIndexerRpcClient {
       }
       if (params.functionName === process.env.NEERU_FN_G) {
         return MIN_AMOUNT
+      }
+      if (params.functionName === process.env.NEERU_FN_C && opts.readC !== undefined) {
+        return opts.readC
       }
       throw new Error(`readContract: unexpected ${params.functionName}`)
     }) as never,
@@ -174,6 +177,46 @@ describe('GET /api/earn/neeru/catalogue', () => {
     const res = await request(app).get('/api/earn/neeru/catalogue')
     expect(res.status).toBe(503)
     expect(res.body.error).toBe('neeru not configured')
+  })
+
+  it('adds penaltyBps and freeWindowSecs to every category when both are known', async () => {
+    const { router, setRpc } = loadFreshRouter({
+      NEERU_CONTRACT_ADDRESS: CONTRACT,
+      NEERU_DEPOSIT_TOKEN_ADDRESS: DEPOSIT_TOKEN,
+      NEERU_FREE_WINDOW_SECS: '3600',
+    })
+    setRpc(buildFakeRpc({ readC: 250n }))
+    const app = express()
+    app.use(router)
+
+    const res = await request(app).get('/api/earn/neeru/catalogue')
+    expect(res.status).toBe(200)
+    for (const c of res.body.data.categories) {
+      expect(c.penaltyBps).toBe(250)
+      expect(c.freeWindowSecs).toBe(3600)
+    }
+  })
+
+  it('leaves the fields out when the read fails, is out of range or the window is unset', async () => {
+    for (const readC of [undefined, 20_000n]) {
+      _resetHooksApiNeeruCacheForTests()
+      const { router, setRpc } = loadFreshRouter({
+        NEERU_CONTRACT_ADDRESS: CONTRACT,
+        NEERU_DEPOSIT_TOKEN_ADDRESS: DEPOSIT_TOKEN,
+        NEERU_FREE_WINDOW_SECS: undefined,
+      })
+      setRpc(buildFakeRpc({ readC }))
+      const app = express()
+      app.use(router)
+
+      const res = await request(app).get('/api/earn/neeru/catalogue')
+      expect(res.status).toBe(200)
+      for (const c of res.body.data.categories) {
+        expect(c).not.toHaveProperty('penaltyBps')
+        expect(c).not.toHaveProperty('freeWindowSecs')
+        expect(c.minAmount).toBe(MIN_AMOUNT.toString())
+      }
+    }
   })
 
   it('502 on RPC failure', async () => {
