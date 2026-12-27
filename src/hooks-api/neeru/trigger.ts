@@ -10,7 +10,7 @@
 
 import { encodeFunctionData } from 'viem'
 import type { Pool } from 'pg'
-import { CONTRACT_ADDRESS, READ_ABI } from '../../neeru-indexer/abi'
+import { CONTRACT_ADDRESS, FN, READ_ABI } from '../../neeru-indexer/abi'
 import type {
   NeeruCallOutcome,
   NeeruIndexerRpcClient,
@@ -40,7 +40,6 @@ const TOKEN_INFO_TTL_MS = 30_000
 // resolution and cannot afford a preflight RPC just for validation.
 const CATEGORY_ID_MAX = 31
 const POSITION_ID_RE = /^\d+$/
-const MIN_FN = 'minDeposit' as const
 
 // Selector -> reason mapping used when a simulation-first close call
 // reverts. Selectors are 4-byte hex (bytecode-recoverable). Reasons are
@@ -210,7 +209,7 @@ export async function readMinAmount(rpc: NeeruIndexerRpcClient): Promise<bigint>
   const raw = await rpc.readContract({
     address: CONTRACT_ADDRESS,
     abi: HOOKS_READ_ABI,
-    functionName: MIN_FN,
+    functionName: FN.g,
     args: [] as const,
   })
   return BigInt(raw as bigint | number | string)
@@ -246,19 +245,19 @@ export async function buildDepositTxs(
     {
       address: CONTRACT_ADDRESS,
       abi: HOOKS_READ_ABI as unknown as readonly unknown[],
-      functionName: 'depositsPaused',
+      functionName: FN.d,
       args: [] as const,
     },
     {
       address: CONTRACT_ADDRESS,
       abi: HOOKS_READ_ABI as unknown as readonly unknown[],
-      functionName: 'globalTvl',
+      functionName: FN.e,
       args: [] as const,
     },
     {
       address: CONTRACT_ADDRESS,
       abi: HOOKS_READ_ABI as unknown as readonly unknown[],
-      functionName: 'globalCap',
+      functionName: FN.f,
       args: [] as const,
     },
     {
@@ -270,7 +269,7 @@ export async function buildDepositTxs(
     {
       address: CONTRACT_ADDRESS,
       abi: HOOKS_READ_ABI as unknown as readonly unknown[],
-      functionName: MIN_FN,
+      functionName: FN.g,
       args: [] as const,
     },
     {
@@ -288,14 +287,14 @@ export async function buildDepositTxs(
     allowFailure: false,
   })) as unknown as readonly unknown[]
 
-  const depositsPaused = Boolean(results[0])
-  if (depositsPaused) {
+  const halted = Boolean(results[0])
+  if (halted) {
     throw new Error('DEPOSITS_PAUSED')
   }
 
-  const globalTvl = BigInt(results[1] as bigint | number | string)
-  const globalCap = BigInt(results[2] as bigint | number | string)
-  if (globalTvl + amountWei > globalCap) {
+  const used = BigInt(results[1] as bigint | number | string)
+  const ceiling = BigInt(results[2] as bigint | number | string)
+  if (used + amountWei > ceiling) {
     throw new Error('GLOBAL_CAP_EXCEEDED')
   }
 
@@ -310,10 +309,10 @@ export async function buildDepositTxs(
     throw new Error('RATE_NOT_SET')
   }
 
-  const minDeposit = BigInt(results[4] as bigint | number | string)
-  if (amountWei < minDeposit) {
+  const floor = BigInt(results[4] as bigint | number | string)
+  if (amountWei < floor) {
     throw new TriggerUserError('AMOUNT_BELOW_MIN', {
-      minAmount: minDeposit.toString(),
+      minAmount: floor.toString(),
       decimals,
     })
   }
@@ -337,7 +336,7 @@ export async function buildDepositTxs(
 
   const depositData = encodeFunctionData({
     abi: HOOKS_WRITE_ABI,
-    functionName: 'deposit',
+    functionName: FN.i,
     args: [amountWei, categoryId],
   })
   out.push(
@@ -405,7 +404,7 @@ async function preflightWithdraw(
   const tuple = (await rpc.readContract({
     address: CONTRACT_ADDRESS,
     abi: READ_ABI,
-    functionName: 'positions',
+    functionName: FN.a,
     args: [positionIdBn],
   })) as readonly unknown[]
 
@@ -426,15 +425,15 @@ async function preflightWithdraw(
 // preflight + calldata computation is the same; the differentiators are
 // which selector the tx targets and whether we want the fallback bundled.
 
-function encodeClosePosition(positionIdBn: bigint): `0x${string}` {
+function encodeWriteJ(positionIdBn: bigint): `0x${string}` {
   return encodeFunctionData({
     abi: HOOKS_WRITE_ABI,
-    functionName: 'closePosition',
+    functionName: FN.j,
     args: [positionIdBn],
   })
 }
 
-function encodeClosePositionPrincipalOnly(positionIdBn: bigint): `0x${string}` {
+function encodeWriteK(positionIdBn: bigint): `0x${string}` {
   return encodeFunctionData({
     abi: HOOKS_WRITE_ABI,
     functionName: 'closePositionPrincipalOnly',
@@ -469,7 +468,7 @@ export async function buildWithdrawTxs(
 ): Promise<WithdrawBuildResult> {
   const { positionIdBn } = await preflightWithdraw(args)
   const from = lowerAddress(args.address)
-  const withdrawData = encodeClosePosition(positionIdBn)
+  const withdrawData = encodeWriteJ(positionIdBn)
 
   const simulation = await simulateWithdrawCall(args.rpc, from, withdrawData)
   if (!simulation) {
@@ -486,7 +485,7 @@ export async function buildWithdrawTxs(
     simulationRevert: simulation,
   }
   if (simulation.reason === 'INTEREST_POOL_LOW') {
-    const fallbackData = encodeClosePositionPrincipalOnly(positionIdBn)
+    const fallbackData = encodeWriteK(positionIdBn)
     dataProps.fallback = {
       shortcutId: 'withdraw-amount-only',
       transactions: [withdrawAmountOnlyTx(fallbackData)],
@@ -500,7 +499,7 @@ export async function buildWithdrawAmountOnlyTxs(
 ): Promise<WithdrawBuildResult> {
   const { positionIdBn } = await preflightWithdraw(args)
   const from = lowerAddress(args.address)
-  const data = encodeClosePositionPrincipalOnly(positionIdBn)
+  const data = encodeWriteK(positionIdBn)
 
   // Same simulation on the amount-only path. There is no further fallback
   // (this IS the fallback); a revert here is terminal and surfaces to the

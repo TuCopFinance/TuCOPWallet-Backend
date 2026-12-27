@@ -1,4 +1,5 @@
 import type { NeeruIndexerRpcClient } from '../../neeru-indexer/rpc'
+import { FN } from '../../neeru-indexer/abi'
 import {
   _resetHooksApiNeeruDetailCacheForTests,
   getNeeruPositionDetail,
@@ -54,7 +55,7 @@ function buildFakeRpc(opts: FakeRpcOpts = {}): {
     }) => {
       callsLog.push({ contracts: args.contracts })
       return args.contracts.map((call) => {
-        if (call.functionName === 'previewAccruedInterest') {
+        if (call.functionName === FN.b) {
           const id = (call.args[0] as bigint).toString()
           if (failAccrued.has(id)) {
             return { status: 'failure', error: new Error('rpc fail') }
@@ -73,7 +74,7 @@ function buildFakeRpc(opts: FakeRpcOpts = {}): {
             result: [0n, lock, 0n, 0n] as readonly bigint[],
           }
         }
-        if (call.functionName === 'positions') {
+        if (call.functionName === FN.a) {
           const id = (call.args[0] as bigint).toString()
           if (failPositions.has(id)) {
             return { status: 'failure', error: new Error('rpc fail') }
@@ -95,7 +96,7 @@ function buildFakeRpc(opts: FakeRpcOpts = {}): {
             ] as readonly unknown[],
           }
         }
-        if (call.functionName === 'earlyClaimPenaltyBps') {
+        if (call.functionName === FN.c) {
           return { status: 'success', result: penaltyBps }
         }
         if (call.functionName === 'decimals') {
@@ -465,7 +466,7 @@ describe('getNeeruPositionDetail', () => {
     expect(p.currentPayoutIfClosed.total).toBe('500')
   })
 
-  it('caches earlyClaimPenaltyBps and per-category reads across calls within TTL', async () => {
+  it('caches the penalty and per-category reads across calls within TTL', async () => {
     const { rpc, callsLog } = buildFakeRpc({
       penaltyBps: 2000n,
       secsByCategory: new Map([[1, BigInt(7 * 86_400)]]),

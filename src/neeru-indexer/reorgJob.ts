@@ -1,7 +1,7 @@
 import type { Pool } from 'pg'
 import { ZERO_ADDRESS } from '../lib/env'
 import { createLogger } from '../lib/logger'
-import { CONTRACT_ADDRESS, READ_ABI } from './abi'
+import { CONTRACT_ADDRESS, FN, READ_ABI } from './abi'
 import type { NeeruIndexerRpcClient } from './rpc'
 import { hashWalletAddress } from '../lib/pii'
 
@@ -55,7 +55,7 @@ export async function runReorgReconciliation(
     const contracts = slice.map((row) => ({
       address: CONTRACT_ADDRESS,
       abi: READ_ABI,
-      functionName: 'positions' as const,
+      functionName: FN.a,
       args: [BigInt(row.position_id)] as const,
     }))
 
@@ -165,7 +165,7 @@ async function retryPositionsRead(
     const raw = (await rpc.readContract({
       address: CONTRACT_ADDRESS,
       abi: READ_ABI,
-      functionName: 'positions',
+      functionName: FN.a,
       args: [positionId] as unknown as readonly [bigint],
     })) as readonly unknown[]
     const owner = raw[0]
