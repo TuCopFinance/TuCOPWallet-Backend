@@ -26,6 +26,17 @@ export function describeError(err: unknown): string {
   return (err as { constructor?: { name?: unknown } }).constructor?.name?.toString() || 'unknown'
 }
 
+// Sentry gets the error class or database code only: a raw message can carry
+// values from the event or the query.
+export function reportSanitized(
+  event: string,
+  err: unknown,
+  tags: Record<string, string> = {},
+  extra?: Record<string, unknown>,
+): void {
+  Sentry.captureMessage(event, { level: 'error', tags: { event, error: describeError(err), ...tags }, extra })
+}
+
 // Best effort: a failure here is logged and reported, never thrown, because
 // the event has already been acknowledged.
 export async function recordDeadLetter(

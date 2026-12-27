@@ -141,10 +141,15 @@ suite('pay sweep', () => {
   it('applies missed notices for our pay operations only, and keeps the cursor', async () => {
     await addPay('pay_a', 'awaiting_funds', HOUR)
     await addPay('pay_b', 'creating', HOUR)
+    await pool.query(
+      `INSERT INTO ramp_client_operations (operation_id, client_key, service, amount_units, status, status_at, created_at)
+       VALUES ('wd_x', 'party:p1', 'withdraw', 1, 'pending', $1, $1)`,
+      [new Date(NOW.getTime() - HOUR)],
+    )
     await pool.query(`INSERT INTO tucopramp_direct_webhook_events (event_id, type) VALUES ('evt_seen', 'operation.updated')`)
     const feed = feedOf([
       opUpdated(1, 'evt_old', 'pay_a', 'completed', NOW.getTime() - 49 * HOUR),
-      opUpdated(2, 'evt_other', 'pay_unknown', 'canceled'),
+      opUpdated(2, 'evt_other', 'wd_x', 'canceled'),
       { id: 'evt_dep', seq: 3, type: 'deposit.received', timestamp: NOW.toISOString(), data: {} },
       opUpdated(4, 'evt_a', 'pay_a', 'canceled'),
       opUpdated(5, 'evt_seen', 'pay_b', 'canceled'),
@@ -156,12 +161,14 @@ suite('pay sweep', () => {
       too_old: 1,
       not_ours: 2,
       applied: 1,
+      parked: 0,
       duplicates: 1,
       failed: 0,
       stuck_after: 1,
     })
     expect(await statusOf('pay_a')).toBe('canceled')
     expect(await statusOf('pay_b')).toBe('creating')
+    expect(await statusOf('wd_x')).toBe('pending')
     expect(await receipts('evt_a')).toBe(1)
     expect(await receipts('evt_old')).toBe(0)
     expect(await cursor()).toBe(5)
@@ -173,6 +180,22 @@ suite('pay sweep', () => {
     expect(second.applied).toBe(1)
     expect(await statusOf('pay_b')).toBe('canceled')
     expect(await cursor()).toBe(6)
+  })
+
+  it('parks a notice for an operation we still hold under our pending id', async () => {
+    await addPay('pay_a', 'awaiting_funds', HOUR)
+    await addPay('pending:00000000-0000-4000-8000-000000000001', 'creating', HOUR)
+    const feed = feedOf([opUpdated(1, 'evt_up', 'op_upstream_1', 'canceled')])
+    const report = await sweepPayOperations(pool, feed.fetch, NOW)
+    expect(report).toMatchObject({ parked: 1, applied: 0, not_ours: 0 })
+    expect(await receipts('evt_up')).toBe(1)
+    const { rows } = await pool.query<{ status: string }>(
+      `SELECT status FROM ramp_client_pending_statuses WHERE operation_id = 'op_upstream_1'`,
+    )
+    expect(rows.map((r) => r.status)).toEqual(['canceled'])
+
+    const again = await sweepPayOperations(pool, feedOf([opUpdated(1, 'evt_up', 'op_upstream_1', 'canceled')]).fetch, NOW)
+    expect(again.duplicates + again.events_read).toBe(0)
   })
 
   it('never overwrites a newer status with an older notice', async () => {
@@ -217,6 +240,12 @@ suite('pay sweep', () => {
     expect(await cursor()).toBe(1)
     const { rowCount } = await pool.query(`SELECT 1 FROM tucopramp_webhook_dead_letters WHERE event_id = 'evt_a'`)
     expect(rowCount).toBe(1)
+    expect(mockCaptureException).not.toHaveBeenCalled()
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'tucopramp_pay_sweep_failed',
+      expect.objectContaining({ tags: expect.objectContaining({ error: 'Error', transient: 'false' }) }),
+    )
+    expect(JSON.stringify(mockCaptureMessage.mock.calls)).not.toContain('boom')
   })
 
   it('two processes never sweep at once', async () => {

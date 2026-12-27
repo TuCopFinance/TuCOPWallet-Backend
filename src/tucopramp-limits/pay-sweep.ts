@@ -6,7 +6,7 @@ import type { Pool, PoolClient } from 'pg'
 import { isTransientDbError } from '../lib/db-errors'
 import { createLogger } from '../lib/logger'
 import { Sentry } from '../lib/sentry'
-import { describeError, recordDeadLetter } from './dead-letters'
+import { describeError, recordDeadLetter, reportSanitized } from './dead-letters'
 import { date, str, type Data } from './direct-accounting'
 import { checkout, updateOperationStatus, withTransaction } from './engine'
 import { eventFeed } from './feed'
@@ -34,6 +34,7 @@ export interface PaySweepReport {
   too_old: number
   not_ours: number
   applied: number
+  parked: number
   duplicates: number
   failed: number
   stopped_early: boolean
@@ -49,6 +50,7 @@ function emptyReport(): PaySweepReport {
     too_old: 0,
     not_ours: 0,
     applied: 0,
+    parked: 0,
     duplicates: 0,
     failed: 0,
     stopped_early: false,
@@ -83,12 +85,15 @@ async function saveCursor(db: Pick<Pool, 'query'>, seq: number): Promise<void> {
   )
 }
 
-async function isOurPay(db: Pick<Pool, 'query'>, operationId: string): Promise<boolean> {
-  const { rowCount } = await db.query(
-    `SELECT 1 FROM ramp_client_operations WHERE operation_id = $1 AND service = 'pay'`,
+// 'unknown' covers a pay operation whose row still holds our pending id: the
+// status is parked, as the webhook does, and applied when the id is confirmed.
+async function operationKind(db: Pick<Pool, 'query'>, operationId: string): Promise<'pay' | 'other' | 'unknown'> {
+  const { rows } = await db.query<{ service: string }>(
+    'SELECT service FROM ramp_client_operations WHERE operation_id = $1',
     [operationId],
   )
-  return (rowCount ?? 0) > 0
+  if (!rows[0]) return 'unknown'
+  return rows[0].service === 'pay' ? 'pay' : 'other'
 }
 
 // Same receipt as the webhook, in the same transaction as the status and the
@@ -126,6 +131,7 @@ export async function sweepPayOperations(db: Db, fetchPage: FetchPage, now: Date
     let last = after
     for (const event of page.data) {
       if (!Number.isSafeInteger(event.seq) || event.seq <= last) continue
+      let kind: 'pay' | 'other' | 'unknown' = 'other'
       report.events_read += 1
       const ts = Date.parse(event.timestamp)
       const operationId =
@@ -135,21 +141,22 @@ export async function sweepPayOperations(db: Db, fetchPage: FetchPage, now: Date
           : null
       if (Number.isNaN(ts) || ts < oldest) {
         report.too_old += 1
-      } else if (!operationId || !(await isOurPay(db, operationId))) {
+      } else if (!operationId || (kind = await operationKind(db, operationId)) === 'other') {
         report.not_ours += 1
       } else {
         try {
           const inserted = await withTransaction(db, (tx) => applyEvent(tx, event, operationId))
-          if (inserted) report.applied += 1
-          else report.duplicates += 1
+          if (!inserted) report.duplicates += 1
+          else if (kind === 'pay') report.applied += 1
+          else report.parked += 1
         } catch (err) {
           if (isTransientDbError(err)) {
             report.stopped_early = true
-            Sentry.captureException(err, { tags: { event: 'tucopramp_pay_sweep_failed', transient: 'true' } })
+            reportSanitized('tucopramp_pay_sweep_failed', err, { transient: 'true' })
             break pages
           }
           report.failed += 1
-          Sentry.captureException(err, { tags: { event: 'tucopramp_pay_sweep_failed', transient: 'false' } })
+          reportSanitized('tucopramp_pay_sweep_failed', err, { transient: 'false' })
           log.warn(`pay sweep could not apply one event: ${describeError(err)}`)
           await recordDeadLetter(db, { source: 'direct', eventId: event.id, type: TYPE, err })
         }
@@ -220,7 +227,7 @@ export function startPaySweep(opts: {
     running = true
     runPaySweepOnce(opts.db, fetchPage, new Date())
       .catch((err: unknown) => {
-        Sentry.captureException(err, { tags: { event: 'tucopramp_pay_sweep_failed' } })
+        reportSanitized('tucopramp_pay_sweep_failed', err)
         log.warn(`pay sweep run failed: ${describeError(err)}`)
       })
       .finally(() => {

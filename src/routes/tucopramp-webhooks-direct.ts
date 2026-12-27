@@ -23,7 +23,7 @@ import { markCaptured } from '../lib/errorReporting'
 import { createLogger } from '../lib/logger'
 import { tucoprampWebhookEventsTotal } from '../lib/metrics'
 import { Sentry } from '../lib/sentry'
-import { describeError, recordDeadLetter } from '../tucopramp-limits/dead-letters'
+import { describeError, recordDeadLetter, reportSanitized } from '../tucopramp-limits/dead-letters'
 import {
   applyDepositStage,
   chargeEvent,
@@ -216,10 +216,12 @@ router.post(DIRECT_WEBHOOK_PATH, async (req: Request, res: Response) => {
     // failed; any other error would fail the same way forever, so it is
     // acknowledged and left to Sentry.
     const transient = isTransientDbError(err)
-    Sentry.captureException(err, {
-      tags: { event: 'tucopramp_direct_webhook_persist_failed', transient: String(transient), feature: 'ramp_webhooks', action: 'webhook_accounting' },
-      extra: { event_id: eventId, type },
-    })
+    reportSanitized(
+      'tucopramp_direct_webhook_persist_failed',
+      err,
+      { transient: String(transient), feature: 'ramp_webhooks', action: 'webhook_accounting' },
+      { event_id: eventId, type },
+    )
     log.error(
       `webhook persist failed for ${eventId} (transient=${transient}): ${
         describeError(err)
