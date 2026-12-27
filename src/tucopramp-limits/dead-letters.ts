@@ -51,14 +51,11 @@ export async function recordDeadLetter(
       [entry.source, entry.eventId, entry.type, describeError(entry.err)],
     )
   } catch (err) {
-    Sentry.captureException(err, {
-      tags: { event: 'tucopramp_webhook_dead_letter_failed' },
-      extra: { source: entry.source, event_id: entry.eventId, type: entry.type },
+    reportSanitized('tucopramp_webhook_dead_letter_failed', err, {}, {
+      source: entry.source,
+      event_id: entry.eventId,
+      type: entry.type,
     })
-    log.error(
-      `dead letter not stored for ${entry.source}:${entry.eventId}: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    )
+    log.error(`dead letter not stored for ${entry.source}:${entry.eventId}: ${describeError(err)}`)
   }
 }
