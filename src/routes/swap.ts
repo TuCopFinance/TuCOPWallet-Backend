@@ -6,6 +6,7 @@ import { reportUpstreamFailure } from '../lib/errorReporting'
 import { createLogger } from '../lib/logger'
 import { NATIVE_TOKEN_SENTINEL, networkIdToChainId } from '../lib/networks'
 import { buildCacheKey } from '../lib/query'
+import { hasTwoStepParams, runTwoStepQuote, type TwoStepQuoteOptions } from '../lib/swapTwoStep'
 import { getRedis } from '../lib/redis'
 import { swapQuoteRefusalsTotal, swapQuoteRouteTotal } from '../lib/metrics'
 import { logStatsigEvent } from '../lib/statsig'
@@ -1091,7 +1092,11 @@ function setEstimatedImpact(payload: unknown, impact: PriceImpactAssessment | nu
 
 async function runQuote(
   query: Record<string, string>,
-  opts: { emitEvents?: boolean; only?: SwapProvider; skip?: readonly SwapProvider[] } = {},
+  opts: {
+    emitEvents?: boolean
+    only?: SwapProvider
+    skip?: readonly SwapProvider[]
+  } & TwoStepQuoteOptions = {},
 ): Promise<QuoteOutcome> {
   const emitEvents = opts.emitEvents !== false
   const allows = (provider: SwapProvider): boolean =>
@@ -1121,8 +1126,9 @@ async function runQuote(
   const chainOn = swapChainEnabled()
   const cacheKey = buildCacheKey('squid', '/api/swap/quote', {
     ...query,
-    _fees: feesOn ? '1' : '0',
+    _fees: feesOn && !opts.withoutFee ? '1' : '0',
     ...(chainOn ? { _chain: '1' } : {}),
+    ...(opts.marketAt ? { _ref: '1' } : {}),
   })
 
   try {
@@ -1160,7 +1166,7 @@ async function runQuote(
 
   const fromToken = input.sellIsNative ? NATIVE_TOKEN_SENTINEL : input.sellToken
   const toToken = input.buyIsNative ? NATIVE_TOKEN_SENTINEL : input.buyToken
-  const collectFees = resolveCollectFeesFromEnv()
+  const collectFees = opts.withoutFee ? undefined : resolveCollectFeesFromEnv()
 
   // Fase 1 (shadow only): when the pair is USDT<->COPm AND the fallback flag
   // is on, fetch Uniswap V4 Quoter in parallel with Squid so we can log
@@ -1188,7 +1194,7 @@ async function runQuote(
       )
     : null
 
-  const impactFeeBps = readIntegratorFee()?.bips ?? 0
+  const impactFeeBps = opts.withoutFee ? 0 : (readIntegratorFee()?.bips ?? 0)
   const chargedFeeBps =
     collectFees && collectFees.feeType === 'percentage' ? Math.max(0, Math.round(collectFees.feeValue * 100)) : 0
   const impactRejections: PriceImpactRejection[] = []
@@ -1226,7 +1232,8 @@ async function runQuote(
     }
     return true
   }
-  const marketAt = (amountIn: bigint) => marketQuote(input.sellToken, input.buyToken, amountIn)
+  const marketAt =
+    opts.marketAt ?? ((amountIn: bigint) => marketQuote(input.sellToken, input.buyToken, amountIn))
   const acceptedBps = input.acceptedImpactBps
   let providerFailed = false
   let v4Assessment: Promise<PriceImpactAssessment> | null = null
@@ -1878,8 +1885,11 @@ function countRefusal(query: Record<string, string>, outcome: QuoteOutcome): voi
 
 router.get('/api/swap/quote', async (req: Request, res: Response) => {
   const query = req.query as Record<string, string>
-  const outcome =
-    query.buyAmount !== undefined ? await runExactOutQuote(query) : await runQuote(query)
+  const outcome = hasTwoStepParams(query)
+    ? await runTwoStepQuote(query, { chainEnabled: swapChainEnabled(), runQuote })
+    : query.buyAmount !== undefined
+      ? await runExactOutQuote(query)
+      : await runQuote(query)
   if (outcome.retryAfter) res.setHeader('Retry-After', outcome.retryAfter)
   countRefusal(query, outcome)
   const body = outcome.status === 200 && swapChainEnabled() ? withImpactBps(outcome.body) : outcome.body

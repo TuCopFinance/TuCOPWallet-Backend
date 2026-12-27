@@ -1,7 +1,7 @@
 const mockReadContract = jest.fn()
 jest.mock('./celoClient', () => ({ getCeloPublicClient: () => ({ readContract: mockReadContract }) }))
 
-import { _mentoRefreshForTests, _resetMentoMarketForTests, mentoCopmState } from './mentoMarket'
+import { _mentoRefreshForTests, _resetMentoMarketForTests, copUsdRate, mentoCopmState } from './mentoMarket'
 
 const OPEN_AT = Date.parse('2026-12-27T23:00:00Z') / 1000
 
@@ -53,5 +53,28 @@ describe('mentoCopmState', () => {
     mentoCopmState(1)
     await _mentoRefreshForTests()
     expect(mentoCopmState(2)).toEqual({ open: null, nextOpenAt: null })
+  })
+})
+
+describe('copUsdRate', () => {
+  it('returns the last report even when the market is closed, cached for a minute', async () => {
+    mockReadContract.mockResolvedValue({
+      ...rate({ isRecent: false, isFXMarketOpen: false }),
+      numerator: 1n,
+      denominator: 3_400n,
+    })
+    expect(await copUsdRate(1_000)).toEqual({ numerator: 1n, denominator: 3_400n })
+    await copUsdRate(60_999)
+    expect(mockReadContract).toHaveBeenCalledTimes(1)
+    await copUsdRate(61_000)
+    expect(mockReadContract).toHaveBeenCalledTimes(2)
+  })
+
+  it('is null when the read fails or reports nothing, and is not cached', async () => {
+    mockReadContract.mockRejectedValueOnce(new Error('rpc down'))
+    expect(await copUsdRate(1)).toBeNull()
+    mockReadContract.mockResolvedValueOnce({ ...rate({}), numerator: 0n })
+    expect(await copUsdRate(2)).toBeNull()
+    expect(mockReadContract).toHaveBeenCalledTimes(2)
   })
 })
