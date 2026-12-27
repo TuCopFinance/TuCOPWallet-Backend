@@ -27,12 +27,45 @@ export interface MentoCopmState {
   nextOpenAt: string | null
 }
 
+// USD per COP = numerator / denominator.
+export interface CopUsdRate {
+  numerator: bigint
+  denominator: bigint
+}
+
 let cached: { state: MentoCopmState; at: number } | null = null
 let refreshing: Promise<void> | null = null
+let cachedRate: { rate: CopUsdRate; at: number } | null = null
 
 export function _resetMentoMarketForTests(): void {
   cached = null
   refreshing = null
+  cachedRate = null
+}
+
+function readRate() {
+  return getCeloPublicClient().readContract({
+    address: ORACLE_ADAPTER,
+    abi: ADAPTER_ABI,
+    functionName: 'getRate',
+    args: [COPM_RATE_FEED],
+  })
+}
+
+// Last COP/USD report, also outside market hours. The official rate sits
+// several points from what COPm trades at: a sanity band only, never the
+// reference a loss is measured against.
+export async function copUsdRate(now: number = Date.now()): Promise<CopUsdRate | null> {
+  if (cachedRate && now - cachedRate.at < TTL_MS) return cachedRate.rate
+  try {
+    const { numerator, denominator } = await readRate()
+    if (numerator <= 0n || denominator <= 0n) return null
+    cachedRate = { rate: { numerator, denominator }, at: now }
+    return cachedRate.rate
+  } catch (err) {
+    log.warn('COP/USD rate read failed:', err instanceof Error ? err.message.split('\n')[0] : err)
+    return null
+  }
 }
 
 async function scheduleOpen(ts: number): Promise<boolean> {
@@ -67,12 +100,7 @@ async function nextScheduledOpen(fromTs: number): Promise<number | null> {
 async function readState(now: number): Promise<MentoCopmState> {
   let state: MentoCopmState
   try {
-    const rate = await getCeloPublicClient().readContract({
-      address: ORACLE_ADAPTER,
-      abi: ADAPTER_ABI,
-      functionName: 'getRate',
-      args: [COPM_RATE_FEED],
-    })
+    const rate = await readRate()
     const open = rate.tradingMode === 0 && rate.isRecent && rate.isFXMarketOpen
     let nextOpenAt: string | null = null
     if (!open && !rate.isFXMarketOpen) {

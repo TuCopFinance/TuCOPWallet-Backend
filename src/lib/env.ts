@@ -202,6 +202,10 @@ const envSchema = z.object({
     .default('false')
     .transform((v) => v === 'true'),
 
+  // HMAC key for the token that ties the two steps of a Pesos purchase
+  // together. Missing or under 32 bytes = two steps are not offered.
+  SWAP_TWO_STEP_SECRET: z.string().optional(),
+
   // Upstream providers (optional; routes 503 when their feature is hit
   // without the corresponding key)
   COINMARKETCAP_API_KEY: z.string().optional(),

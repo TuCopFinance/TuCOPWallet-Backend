@@ -2,9 +2,11 @@ import request from 'supertest'
 import { app } from '../app'
 import { swapQuoteRefusalsTotal, swapQuoteRouteTotal } from '../lib/metrics'
 import { _resetSquidBreakerForTests } from '../lib/squid'
+import { _resetMarketAnchorForTests } from '../lib/swapMarketAnchor'
 
 jest.mock('../lib/mentoMarket', () => ({
   mentoCopmState: () => ({ open: false, nextOpenAt: '2026-12-27T23:00:00.000Z' }),
+  copUsdRate: async () => ({ numerator: 1n, denominator: 3_800n }),
 }))
 
 async function refusalCount(reason: string, bucket: string): Promise<number> {
@@ -1424,6 +1426,125 @@ describe('GET /api/swap/quote', () => {
       expect(res.status).toBe(200)
       expect(res.body.details).toEqual({ swapProvider: 'squid', worstCaseSellAmount: '1000000' })
       expect(mockGetUniswapV3Quote).not.toHaveBeenCalled()
+    })
+
+    describe('two steps to Pesos (twoStep)', () => {
+      interface Sent {
+        fromAddress: string
+        fromToken: string
+        toToken: string
+        fromAmount: string
+        collectFees?: unknown
+      }
+      const sent = (): Sent[] =>
+        fetchSpy.mock.calls.map((c) => JSON.parse((c[1] as { body: string }).body) as Sent)
+      const toPesos = (extra: Record<string, string> = {}): string =>
+        '/api/swap/quote?' + paramsTo({ buyToken: COPM, ...extra })
+
+      function routed(toAmount: bigint): Response {
+        return new Response(
+          JSON.stringify({
+            route: {
+              estimate: {
+                toAmount: toAmount.toString(),
+                toAmountMin: ((toAmount * 995n) / 1000n).toString(),
+                aggregatePriceImpact: '0.0',
+                gasCosts: [],
+              },
+              transactionRequest: { target: SQUID_ROUTER, data: '0xabcdef', value: '0', gasLimit: '1' },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+
+      beforeEach(() => {
+        _resetMarketAnchorForTests()
+        process.env.SWAP_TWO_STEP_SECRET = 'test-secret-test-secret-test-secret'
+        process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
+        process.env.SQUID_INTEGRATOR_FEE_ADDRESS = COLLECTOR
+        process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = '0.5'
+        mockGetUniswapV3Quote.mockResolvedValue({ path: V3_PATH, amountOut: 1_000_000n, gasEstimate: 1n })
+        mockGetErc20Allowance.mockResolvedValue(0n)
+        fetchSpy.mockImplementation(async (_url: string, init: { body: string }) => {
+          const q = JSON.parse(init.body) as Sent
+          const amount = BigInt(q.fromAmount)
+          const probe = q.fromAddress.toLowerCase() !== USER
+          if (q.fromToken === USDC && q.toToken === USDT) return routed(amount)
+          if (q.fromToken === COPM) return routed(amount / 10n ** 12n / 4_000n)
+          if (q.fromToken === USDT && !probe) return routed((amount * 3_960n * 10n ** 18n) / 1_000_000n)
+          return new Response(JSON.stringify({ message: 'Price impact is above 6%.', statusCode: 400 }), {
+            status: 400,
+          })
+        })
+      })
+
+      it('answers USDC -> USDT without our fee, then USDT -> COPm with it', async () => {
+        const res = await request(app).get(toPesos({ twoStep: 'true' }))
+        expect(res.status).toBe(200)
+        expect(res.body.unvalidatedSwapTransaction).toMatchObject({
+          sellTokenAddress: USDC,
+          buyTokenAddress: USDT,
+          buyAmount: '1000000',
+        })
+        // 50 bps of each total are the first step against Squid's quote before its fee.
+        expect(res.body.details.price_impact).toMatchObject({
+          total_loss_bps: 249,
+          reference: 'squid_reverse',
+        })
+        expect(res.body.details.swapProvider).toBe('uniswap-v3')
+        const { next_leg, ...details } = res.body.details
+        expect(details.fee).toMatchObject({ percentage: '0', recipient: null })
+        expect(JSON.stringify([res.body.unvalidatedSwapTransaction, details]).toLowerCase()).not.toContain(
+          COLLECTOR.slice(2).toLowerCase(),
+        )
+        expect(sent().find((q) => q.fromToken === USDT && q.fromAddress === USER)).toHaveProperty(
+          'collectFees',
+        )
+
+        const second = await request(app).get(
+          toPesos({ sellToken: USDT, sellAmount: '1000000', twoStepToken: next_leg.token }),
+        )
+        expect(second.status).toBe(200)
+        expect(second.body.details.price_impact.total_loss_bps).toBe(200)
+        expect(second.body.details.fee.percentage).toBe('0.5')
+      })
+
+      it('never asks Squid for the first step: it would take our fee twice', async () => {
+        const firstStepOnSquid = (): Sent[] =>
+          sent().filter((q) => q.fromToken === USDC && q.toToken === USDT && q.fromAddress === USER)
+        await request(app).get(toPesos({ twoStep: 'true' }))
+        expect(firstStepOnSquid()).toHaveLength(0)
+
+        mockGetUniswapV3Quote.mockResolvedValue(null)
+        const res = await request(app).get(toPesos({ twoStep: 'true' }))
+        expect(res.status).toBe(502)
+        expect(firstStepOnSquid()).toHaveLength(0)
+      })
+
+      it('without the param the refusal stays as it was, from one Squid call', async () => {
+        const res = await request(app).get(toPesos())
+        expect(res.status).toBe(502)
+        expect(res.body).toEqual({
+          error: 'squid_unavailable',
+          message: 'squid upstream unavailable',
+          route: 'USDC->COPm',
+          fallback_hint: 'USDT',
+          retry_after_seconds: null,
+          code: 'swap_unavailable',
+          providers_tried: expect.any(Array),
+          reason_detail: 'no_price',
+        })
+        expect(sent()).toHaveLength(1)
+      })
+
+      it('a buyAmount request can not ask for two steps', async () => {
+        const q = new URLSearchParams(paramsTo({ buyToken: COPM, buyAmount: '1', twoStep: 'true' }))
+        q.delete('sellAmount')
+        const res = await request(app).get('/api/swap/quote?' + q.toString())
+        expect(res.status).toBe(400)
+        expect(fetchSpy).not.toHaveBeenCalled()
+      })
     })
 
     describe('exact output (buyAmount)', () => {
