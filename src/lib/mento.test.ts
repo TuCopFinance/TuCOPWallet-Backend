@@ -4,6 +4,8 @@ const mockCall: jest.Mock = jest.fn()
 jest.mock('./celoClient', () => ({
   getCeloPublicClient: () => ({ call: (args: unknown) => mockCall(args) }),
 }))
+const mockFits: jest.Mock = jest.fn()
+jest.mock('./mentoLimits', () => ({ fitsMentoNetFlow: (hop: unknown) => mockFits(hop) }))
 
 import {
   buildErc20TransferCalldata,
@@ -84,6 +86,48 @@ describe('getMentoQuote', () => {
     const route = getMentoRoute(USDC, USDT)!
     expect(await getMentoQuote(route, 1000n)).toEqual({ amountOut: 998n })
     expect(mockCall.mock.calls[0]![0].to).toBe(MENTO_ROUTER_ADDRESS)
+  })
+
+  describe('net-flow limit', () => {
+    const word = (n: bigint): string => n.toString(16).padStart(64, '0')
+    const amounts = (...n: bigint[]) => ({
+      data: ('0x' + [32n, BigInt(n.length), ...n].map(word).join('')) as `0x${string}`,
+    })
+    const quote = (from: string, to: string) =>
+      getMentoQuote(getMentoRoute(from, to)!, 5n, { toExecute: true })
+    beforeEach(() => mockFits.mockReset())
+
+    it('checks the COPm hop with its own amounts, on either side of the route', async () => {
+      mockFits.mockResolvedValue(true)
+      mockCall.mockResolvedValueOnce(amounts(5n, 7n, 9n))
+      expect(await quote(COPM, USDC)).toEqual({ amountOut: 9n })
+      const sell = mockFits.mock.calls[0]![0]
+      expect([sell.tokenIn.toLowerCase(), sell.tokenOut.toLowerCase()]).toEqual([COPM, USDM])
+      expect([sell.amountIn, sell.amountOut]).toEqual([5n, 7n])
+      mockCall.mockResolvedValueOnce(amounts(5n, 7n, 9n))
+      await quote(USDC, COPM)
+      const buy = mockFits.mock.calls[1]![0]
+      expect([buy.tokenIn.toLowerCase(), buy.tokenOut.toLowerCase()]).toEqual([USDM, COPM])
+      expect([buy.amountIn, buy.amountOut]).toEqual([7n, 9n])
+    })
+
+    it('over the limit is "no quote"', async () => {
+      mockFits.mockResolvedValue(false)
+      mockCall.mockResolvedValueOnce(amounts(5n, 7n))
+      expect(await quote(COPM, USDM)).toBeNull()
+    })
+
+    it('a price probe is not limited', async () => {
+      mockCall.mockResolvedValueOnce(amounts(5n, 7n))
+      expect(await getMentoQuote(getMentoRoute(COPM, USDM)!, 5n)).toEqual({ amountOut: 7n })
+      expect(mockFits).not.toHaveBeenCalled()
+    })
+
+    it('a route without COPm is not checked', async () => {
+      mockCall.mockResolvedValueOnce(amounts(5n, 7n))
+      expect(await quote(USDC, USDM)).toEqual({ amountOut: 7n })
+      expect(mockFits).not.toHaveBeenCalled()
+    })
   })
 
   it('a revert (no oracle median) is "no quote"', async () => {

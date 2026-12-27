@@ -772,7 +772,7 @@ async function shapeMentoResponse(input: {
   const swapIn = sellAmountBn - feeAmount
   if (swapIn <= 0n) return null
 
-  const quote = await getMentoQuote(input.route, swapIn)
+  const quote = await getMentoQuote(input.route, swapIn, { toExecute: true })
   if (!quote) return null
   const slippageBps = Math.max(0, Math.round(input.slippagePercentage * 100))
   const minOut = (quote.amountOut * BigInt(10000 - slippageBps)) / 10000n
