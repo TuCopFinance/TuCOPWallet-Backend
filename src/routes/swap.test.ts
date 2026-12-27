@@ -1487,8 +1487,9 @@ describe('GET /api/swap/quote', () => {
           buyTokenAddress: USDT,
           buyAmount: '1000000',
         })
+        // 50 bps of each total are the first step against Squid's quote before its fee.
         expect(res.body.details.price_impact).toMatchObject({
-          total_loss_bps: 200,
+          total_loss_bps: 249,
           reference: 'squid_reverse',
         })
         expect(res.body.details.swapProvider).toBe('uniswap-v3')
@@ -1505,7 +1506,7 @@ describe('GET /api/swap/quote', () => {
           toPesos({ sellToken: USDT, sellAmount: '1000000', twoStepToken: next_leg.token }),
         )
         expect(second.status).toBe(200)
-        expect(second.body.details.price_impact.total_loss_bps).toBe(150)
+        expect(second.body.details.price_impact.total_loss_bps).toBe(200)
         expect(second.body.details.fee.percentage).toBe('0.5')
       })
 
