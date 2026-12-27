@@ -1,5 +1,11 @@
-import type { Pool } from 'pg'
-import { erc20Abi, type Hex, type PublicClient } from 'viem'
+import type { Pool, PoolClient } from 'pg'
+import {
+  erc20Abi,
+  TransactionNotFoundError,
+  TransactionReceiptNotFoundError,
+  type Hex,
+  type PublicClient,
+} from 'viem'
 import { env } from './env'
 import { fetchSingleTokenPrice } from './priceProviders'
 
@@ -9,6 +15,14 @@ import { fetchSingleTokenPrice } from './priceProviders'
 export type ActivationRefusal = 'already_used' | 'ip_limit' | 'device_limit' | 'hourly_limit' | 'daily_budget'
 
 export type ActivationOutcome = 'not_sent' | 'reverted' | 'unverified' | 'delegated'
+
+const SEND_LOCK = 'wri_relay_send'
+const SEND_LOCK_ATTEMPTS = 60
+const SEND_LOCK_RETRY_MS = 250
+const LOOKUP_ATTEMPTS = 3
+const LOOKUP_DELAY_MS = 1_000
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 export async function reserveActivation(
   db: Pool,
@@ -75,18 +89,114 @@ export async function reserveActivation(
 
 // Keeps the hash of a signed transaction before it goes out, so a send that
 // ends in doubt still counts. Throws unless the reservation is still open.
-export async function recordSigned(db: Pool, id: string, txHash: Hex): Promise<void> {
+export async function recordSigned(
+  db: Pick<Pool, 'query'>,
+  id: string,
+  signed: { txHash: Hex; relay: string; nonce: number },
+): Promise<void> {
   const { rowCount } = await db.query(
-    `UPDATE wri_activations SET status = 'unverified', tx_hash = $2, updated_at = now()
+    `UPDATE wri_activations
+     SET status = 'unverified', tx_hash = $2, relay_address = $3, relay_nonce = $4, updated_at = now()
      WHERE id = $1 AND status = 'pending'`,
-    [id, txHash],
+    [id, signed.txHash, signed.relay.toLowerCase(), signed.nonce],
   )
   if (rowCount !== 1) throw new Error('reservation is gone')
 }
 
+// Runs `work` while no other activation is being signed or sent, or two could
+// take the same nonce and one would replace the other. `work` must write
+// through the connection it gets: waiting for a second one could deadlock.
+// Not a transaction, so what it writes is kept at once.
+export async function withSendLock<T>(db: Pool, work: (conn: PoolClient) => Promise<T>): Promise<T> {
+  const conn = await db.connect()
+  let broken: Error | undefined
+  try {
+    let locked = false
+    for (let attempt = 0; attempt < SEND_LOCK_ATTEMPTS && !locked; attempt++) {
+      if (attempt > 0) await sleep(SEND_LOCK_RETRY_MS)
+      const { rows } = await conn.query<{ locked: boolean }>('SELECT pg_try_advisory_lock(hashtext($1)) AS locked', [
+        SEND_LOCK,
+      ])
+      locked = rows[0]!.locked
+    }
+    if (!locked) throw new Error('relay is busy')
+    try {
+      return await work(conn)
+    } finally {
+      // A connection that can't unlock is closed, which unlocks it.
+      await conn.query('SELECT pg_advisory_unlock(hashtext($1))', [SEND_LOCK]).catch((e: Error) => {
+        broken = e
+      })
+    }
+  } finally {
+    conn.release(broken)
+  }
+}
+
+// The network's own count can miss a transaction sent seconds ago through
+// another node, so the recorded ones count too. Only for 2 minutes: a dropped
+// one leaves a gap that the next activation has to fill.
+export async function nextRelayNonce(
+  db: Pick<Pool, 'query'>,
+  client: Pick<PublicClient, 'getTransactionCount'>,
+  relay: Hex,
+): Promise<number> {
+  const pending = await client.getTransactionCount({ address: relay, blockTag: 'pending' })
+  const { rows } = await db.query<{ last: number | null }>(
+    `SELECT max(relay_nonce)::int AS last FROM wri_activations
+     WHERE relay_address = $1 AND status <> 'not_sent' AND updated_at > now() - interval '2 minutes'`,
+    [relay.toLowerCase()],
+  )
+  return Math.max(pending, (rows[0]?.last ?? -1) + 1)
+}
+
+// True only when the node answers, every time, that it has neither the
+// transaction nor its receipt. In doubt it counts as sent.
+export async function isUnknownToNetwork(
+  client: Pick<PublicClient, 'getTransaction' | 'getTransactionReceipt'>,
+  hash: Hex,
+): Promise<boolean> {
+  for (let attempt = 0; attempt < LOOKUP_ATTEMPTS; attempt++) {
+    if (attempt > 0) await sleep(LOOKUP_DELAY_MS)
+    const [tx, receipt] = await Promise.allSettled([
+      client.getTransaction({ hash }),
+      client.getTransactionReceipt({ hash }),
+    ])
+    if (tx.status === 'fulfilled' || !(tx.reason instanceof TransactionNotFoundError)) return false
+    if (receipt.status === 'fulfilled' || !(receipt.reason instanceof TransactionReceiptNotFoundError)) return false
+  }
+  return true
+}
+
+// Frees a wallet whose transaction was dropped: over an hour old, unknown to
+// the network, and with its nonce already used by another, so it can't be mined
+// later. The caller has checked that the wallet isn't on this executor.
+export async function releaseDropped(
+  db: Pool,
+  client: Pick<PublicClient, 'getTransactionCount' | 'getTransaction' | 'getTransactionReceipt'>,
+  input: { userAddress: string; executor: string; relay: Hex },
+): Promise<boolean> {
+  const { rows } = await db.query<{ id: string; tx_hash: Hex; relay_nonce: number }>(
+    `SELECT id::text, tx_hash, relay_nonce::int FROM wri_activations
+     WHERE user_address = $1 AND executor = $2 AND relay_address = $3
+       AND status = 'unverified' AND created_at < now() - interval '1 hour'`,
+    [input.userAddress.toLowerCase(), input.executor.toLowerCase(), input.relay.toLowerCase()],
+  )
+  const row = rows[0]
+  if (!row) return false
+  const confirmed = await client.getTransactionCount({ address: input.relay, blockTag: 'latest' })
+  if (confirmed <= row.relay_nonce || !(await isUnknownToNetwork(client, row.tx_hash))) return false
+  const { rowCount } = await db.query(
+    `UPDATE wri_activations SET status = 'not_sent', cost_wei = 0, updated_at = now()
+     WHERE id = $1 AND status = 'unverified'`,
+    [row.id],
+  )
+  return rowCount === 1
+}
+
 // Without costWei the reserved maximum stays counted.
 export async function settleActivation(
-  db: Pool,
+  db: Pick<Pool, 'query'>,
   id: string,
   outcome: { status: ActivationOutcome; costWei?: bigint },
 ): Promise<void> {

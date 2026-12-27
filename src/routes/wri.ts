@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express'
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
-import { keccak256, TransactionNotFoundError, type Hex, type PublicClient } from 'viem'
+import type { Pool } from 'pg'
+import { keccak256, type Hex } from 'viem'
 import { recoverAuthorizationAddress } from 'viem/utils'
 import { DEVICE_SESSION_HEADER } from '../device-attestation/gate'
 import { pseudonym, readSession, type DeviceSession } from '../device-attestation/tokens'
@@ -18,9 +19,13 @@ import { wriRelayTxOutcomeTotal } from '../lib/metrics'
 import { logStatsigEvent } from '../lib/statsig'
 import {
   holdsMinimum,
+  isUnknownToNetwork,
+  nextRelayNonce,
   recordSigned,
+  releaseDropped,
   reserveActivation,
   settleActivation,
+  withSendLock,
   type ActivationRefusal,
 } from '../lib/wriActivations'
 import { getRelayClients } from '../lib/wriRelay'
@@ -64,8 +69,6 @@ export function _resetRelayAlertThrottleForTests(): void {
 }
 const DEFAULT_MAX_GAS = 1000000n
 const RECEIPT_TIMEOUT_MS = 30_000
-const SEND_LOOKUP_ATTEMPTS = 3
-const SEND_LOOKUP_DELAY_MS = 1_000
 const POST_MINING_MAX_ATTEMPTS = 4
 const POST_MINING_RETRY_DELAY_MS = 500
 
@@ -197,21 +200,6 @@ function readDeviceSession(
 // One home connection hands out a whole IPv6 /64, so that counts as one client.
 function clientRef(req: Request, secret: string): string {
   return pseudonym(secret, 'ip', ipKeyGenerator(publicClientIp(req.ip) ?? req.ip ?? 'unknown', 64))
-}
-
-// True only when the node answers, every time, that it has no such
-// transaction. In doubt it counts as sent.
-async function isUnknownToNetwork(client: Pick<PublicClient, 'getTransaction'>, hash: Hex): Promise<boolean> {
-  for (let attempt = 0; attempt < SEND_LOOKUP_ATTEMPTS; attempt++) {
-    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, SEND_LOOKUP_DELAY_MS))
-    try {
-      await client.getTransaction({ hash })
-      return false
-    } catch (err) {
-      if (!(err instanceof TransactionNotFoundError)) return false
-    }
-  }
-  return true
 }
 
 const REFUSALS: Record<ActivationRefusal, { status: number; error: string; retryAfter?: number }> = {
@@ -439,15 +427,24 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
     return refuse(res, 502, 'rpc unavailable')
   }
 
+  const wanted = {
+    userAddress,
+    executor,
+    ipRef: clientRef(req, deviceSecret),
+    deviceRef: session.device,
+    maxCostWei: maxGas * fees.maxFeePerGas,
+  }
   let reservation: Awaited<ReturnType<typeof reserveActivation>>
   try {
-    reservation = await reserveActivation(db, {
-      userAddress,
-      executor,
-      ipRef: clientRef(req, deviceSecret),
-      deviceRef: session.device,
-      maxCostWei: maxGas * fees.maxFeePerGas,
-    })
+    reservation = await reserveActivation(db, wanted)
+    if ('refused' in reservation && reservation.refused === 'already_used') {
+      const freed = await releaseDropped(db, relay.publicClient, {
+        userAddress,
+        executor,
+        relay: relay.account.address,
+      })
+      if (freed) reservation = await reserveActivation(db, wanted)
+    }
   } catch (err) {
     log.error('activation reserve failed:', describeError(err))
     return refuse(res, 503, 'activation store unavailable')
@@ -459,52 +456,58 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
   }
   const { id } = reservation
   // A record that can't be updated keeps counting at its maximum cost.
-  const settle = (outcome: Parameters<typeof settleActivation>[2]) =>
-    settleActivation(db, id, outcome).catch((err) => {
+  const settle = (outcome: Parameters<typeof settleActivation>[2], conn: Pick<Pool, 'query'> = db) =>
+    settleActivation(conn, id, outcome).catch((err) => {
       log.error('activation settle failed:', describeError(err))
     })
 
   // Signed here and recorded before it goes out: if the answer to the send is
   // lost, the hash tells whether it has to be paid for.
-  let signed: Hex
-  let txHash: Hex
+  let sent: { txHash: Hex; lost: boolean }
   try {
-    const request = await relay.walletClient.prepareTransactionRequest({
-      account: relay.account,
-      chain: relay.walletClient.chain,
-      to: relay.account.address,
-      value: 0n,
-      gas: maxGas,
-      maxFeePerGas: fees.maxFeePerGas,
-      maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
-      authorizationList: [
-        {
-          address: auth.address,
-          chainId: auth.chainId,
-          nonce: auth.nonce,
-          yParity: auth.yParity,
-          r: auth.r,
-          s: auth.s,
-        },
-      ],
+    sent = await withSendLock(db, async (conn) => {
+      const nonce = await nextRelayNonce(conn, relay.publicClient, relay.account.address)
+      const request = await relay.walletClient.prepareTransactionRequest({
+        account: relay.account,
+        chain: relay.walletClient.chain,
+        to: relay.account.address,
+        value: 0n,
+        nonce,
+        gas: maxGas,
+        maxFeePerGas: fees.maxFeePerGas,
+        maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
+        authorizationList: [
+          {
+            address: auth.address,
+            chainId: auth.chainId,
+            nonce: auth.nonce,
+            yParity: auth.yParity,
+            r: auth.r,
+            s: auth.s,
+          },
+        ],
+      })
+      const signed = await relay.walletClient.signTransaction(request)
+      const txHash = keccak256(signed)
+      await recordSigned(conn, id, { txHash, relay: relay.account.address, nonce })
+      try {
+        await relay.publicClient.sendRawTransaction({ serializedTransaction: signed })
+        return { txHash, lost: false }
+      } catch (err) {
+        log.error('send failed:', err instanceof Error ? err.message : err)
+        const lost = await isUnknownToNetwork(relay.publicClient, txHash)
+        // Settled before the next one picks its nonce, so it takes this one.
+        if (lost) await settle({ status: 'not_sent', costWei: 0n }, conn)
+        return { txHash, lost }
+      }
     })
-    signed = await relay.walletClient.signTransaction(request)
-    txHash = keccak256(signed)
-    await recordSigned(db, id, txHash)
   } catch (err) {
     log.error('activation not signed or not recorded:', describeError(err))
     await settle({ status: 'not_sent', costWei: 0n })
     return refuse(res, 502, 'relay tx submission failed')
   }
-  try {
-    await relay.publicClient.sendRawTransaction({ serializedTransaction: signed })
-  } catch (err) {
-    log.error('send failed:', err instanceof Error ? err.message : err)
-    if (await isUnknownToNetwork(relay.publicClient, txHash)) {
-      await settle({ status: 'not_sent', costWei: 0n })
-      return refuse(res, 502, 'relay tx submission failed')
-    }
-  }
+  if (sent.lost) return refuse(res, 502, 'relay tx submission failed')
+  const { txHash } = sent
 
   let costWei: bigint | undefined
   try {
