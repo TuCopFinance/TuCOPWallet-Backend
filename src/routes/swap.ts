@@ -3,6 +3,7 @@
 // shape or kill switches here must update both.
 import { Router, Request, Response } from 'express'
 import { reportUpstreamFailure } from '../lib/errorReporting'
+import { activationOpen } from '../lib/batchExecutor'
 import { createLogger } from '../lib/logger'
 import { NATIVE_TOKEN_SENTINEL, networkIdToChainId } from '../lib/networks'
 import { buildCacheKey } from '../lib/query'
@@ -76,6 +77,7 @@ import {
   getErc20Allowance,
   getPermit2AllowanceInfo,
   isEip7702Delegated,
+  readWalletDelegation,
   PERMIT2_ADDRESS,
   readIntegratorFee,
   UNIVERSAL_ROUTER_ADDRESS,
@@ -881,8 +883,8 @@ const COPM_ADDRESS = '0x8a567e2ae79ca692bd748ab832081c45de4041ea'
 
 // COPm <-> USDC/USDm/XAUt0 through the V4 USDT/COPm pool and one V3 USDT
 // pool in a single Universal Router call. Offered to EIP-7702 wallets
-// only (batchCalls with Permit2.approve, no typed-data signature);
-// returns null for other wallets and when the fee can't be charged as shown.
+// only, or to one about to delegate (batchCalls with Permit2.approve, no
+// typed-data signature); returns null when the fee can't be charged as shown.
 async function shapeMixedResponse(input: {
   route: MixedRoute
   quote: MixedQuoteResult
@@ -892,19 +894,13 @@ async function shapeMixedResponse(input: {
   sellAmount: string
   slippagePercentage: number
   collectFees: SquidCollectFees | undefined
+  needsActivation: boolean
 }): Promise<unknown | null> {
   const feeBips =
     input.collectFees && input.collectFees.feeType === 'percentage'
       ? Math.max(0, Math.round(input.collectFees.feeValue * 100))
       : 0
   if (feeBips > MIXED_MAX_FEE_BIPS) return null
-  let isDelegated = false
-  try {
-    isDelegated = await isEip7702Delegated(input.userAddress)
-  } catch (err) {
-    log.warn('7702 delegation read failed:', err instanceof Error ? err.message : err)
-  }
-  if (!isDelegated) return null
 
   const sellAmountBn = BigInt(input.sellAmount)
   const slippageBps = Math.max(0, Math.round(input.slippagePercentage * 100))
@@ -986,6 +982,7 @@ async function shapeMixedResponse(input: {
     details: {
       swapProvider: 'uniswap-v4',
       worstCaseSellAmount: input.sellAmount,
+      ...(input.needsActivation ? { needsActivation: true } : {}),
       batchCalls: [
         ...buildSafeErc20ApproveCalls(
           input.sellToken,
@@ -1753,9 +1750,20 @@ async function runQuote(
       if (!providersTried.includes('uniswap-v4')) providersTried.push('uniswap-v4')
       try {
         const mixedQuote = await getMixedQuote(mixedRoute, BigInt(input.sellAmount))
-        // Only a 7702 wallet can sign this route. For the rest a refusal says
-        // how much fits, with no loss to accept and no output.
-        const canSign = mixedQuote !== null && (await isDelegatedWallet(input.userAddress))
+        // Only a 7702 wallet, or one that delegates first, can run this route.
+        // For the rest a refusal says how much fits, with no loss to accept
+        // and no output.
+        const delegation =
+          mixedQuote && input.activateFirst
+            ? await readWalletDelegation(input.userAddress as `0x${string}`)
+            : null
+        const needsActivation =
+          activationOpen() && (delegation === 'none' || delegation === 'legacy')
+        const canSign =
+          mixedQuote !== null &&
+          (delegation
+            ? needsActivation || delegation === 'current' || delegation === 'legacy'
+            : await isDelegatedWallet(input.userAddress))
         const mixedImpact = mixedQuote
           ? await assessPriceImpact({
               sellToken: input.sellToken,
@@ -1775,7 +1783,8 @@ async function runQuote(
             'uniswap-v4',
             canSign ? mixedImpact : withoutTotal(mixedImpact),
             canSign ? mixedQuote.amountOut : undefined,
-          )
+          ) &&
+          canSign
           ? await shapeMixedResponse({
               route: mixedRoute,
               quote: mixedQuote,
@@ -1785,6 +1794,7 @@ async function runQuote(
               sellAmount: input.sellAmount,
               slippagePercentage: input.slippagePercentage,
               collectFees,
+              needsActivation,
             })
           : null
         if (mixedPayload) setEstimatedImpact(mixedPayload, mixedImpact)

@@ -1,20 +1,27 @@
 import { Router, Request, Response } from 'express'
-import rateLimit from 'express-rate-limit'
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
 import type { Hex } from 'viem'
 import { recoverAuthorizationAddress } from 'viem/utils'
-import { parseEnvBigInt } from '../lib/env'
+import { DEVICE_SESSION_HEADER } from '../device-attestation/gate'
+import { pseudonym, readSession, type DeviceSession } from '../device-attestation/tokens'
+import { activationOpen, currentExecutor, delegationOf } from '../lib/batchExecutor'
+import { publicClientIp } from '../lib/clientIp'
+import { getDb } from '../lib/db'
+import { env, parseEnvBigInt } from '../lib/env'
 import { markCaptured } from '../lib/errorReporting'
 import { HEX_ADDRESS_RE, HEX_BYTES32_RE } from '../lib/hex'
 import { createLogger } from '../lib/logger'
-import {
-  BATCH_EXECUTOR_ADDRESS,
-  BATCH_EXECUTOR_ADDRESS_LOWER,
-  CELO_MAINNET_CHAIN_ID,
-  EIP_7702_DELEGATED_CODE_PREFIX,
-} from '../lib/networks'
+import { BATCH_EXECUTOR_ADDRESS, CELO_MAINNET_CHAIN_ID } from '../lib/networks'
 import { getRedis } from '../lib/redis'
 import { Sentry } from '../lib/sentry'
+import { wriRelayTxOutcomeTotal } from '../lib/metrics'
 import { logStatsigEvent } from '../lib/statsig'
+import {
+  holdsMinimum,
+  reserveActivation,
+  settleActivation,
+  type ActivationRefusal,
+} from '../lib/wriActivations'
 import { getRelayClients } from '../lib/wriRelay'
 import {
   tryAcquireDelegateRelaySlot,
@@ -24,6 +31,7 @@ import {
   WRI_RATE_LIMIT_WINDOW_SECONDS,
 } from '../lib/wriRateLimit'
 import { hashWalletAddress } from '../lib/pii'
+import { describeError } from '../tucopramp-limits/dead-letters'
 
 const router = Router()
 const log = createLogger('routes:wri')
@@ -34,6 +42,8 @@ export const CELO_CHAIN_ID = CELO_MAINNET_CHAIN_ID
 export { BATCH_EXECUTOR_ADDRESS }
 
 const DEFAULT_MIN_BALANCE_WEI = 500000000000000000n
+// Still pays below this, but asks for a top-up.
+const DEFAULT_LOW_BALANCE_WEI = 1000000000000000000n
 // Second threshold for Sentry alert level escalation. Below this the
 // hot wallet is close enough to empty that an operator page is
 // justified even if the relay is still (barely) serving requests.
@@ -43,8 +53,8 @@ const DEFAULT_CRITICAL_BALANCE_WEI = 100000000000000000n // 0.1 CELO
 // Sentry captureMessage throttle window. The balance-low branch fires
 // on every blocked request; without a throttle a sustained low-balance
 // window emits one event per request and burns Sentry quota during the
-// exact incident the alert is meant to page on. Per-address + per-level
-// key: an escalation from warning -> critical crosses the throttle.
+// exact incident the alert is meant to page on. Keyed by level: an
+// escalation from warning -> critical crosses the throttle.
 const RELAY_ALERT_THROTTLE_MS = 5 * 60 * 1000
 const relayAlertLastFiredAt = new Map<string, number>()
 
@@ -158,42 +168,97 @@ function parseAuthorization(raw: unknown): ParsedAuth | null {
   }
 }
 
-function isDelegatedToBatchExecutor(code: Hex | undefined): boolean {
-  if (!code) return false
-  const lower = code.toLowerCase()
-  const expected = `${EIP_7702_DELEGATED_CODE_PREFIX}${BATCH_EXECUTOR_ADDRESS_LOWER.slice(2)}`
-  return lower === expected
+// The session proves a genuine app on a real phone, for this wallet. Demanded
+// here whatever DEVICE_ATTESTATION_MODE says.
+function deviceSessionProblem(req: Request, secret: string, userAddressLower: string): string | null {
+  const token = req.header(DEVICE_SESSION_HEADER)?.trim()
+  if (!token) return 'device session required'
+  let session: DeviceSession | null = null
+  try {
+    session = token.length <= 2048 ? readSession(secret, token) : null
+  } catch {
+    return 'device session invalid'
+  }
+  if (!session || session.wallet.toLowerCase() !== userAddressLower) return 'device session invalid'
+  return session.expiresAt * 1000 <= Date.now() ? 'device session expired' : null
+}
+
+// One home connection hands out a whole IPv6 /64, so that counts as one client.
+function clientRef(req: Request, secret: string): string {
+  return pseudonym(secret, 'ip', ipKeyGenerator(publicClientIp(req.ip) ?? req.ip ?? 'unknown', 64))
+}
+
+const REFUSALS: Record<ActivationRefusal, { status: number; error: string; retryAfter?: number }> = {
+  already_used: { status: 409, error: 'activation already used' },
+  ip_limit: { status: 429, error: 'activation limit reached', retryAfter: 24 * 60 * 60 },
+  hourly_limit: { status: 429, error: 'activations busy', retryAfter: 60 * 60 },
+  daily_budget: { status: 503, error: 'activations paused', retryAfter: 60 * 60 },
+}
+
+function refuse(res: Response, status: number, error: string): Response {
+  wriRelayTxOutcomeTotal.inc({ outcome: error.replace(/ /g, '_') })
+  log.warn(`delegate-relay refused: ${status} ${error}`)
+  return res.status(status).json({ error })
+}
+
+// At most one event per level and window. No address: there is one relay.
+function alertRelayBalance(balance: bigint, min: bigint, critical: bigint): void {
+  const severity = balance < critical ? 'critical' : balance < min ? 'warning' : 'low'
+  log.warn(`relay balance ${severity}: balance=${balance.toString()} minBalance=${min.toString()}`)
+  const nowMs = Date.now()
+  const lastFired = relayAlertLastFiredAt.get(severity)
+  if (lastFired != null && nowMs - lastFired < RELAY_ALERT_THROTTLE_MS) return
+  relayAlertLastFiredAt.set(severity, nowMs)
+  Sentry.captureMessage('wri_relay_balance_low', {
+    level: severity === 'critical' ? 'error' : 'warning',
+    fingerprint: ['wri_relay_balance_low', severity],
+    tags: { event: 'wri_relay_balance_low', severity, provider: 'wri_relay' },
+    extra: {
+      balanceWei: balance.toString(),
+      minBalanceWei: min.toString(),
+      criticalBalanceWei: critical.toString(),
+    },
+  })
 }
 
 router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: Response) => {
+  const executor = currentExecutor()
+  if (!activationOpen() || !executor) return refuse(res, 503, 'activation disabled')
+
   const body = (req.body ?? {}) as RequestBody
 
   if (typeof body.userAddress !== 'string' || !HEX_ADDRESS_RE.test(body.userAddress)) {
-    return res.status(400).json({ error: 'invalid userAddress' })
+    return refuse(res, 400, 'invalid userAddress')
   }
   const userAddress = body.userAddress as Hex
   const userAddressLower = userAddress.toLowerCase()
 
   const auth = parseAuthorization(body.signedAuthorization)
   if (!auth) {
-    return res.status(400).json({ error: 'invalid signedAuthorization' })
+    return refuse(res, 400, 'invalid signedAuthorization')
   }
 
   if (auth.chainId !== CELO_MAINNET_CHAIN_ID) {
-    return res.status(400).json({ error: 'invalid chainId' })
+    return refuse(res, 400, 'invalid chainId')
   }
 
-  if (auth.address.toLowerCase() !== BATCH_EXECUTOR_ADDRESS_LOWER) {
-    log.warn(
-      `delegation target mismatch: got=${auth.address} expected=${BATCH_EXECUTOR_ADDRESS}`,
-    )
-    return res.status(400).json({ error: 'invalid delegation target' })
+  if (auth.address.toLowerCase() !== executor.toLowerCase()) {
+    return refuse(res, 400, 'invalid delegation target')
   }
+
+  const deviceSecret = env.DEVICE_SESSION_SECRET
+  const db = getDb()
+  if (!deviceSecret || !db) {
+    log.error('delegate-relay needs DEVICE_SESSION_SECRET and DATABASE_URL')
+    return refuse(res, 503, 'relay temporarily unavailable')
+  }
+  const sessionProblem = deviceSessionProblem(req, deviceSecret, userAddressLower)
+  if (sessionProblem) return refuse(res, 401, sessionProblem)
 
   const relay = getRelayClients()
   if (!relay) {
     log.error('relay hot wallet not configured (WRI_RELAY_PK missing or invalid)')
-    return res.status(503).json({ error: 'relay temporarily unavailable' })
+    return refuse(res, 503, 'relay temporarily unavailable')
   }
 
   // Global token bucket: caps total relay submissions across ALL addresses + IPs
@@ -209,7 +274,7 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
       globalSlot = await tryAcquireGlobalRelaySlot(redis, globalLimit)
     } catch (err) {
       log.error('global rate-limit error:', err instanceof Error ? err.message : err)
-      return res.status(503).json({ error: 'rate limiter unavailable' })
+      return refuse(res, 503, 'rate limiter unavailable')
     }
     if (!globalSlot.acquired) {
       res.setHeader(
@@ -219,7 +284,7 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
       log.warn(
         `global relay bucket exhausted: count=${globalSlot.count ?? 'unknown'} limit=${globalLimit}`,
       )
-      return res.status(429).json({ error: 'relay globally rate limited' })
+      return refuse(res, 429, 'relay globally rate limited')
     }
   }
 
@@ -240,13 +305,13 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
       'signature recovery failed:',
       err instanceof Error ? err.message : err,
     )
-    return res.status(400).json({ error: 'invalid signature' })
+    return refuse(res, 400, 'invalid signature')
   }
   if (recovered.toLowerCase() !== userAddressLower) {
     log.warn(
       `recovered signer mismatch: recovered=${hashWalletAddress(recovered)} userAddress=${hashWalletAddress(userAddress)}`,
     )
-    return res.status(400).json({ error: 'invalid signature' })
+    return refuse(res, 400, 'invalid signature')
   }
 
   let onChainNonce: bigint
@@ -256,7 +321,7 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
     )
   } catch (err) {
     log.warn('getTransactionCount failed:', err instanceof Error ? err.message : err)
-    return res.status(502).json({ error: 'rpc unavailable' })
+    return refuse(res, 502, 'rpc unavailable')
   }
   // Nonce MUST equal the on-chain nonce exactly. The previous window of
   // [-1, +1] admitted two ambiguous cases without payoff:
@@ -270,7 +335,7 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
   //     the propagation-lag case that motivated the original window.
   const submittedNonce = BigInt(auth.nonce)
   if (submittedNonce !== onChainNonce) {
-    return res.status(400).json({ error: 'nonce mismatch' })
+    return refuse(res, 400, 'nonce mismatch')
   }
 
   let userCode: Hex
@@ -279,13 +344,16 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
     userCode = (fetched ?? '0x') as Hex
   } catch (err) {
     log.warn('getCode failed:', err instanceof Error ? err.message : err)
-    return res.status(502).json({ error: 'rpc unavailable' })
+    return refuse(res, 502, 'rpc unavailable')
   }
-  if (isDelegatedToBatchExecutor(userCode)) {
+  const delegation = delegationOf(userCode)
+  if (delegation === 'other') return refuse(res, 409, 'wallet has other code')
+  if (delegation === 'current') {
+    wriRelayTxOutcomeTotal.inc({ outcome: 'already_delegated' })
     return res.json({
       status: 'already_delegated',
       userAddress,
-      delegatedTo: BATCH_EXECUTOR_ADDRESS,
+      delegatedTo: executor,
     })
   }
 
@@ -294,53 +362,29 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
     relayBalance = await relay.publicClient.getBalance({ address: relay.account.address })
   } catch (err) {
     log.warn('getBalance failed:', err instanceof Error ? err.message : err)
-    return res.status(502).json({ error: 'rpc unavailable' })
+    return refuse(res, 502, 'rpc unavailable')
   }
   const minBalance = parseEnvBigInt('WRI_RELAY_MIN_CELO_BALANCE', DEFAULT_MIN_BALANCE_WEI)
   const criticalBalance = parseEnvBigInt(
     'WRI_RELAY_CRITICAL_CELO_BALANCE',
     DEFAULT_CRITICAL_BALANCE_WEI,
   )
+  const lowBalance = parseEnvBigInt('WRI_RELAY_LOW_CELO_BALANCE', DEFAULT_LOW_BALANCE_WEI)
+  if (relayBalance < minBalance || relayBalance < lowBalance) {
+    alertRelayBalance(relayBalance, minBalance, criticalBalance)
+  }
   if (relayBalance < minBalance) {
-    log.warn(
-      `relay balance below threshold: balance=${relayBalance.toString()} minBalance=${minBalance.toString()} relay=${relay.account.address}`,
-    )
-    const isCritical = relayBalance < criticalBalance
-    const severity = isCritical ? 'critical' : 'warning'
-    // Throttle: fire at most one event per RELAY_ALERT_THROTTLE_MS per
-    // (address, severity). An escalation warning -> critical resets the
-    // window because it is a new alert class. Without this a sustained
-    // low-balance window emits one Sentry event per blocked request.
-    const throttleKey = `${relay.account.address.toLowerCase()}:${severity}`
-    const nowMs = Date.now()
-    const lastFired = relayAlertLastFiredAt.get(throttleKey)
-    if (lastFired == null || nowMs - lastFired >= RELAY_ALERT_THROTTLE_MS) {
-      relayAlertLastFiredAt.set(throttleKey, nowMs)
-      Sentry.captureMessage('wri_relay_balance_low', {
-        level: isCritical ? 'error' : 'warning',
-        // Explicit fingerprint: one Sentry issue per (address, severity).
-        // Without this Sentry's default grouping conflates unrelated
-        // relays or severity escalations into a single issue.
-        fingerprint: [
-          'wri_relay_balance_low',
-          relay.account.address.toLowerCase(),
-          severity,
-        ],
-        tags: {
-          event: 'wri_relay_balance_low',
-          severity,
-          provider: 'wri_relay',
-        },
-        extra: {
-          relayAddress: relay.account.address,
-          balanceWei: relayBalance.toString(),
-          minBalanceWei: minBalance.toString(),
-          criticalBalanceWei: criticalBalance.toString(),
-        },
-      })
-    }
     markCaptured(res)
-    return res.status(503).json({ error: 'relay temporarily unavailable' })
+    return refuse(res, 503, 'relay balance too low')
+  }
+
+  try {
+    if (!(await holdsMinimum(relay.publicClient, userAddress))) {
+      return refuse(res, 403, 'wallet balance too low')
+    }
+  } catch (err) {
+    log.warn('minimum balance check failed:', describeError(err))
+    return refuse(res, 503, 'wallet balance unavailable')
   }
 
   // Fail-closed: a Redis outage previously fell back to `acquired: true` so an
@@ -352,14 +396,45 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
     slot = await tryAcquireDelegateRelaySlot(redis, userAddressLower)
   } catch (err) {
     log.error('rate-limit store error:', err instanceof Error ? err.message : err)
-    return res.status(503).json({ error: 'rate limiter unavailable' })
+    return refuse(res, 503, 'rate limiter unavailable')
   }
   if (!slot.acquired) {
     res.setHeader('Retry-After', String(slot.ttlSeconds ?? WRI_RATE_LIMIT_WINDOW_SECONDS))
-    return res.status(429).json({ error: 'address rate limited' })
+    return refuse(res, 429, 'address rate limited')
   }
 
   const maxGas = parseEnvBigInt('WRI_RELAY_MAX_GAS', DEFAULT_MAX_GAS)
+  let fees: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }
+  try {
+    fees = await relay.publicClient.estimateFeesPerGas()
+  } catch (err) {
+    log.warn('estimateFeesPerGas failed:', describeError(err))
+    return refuse(res, 502, 'rpc unavailable')
+  }
+
+  let reservation: Awaited<ReturnType<typeof reserveActivation>>
+  try {
+    reservation = await reserveActivation(db, {
+      userAddress,
+      executor,
+      ipRef: clientRef(req, deviceSecret),
+      maxCostWei: maxGas * fees.maxFeePerGas,
+    })
+  } catch (err) {
+    log.error('activation reserve failed:', describeError(err))
+    return refuse(res, 503, 'activation store unavailable')
+  }
+  if ('refused' in reservation) {
+    const { status, error, retryAfter } = REFUSALS[reservation.refused]
+    if (retryAfter) res.setHeader('Retry-After', String(retryAfter))
+    return refuse(res, status, error)
+  }
+  const { id } = reservation
+  // A record that can't be updated keeps counting at its maximum cost.
+  const settle = (outcome: Parameters<typeof settleActivation>[2]) =>
+    settleActivation(db, id, outcome).catch((err) => {
+      log.error('activation settle failed:', describeError(err))
+    })
 
   let txHash: Hex
   try {
@@ -369,6 +444,8 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
       to: relay.account.address,
       value: 0n,
       gas: maxGas,
+      maxFeePerGas: fees.maxFeePerGas,
+      maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
       authorizationList: [
         {
           address: auth.address,
@@ -382,15 +459,20 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
     })
   } catch (err) {
     log.error('sendTransaction failed:', err instanceof Error ? err.message : err)
-    return res.status(502).json({ error: 'relay tx submission failed' })
+    await settle({ status: 'not_sent', costWei: 0n })
+    return refuse(res, 502, 'relay tx submission failed')
   }
+  await settle({ status: 'sent', txHash })
 
+  let costWei: bigint | undefined
   try {
     const receipt = await relay.publicClient.waitForTransactionReceipt({
       hash: txHash,
       timeout: RECEIPT_TIMEOUT_MS,
     })
+    costWei = receipt.gasUsed * receipt.effectiveGasPrice
     if (receipt.status !== 'success') {
+      await settle({ status: 'reverted', costWei })
       // Log only the receipt fields useful for diagnosis. JSON.stringify on the
       // full receipt also serialises receipt.logs which may include event data
       // from attacker-influenced contracts; trimming caps log volume and avoids
@@ -398,11 +480,11 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
       log.error(
         `relay tx reverted: hash=${txHash} status=${receipt.status} blockNumber=${receipt.blockNumber?.toString() ?? 'unknown'} gasUsed=${receipt.gasUsed?.toString() ?? 'unknown'}`,
       )
-      return res.status(502).json({ error: 'relay tx reverted' })
+      return refuse(res, 502, 'relay tx reverted')
     }
   } catch (err) {
     log.error('waitForTransactionReceipt failed:', err instanceof Error ? err.message : err)
-    return res.status(502).json({ error: 'relay tx unconfirmed' })
+    return refuse(res, 502, 'relay tx unconfirmed')
   }
 
   // Forno occasionally lags state propagation behind receipt availability; the
@@ -415,26 +497,30 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
       postCode = (fetched ?? '0x') as Hex
     } catch (err) {
       log.warn('post-mining getCode failed:', err instanceof Error ? err.message : err)
-      return res.status(502).json({ error: 'relay tx unverified' })
+      await settle({ status: 'unverified', costWei })
+      return refuse(res, 502, 'relay tx unverified')
     }
-    if (isDelegatedToBatchExecutor(postCode)) break
+    if (delegationOf(postCode) === 'current') break
     if (attempt < POST_MINING_MAX_ATTEMPTS - 1) {
       await new Promise((resolve) => setTimeout(resolve, POST_MINING_RETRY_DELAY_MS))
     }
   }
-  if (!isDelegatedToBatchExecutor(postCode)) {
+  if (delegationOf(postCode) !== 'current') {
+    await settle({ status: 'unverified', costWei })
     log.error(
       `post-mining delegation not detected after ${POST_MINING_MAX_ATTEMPTS} attempts: hash=${txHash} userAddress=${hashWalletAddress(userAddress)} code=${postCode}`,
     )
-    return res.status(502).json({ error: 'relay tx unverified' })
+    return refuse(res, 502, 'relay tx unverified')
   }
 
+  await settle({ status: 'delegated', costWei })
+  wriRelayTxOutcomeTotal.inc({ outcome: 'delegated' })
   logStatsigEvent({
     walletAddress: userAddress.toLowerCase(),
     event: 'wri_delegate_relay_ok',
     metadata: {
       txHash,
-      delegatedTo: BATCH_EXECUTOR_ADDRESS,
+      delegatedTo: executor,
     },
   })
 
@@ -442,7 +528,7 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
     status: 'delegated',
     txHash,
     userAddress,
-    delegatedTo: BATCH_EXECUTOR_ADDRESS,
+    delegatedTo: executor,
   })
 })
 

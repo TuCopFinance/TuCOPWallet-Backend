@@ -41,11 +41,10 @@ describe('CORS', () => {
 
     it('allows requests with no Origin (mobile / curl / server-to-server)', async () => {
       // No Origin header set; the actual POST then falls through to the route
-      // handler which 400s on missing body. The cors check passes regardless.
+      // handler, which is off by default. The cors check passes regardless.
       const res = await request(app).post('/api/wri/delegate-relay').send({})
-      // 400 from the handler, not a cors-rejection 5xx. Proves the cors layer
-      // did not block.
-      expect(res.status).toBe(400)
+      // The handler's own answer proves the cors layer did not block.
+      expect(res.body).toEqual({ error: 'activation disabled' })
     })
 
     it('also strictly enforces on /hooks-api/triggerShortcut', async () => {

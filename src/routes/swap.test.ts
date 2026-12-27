@@ -1,4 +1,5 @@
 import request from 'supertest'
+import { _resetParsedEnvForTests } from '../lib/env'
 import { app } from '../app'
 import { swapQuoteRefusalsTotal, swapQuoteRouteTotal } from '../lib/metrics'
 import { _resetSquidBreakerForTests } from '../lib/squid'
@@ -104,6 +105,7 @@ beforeEach(() => {
 
 const mockGetPermit2AllowanceInfo: jest.Mock = jest.fn()
 const mockIsEip7702Delegated: jest.Mock = jest.fn()
+const mockReadDelegation: jest.Mock = jest.fn()
 const mockGetErc20Allowance: jest.Mock = jest.fn()
 jest.mock('../lib/uniswapV4Executor', () => {
   const actual = jest.requireActual('../lib/uniswapV4Executor')
@@ -115,6 +117,7 @@ jest.mock('../lib/uniswapV4Executor', () => {
       spender?: `0x${string}`,
     ) => mockGetPermit2AllowanceInfo(user, token, spender),
     isEip7702Delegated: (user: `0x${string}`) => mockIsEip7702Delegated(user),
+    readWalletDelegation: (user: `0x${string}`) => mockReadDelegation(user),
     getErc20Allowance: (
       token: `0x${string}`,
       owner: `0x${string}`,
@@ -172,6 +175,19 @@ function squidResponse(extra: Record<string, unknown> = {}): Response {
     { status: 200, headers: { 'content-type': 'application/json' } },
   )
 }
+
+function openActivation(): void {
+  process.env.WRI_DELEGATE_RELAY_ENABLED = 'true'
+  process.env.WRI_BATCH_EXECUTOR_ADDRESS = '0x00000000000000000000000000000000000E0002'
+  _resetParsedEnvForTests()
+}
+
+afterEach(() => {
+  if (!process.env.WRI_BATCH_EXECUTOR_ADDRESS) return
+  delete process.env.WRI_DELEGATE_RELAY_ENABLED
+  delete process.env.WRI_BATCH_EXECUTOR_ADDRESS
+  _resetParsedEnvForTests()
+})
 
 describe('GET /api/swap/quote', () => {
   const ORIGINAL_ENV = { ...process.env }
@@ -1427,6 +1443,8 @@ describe('GET /api/swap/quote', () => {
       mockGetMentoQuote.mockResolvedValue(null)
       mockIsEip7702Delegated.mockReset()
       mockIsEip7702Delegated.mockResolvedValue(false)
+      mockReadDelegation.mockReset()
+      mockReadDelegation.mockResolvedValue('none')
       mockGetErc20Allowance.mockReset()
     })
 
@@ -1680,6 +1698,14 @@ describe('GET /api/swap/quote', () => {
         it('a 7702 wallet gets the total and its accepted loss counts', async () => {
           mockIsEip7702Delegated.mockResolvedValue(true)
           const res = await sell({ acceptedImpactBps: '600' })
+          expect(res.body.price_impact).toMatchObject({ total_loss_bps: 648, reference: 'squid' })
+          expect(mockAssessPriceImpact.mock.calls[0][0].acceptedBps).toBe(600)
+        })
+
+        it('so does a plain wallet that will delegate', async () => {
+          openActivation()
+          const res = await sell({ acceptedImpactBps: '600', activateFirst: 'true' })
+          expect(res.status).toBe(502)
           expect(res.body.price_impact).toMatchObject({ total_loss_bps: 648, reference: 'squid' })
           expect(mockAssessPriceImpact.mock.calls[0][0].acceptedBps).toBe(600)
         })
@@ -2286,6 +2312,66 @@ describe('GET /api/swap/quote', () => {
       expect(res.body.details.fee).toEqual({ percentage: '0.5', collection: 'in_swap', recipient: COLLECTOR })
       expect(mockGetErc20Allowance).toHaveBeenCalledWith(COPM, USER, PERMIT2)
       expect(await routeCount('uniswap_v4_v3', 'fallback')).toBe(before + 1)
+    })
+
+    describe('a wallet that will delegate (activateFirst)', () => {
+      const buyPesos = (extra: Record<string, string> = {}) =>
+        request(app).get('/api/swap/quote?' + paramsTo({ sellToken: USDC, buyToken: COPM, ...extra }))
+      beforeEach(() => {
+        openActivation()
+        process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
+        process.env.SQUID_INTEGRATOR_FEE_ADDRESS = COLLECTOR
+        process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = '0.5'
+        mockGetErc20Allowance.mockResolvedValue(0n)
+        mockGetMixedQuote.mockResolvedValue({ amountOut: 3_400n * 10n ** 18n, gasEstimate: 1n })
+        fetchSpy.mockImplementation(async () => new Response('', { status: 502 }))
+      })
+
+      it('gets the same batch as a delegated wallet, marked needsActivation', async () => {
+        const plain = await buyPesos({ activateFirst: 'true' })
+        mockReadDelegation.mockResolvedValue('current')
+        const delegated = await buyPesos({ activateFirst: 'true' })
+        expect(plain.status).toBe(200)
+        expect(delegated.status).toBe(200)
+        expect(plain.body.details.needsActivation).toBe(true)
+        expect(delegated.body.details).not.toHaveProperty('needsActivation')
+        expect(plain.body.details.batchCalls.map((c: { to: string }) => c.to)).toEqual([
+          USDC,
+          PERMIT2,
+          UNIVERSAL_ROUTER,
+        ])
+        expect(plain.body.details.fee).toEqual(delegated.body.details.fee)
+        expect(plain.body.details.price_impact).toEqual(delegated.body.details.price_impact)
+        expect(plain.body.unvalidatedSwapTransaction.buyAmount).toBe(
+          delegated.body.unvalidatedSwapTransaction.buyAmount,
+        )
+      })
+
+      it('moves a wallet on the first executor before it runs a batch', async () => {
+        mockReadDelegation.mockResolvedValue('legacy')
+        expect((await buyPesos({ activateFirst: 'true' })).body.details.needsActivation).toBe(true)
+      })
+
+      it('lets that wallet run its batch as it is while nobody is activated', async () => {
+        mockReadDelegation.mockResolvedValue('legacy')
+        process.env.WRI_DELEGATE_RELAY_ENABLED = 'false'
+        const res = await buyPesos({ activateFirst: 'true' })
+        expect(res.status).toBe(200)
+        expect(res.body.details).not.toHaveProperty('needsActivation')
+      })
+
+      it.each<[string, Record<string, string>, string, string]>([
+        ['the wallet does not ask for it', {}, 'none', 'true'],
+        ['the wallet says false', { activateFirst: 'false' }, 'none', 'true'],
+        ['the wallet has other code', { activateFirst: 'true' }, 'other', 'true'],
+        ['nobody is being activated', { activateFirst: 'true' }, 'none', 'false'],
+      ])('is not offered when %s', async (_label, extra, delegation, open) => {
+        mockReadDelegation.mockResolvedValue(delegation)
+        process.env.WRI_DELEGATE_RELAY_ENABLED = open
+        const res = await buyPesos(extra)
+        expect(res.status).toBe(502)
+        expect(res.body.code).toBe('swap_unavailable')
+      })
     })
 
     it('USDT -> COPm keeps the single V4 pool path only (no V4+V3 attempt)', async () => {

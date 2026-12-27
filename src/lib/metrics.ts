@@ -31,11 +31,11 @@ export const wriRelayRateLimitedTotal = new Counter({
   registers: [metricsRegistry],
 })
 
-// WRI relay tx submission counters. Labels: outcome (delegated,
-// already_delegated, reverted, unconfirmed, submission_failed).
+// WRI relay outcomes. Labels: outcome (delegated, already_delegated, or the
+// error text of the refusal with underscores).
 export const wriRelayTxOutcomeTotal = new Counter({
   name: 'wri_relay_tx_outcome_total',
-  help: 'Total /api/wri/delegate-relay tx submission outcomes',
+  help: 'Total /api/wri/delegate-relay answers by outcome',
   labelNames: ['outcome'],
   registers: [metricsRegistry],
 })
