@@ -62,8 +62,7 @@ function isTimeoutLike(err: UpstreamError | undefined): boolean {
 
 // Identity and credential fields are blanked wherever they sit in event data,
 // and the end user's IP never leaves the process.
-const SENSITIVE_KEY_RE =
-  /^(cedula|document.*|full_?name|holder.*|.*session.*|.*signature.*|authorization|cookie|set-cookie)$/i
+const SENSITIVE_KEY_RE = /cedula|document|full_?name|holder|session|signature|authorization|cookie/i
 // Only as objects: the ramp order sides. The SDK's own string `origin` stays.
 const SENSITIVE_OBJECT_KEYS = new Set(['origin', 'destination'])
 const CLIENT_IP_KEYS = new Set([

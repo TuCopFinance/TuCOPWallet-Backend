@@ -98,6 +98,8 @@ describe('beforeSend', () => {
             destination: { ownership: 'own' },
           },
           partySession: 'tps_secret',
+          payer_cedula: '5550001111',
+          recipient_full_name: 'Carlos Ruiz',
           order_id: 'ord_1',
           deep: { a: { b: { c: { d: { e: { f: { g: 'Perez' } } } } } } },
         },
@@ -111,7 +113,7 @@ describe('beforeSend', () => {
       {} as EventHint,
     )
     const json = JSON.stringify(out)
-    expect(json).not.toMatch(/1234567890|9876543210|Perez|Gomez|tps_secret|0xsig|203\.0\.113\.9/)
+    expect(json).not.toMatch(/1234567890|9876543210|5550001111|Perez|Gomez|Ruiz|tps_secret|0xsig|203\.0\.113\.9/)
     expect(out?.extra?.order_id).toBe('ord_1')
     expect((out?.extra?.body as { destination: unknown }).destination).toBe('<redacted>')
     expect((out?.contexts?.trace as { origin: unknown }).origin).toBe('auto.http.otel.http')
