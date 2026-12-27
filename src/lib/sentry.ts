@@ -2,7 +2,7 @@ import * as Sentry from '@sentry/node'
 import type { Breadcrumb, ErrorEvent, Event, EventHint } from '@sentry/node'
 import { readSentryEnv, type SentryEnv } from './env'
 import { createLogger } from './logger'
-import { redactUrl, scrubDeep, scrubString } from './redact'
+import { REDACTED, redactUrl, scrubString } from './redact'
 
 const log = createLogger('lib:sentry')
 
@@ -60,9 +60,46 @@ function isTimeoutLike(err: UpstreamError | undefined): boolean {
   return name === 'AbortError' || name === 'TimeoutError' || err?.code === 'ECONNRESET'
 }
 
+// Identity and credential fields are blanked wherever they sit in event data,
+// and the end user's IP never leaves the process.
+const SENSITIVE_KEY_RE =
+  /^(cedula|document.*|full_?name|holder.*|.*session.*|.*signature.*|authorization|cookie|set-cookie)$/i
+// Only as objects: the ramp order sides. The SDK's own string `origin` stays.
+const SENSITIVE_OBJECT_KEYS = new Set(['origin', 'destination'])
+const CLIENT_IP_KEYS = new Set([
+  'http.client_ip',
+  'client.address',
+  'client.ip',
+  'net.peer.ip',
+  'net.sock.peer.addr',
+  'ip_address',
+])
+const MAX_DEPTH = 6
+
+export function scrubData<T>(value: T, depth = 0): T {
+  if (value == null) return value
+  if (typeof value === 'string') return scrubString(value) as unknown as T
+  if (typeof value !== 'object') return value
+  if (depth > MAX_DEPTH) return REDACTED as unknown as T
+  if (Array.isArray(value)) {
+    return value.map((v) => scrubData(v, depth + 1)) as unknown as T
+  }
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const key = k.toLowerCase()
+    if (CLIENT_IP_KEYS.has(key)) continue
+    if (SENSITIVE_KEY_RE.test(key) || (SENSITIVE_OBJECT_KEYS.has(key) && typeof v === 'object' && v !== null)) {
+      out[k] = REDACTED
+      continue
+    }
+    out[k] = scrubData(v, depth + 1)
+  }
+  return out as T
+}
+
 export function scrubBreadcrumb(crumb: Breadcrumb): Breadcrumb {
   if (crumb.message) crumb.message = scrubString(crumb.message)
-  if (crumb.data) crumb.data = scrubDeep(crumb.data)
+  if (crumb.data) crumb.data = scrubData(crumb.data)
   return crumb
 }
 
@@ -102,11 +139,15 @@ export function scrubEvent<T extends Event>(event: T): T {
     if (ex.value) ex.value = scrubString(ex.value)
   }
   if (event.breadcrumbs) event.breadcrumbs = event.breadcrumbs.map(scrubBreadcrumb)
-  if (event.extra) event.extra = scrubDeep(event.extra)
-  if (event.contexts) event.contexts = scrubDeep(event.contexts)
-  if (event.tags) event.tags = scrubDeep(event.tags)
+  if (event.extra) event.extra = scrubData(event.extra)
+  if (event.contexts) event.contexts = scrubData(event.contexts)
+  if (event.tags) event.tags = scrubData(event.tags)
+  if (event.user) {
+    delete event.user.ip_address
+    event.user = scrubData(event.user)
+  }
   for (const span of event.spans ?? []) {
-    if (span.data) span.data = scrubDeep(span.data)
+    if (span.data) span.data = scrubData(span.data)
     if (span.description) span.description = scrubString(span.description)
   }
   return event
