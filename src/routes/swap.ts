@@ -1452,7 +1452,7 @@ async function runQuote(
             })
         if (held) {
           const min = upstream.route?.estimate?.toAmountMin
-          const guaranteed = typeof min === 'string' && /^\d+$/.test(min) ? BigInt(min) : BigInt(squidToAmount)
+          const guaranteed = typeof min === 'string' && /^\d+$/.test(min) ? BigInt(min) : null
           if (noteImpact('squid', held, undefined, guaranteed)) throw new SquidLossTooHighError()
           noteServedImpact(providerPayload, held)
         }
