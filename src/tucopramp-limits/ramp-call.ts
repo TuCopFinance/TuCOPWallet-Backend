@@ -27,19 +27,21 @@ export interface RampCallInit {
 
 // Calls to TuCOPRamp made by this backend itself, outside the proxy. Inside a
 // user request the user's public IP goes along (from the request context);
-// a background job has no context and sends none.
+// a background job has no context and sends none. Consumer-level reads such as
+// rates and the event feed pass noClientIp: they only fill a shared cache, so
+// the ramp must not count them against whichever user triggered the refill.
 export async function rampFetch(
   caller: RampCaller,
   url: string,
   init: RampCallInit,
   timeoutMs: number,
-  opts: { primary?: boolean } = {},
+  opts: { primary?: boolean; noClientIp?: boolean } = {},
 ): Promise<Response> {
   const ctx = getRequestContext()
   const headers = new Headers(init.headers)
   const rampId = rampRequestId(opts.primary === true)
   headers.set('X-Request-Id', rampId)
-  const clientIp = ctx?.clientIp ?? null
+  const clientIp = opts.noClientIp === true ? null : (ctx?.clientIp ?? null)
   if (clientIp) headers.set('X-TuCOPRamp-Client-IP', clientIp)
   else headers.delete('X-TuCOPRamp-Client-IP')
   const startedAt = Date.now()

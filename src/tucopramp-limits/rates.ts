@@ -64,6 +64,7 @@ export async function fiatPerUsdc(currency: string, now: number = Date.now()): P
       `${upstream.replace(/\/+$/, '')}/direct/rates${query}`,
       { method: 'GET', headers: { 'X-TuCOPRamp-Key': key } },
       TIMEOUT_MS,
+      { noClientIp: true },
     )
     if (!res.ok) throw new Error(`rates answered ${res.status}`)
     const body = (await res.json()) as { rate?: { value?: unknown; quote?: unknown; observed_at?: unknown } }

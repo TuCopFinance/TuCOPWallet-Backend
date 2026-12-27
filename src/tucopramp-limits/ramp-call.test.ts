@@ -59,6 +59,14 @@ describe('rampFetch', () => {
     expect(after).toBe(before + 1)
   })
 
+  it('a consumer-level read sends no IP even inside a user request', async () => {
+    await runWithRequestContext({ requestId: OURS, clientIp: '181.49.0.9' }, () =>
+      rampFetch('rates', 'https://ramp.test/direct/rates', { method: 'GET', headers: {} }, 1000, { noClientIp: true }),
+    )
+    expect(sent[0]!.has('X-TuCOPRamp-Client-IP')).toBe(false)
+    expect(JSON.parse(String(logWarn.mock.calls[0][0]))).toMatchObject({ caller: 'rates', sent_ip: false, request_id: OURS })
+  })
+
   it('a failed call is still counted and logged with status 0', async () => {
     jest.mocked(global.fetch).mockRejectedValueOnce(new Error('down'))
     await expect(call()).rejects.toThrow('down')
