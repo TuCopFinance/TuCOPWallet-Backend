@@ -14,13 +14,14 @@ import {
 import {
   NEERU_CONTRACT_CREATED_AT_ISO,
   NEERU_DEPOSIT_TOKEN_ADDRESS,
+  NEERU_FREE_WINDOW_SECS,
   NEERU_MANAGE_URL,
   NEERU_TERMS_URL,
   hooksApiConfigured,
   categoryImageUrl,
 } from '../config'
 import { NEERU_APP_ID } from './shortcuts'
-import { readMinAmount } from './trigger'
+import { readMinAmount, readPenaltyBps } from './trigger'
 import type { EarnPosition, NetworkId } from './types'
 
 const log = createLogger('hooks-api:neeru:positions')
@@ -57,6 +58,7 @@ interface CatalogueSnapshot {
   categories: CategoryRead[]
   token: TokenInfo
   minAmount: bigint | null
+  penaltyBps: number | null
 }
 
 interface OpenRow {
@@ -248,18 +250,8 @@ async function fetchCatalogueUncached(
 
   const calls = [...categoryCalls, ...tokenCalls]
   // Started next to the multicall so a cold catalogue pays one round trip.
-  let minTimer: NodeJS.Timeout | undefined
-  const minAmountRead: Promise<bigint | null> = Promise.race([
-    readMinAmount(deps.rpc),
-    new Promise<never>((_, reject) => {
-      minTimer = setTimeout(() => reject(new Error('timeout')), MIN_READ_TIMEOUT_MS)
-    }),
-  ])
-    .catch((err: unknown) => {
-      log.warn(`minimum read failed: ${err instanceof Error ? err.name : 'unknown'}`)
-      return null
-    })
-    .finally(() => clearTimeout(minTimer))
+  const minAmountRead = optionalRead(readMinAmount(deps.rpc), 'minimum')
+  const penaltyRead = optionalRead(readPenaltyBps(deps.rpc), 'read c')
   const results = (await deps.rpc.multicall({
     contracts: calls as unknown as Parameters<
       NeeruIndexerRpcClient['multicall']
@@ -283,14 +275,33 @@ async function fetchCatalogueUncached(
   // Optional on the wire: a failed read leaves the field out instead of
   // failing the whole catalogue.
   const minAmount = await minAmountRead
+  const penaltyBps = await penaltyRead
 
   catalogueCache = {
     fetchedAtMs: now(),
     categories,
     token: { decimals, symbol },
     minAmount,
+    penaltyBps,
   }
   return catalogueCache
+}
+
+// Bounded read whose failure leaves its wire field out instead of failing the
+// whole catalogue.
+function optionalRead<T>(read: Promise<T>, label: string): Promise<T | null> {
+  let timer: NodeJS.Timeout | undefined
+  return Promise.race([
+    read,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('timeout')), MIN_READ_TIMEOUT_MS)
+    }),
+  ])
+    .catch((err: unknown) => {
+      log.warn(`${label} read failed: ${err instanceof Error ? err.name : 'unknown'}`)
+      return null
+    })
+    .finally(() => clearTimeout(timer))
 }
 
 async function resolveCategoryCount(
@@ -344,6 +355,9 @@ export interface NeeruCatalogueEntry {
   annualEffectivePercentage: number
   // Smallest deposit, in base units of the deposit token (token.decimals).
   minAmount?: string
+  // Same values as the position detail.
+  penaltyBps?: number
+  freeWindowSecs?: number
 }
 
 export interface NeeruCatalogueSnapshot {
@@ -371,6 +385,8 @@ export async function getNeeruCatalogueSnapshot(
         monthlyRatePercentage: monthly,
         annualEffectivePercentage: annualEffectivePercent(monthly),
         ...(snapshot.minAmount !== null ? { minAmount: snapshot.minAmount.toString() } : {}),
+        ...(snapshot.penaltyBps !== null ? { penaltyBps: snapshot.penaltyBps } : {}),
+        ...(NEERU_FREE_WINDOW_SECS !== null ? { freeWindowSecs: NEERU_FREE_WINDOW_SECS } : {}),
       }
     },
   )

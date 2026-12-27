@@ -215,6 +215,18 @@ export async function readMinAmount(rpc: NeeruIndexerRpcClient): Promise<bigint>
   return BigInt(raw as bigint | number | string)
 }
 
+export async function readPenaltyBps(rpc: NeeruIndexerRpcClient): Promise<number> {
+  const raw = await rpc.readContract({
+    address: CONTRACT_ADDRESS,
+    abi: HOOKS_READ_ABI,
+    functionName: FN.c,
+    args: [] as const,
+  })
+  const bps = Number(BigInt(raw as bigint | number | string))
+  if (!Number.isInteger(bps) || bps < 0 || bps > 10_000) throw new Error('out of range')
+  return bps
+}
+
 export async function buildDepositTxs(
   args: BuildDepositTxsArgs,
 ): Promise<{ transactions: ShortcutTransaction[] }> {
