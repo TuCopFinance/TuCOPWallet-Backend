@@ -91,6 +91,17 @@ beforeEach(() => {
   mockAssessPriceImpact.mockResolvedValue(NO_IMPACT_REFERENCE)
 })
 
+const actualAnchor = jest.requireActual('../lib/swapMarketAnchor')
+const mockMarketQuote: jest.Mock = jest.fn()
+jest.mock('../lib/swapMarketAnchor', () => ({
+  ...jest.requireActual('../lib/swapMarketAnchor'),
+  marketQuote: (...args: unknown[]) => mockMarketQuote(...args),
+}))
+beforeEach(() => {
+  mockMarketQuote.mockReset()
+  mockMarketQuote.mockResolvedValue(null)
+})
+
 const mockGetPermit2AllowanceInfo: jest.Mock = jest.fn()
 const mockIsEip7702Delegated: jest.Mock = jest.fn()
 const mockGetErc20Allowance: jest.Mock = jest.fn()
@@ -1428,6 +1439,65 @@ describe('GET /api/swap/quote', () => {
       expect(mockGetUniswapV3Quote).not.toHaveBeenCalled()
     })
 
+    describe('cost of a Squid quote (cost_bps)', () => {
+      const lossOf = async (extra: Record<string, string> = {}) => {
+        const res = await request(app).get('/api/swap/quote?' + paramsTo(extra))
+        expect(res.status).toBe(200)
+        expect(res.body.details.swapProvider).toBe('squid')
+        return res.body.details.price_impact
+      }
+      beforeEach(() => {
+        fetchSpy.mockImplementation(async () => squidRouted(SQUID_ROUTER))
+      })
+
+      it('is measured against the market price of a small amount', async () => {
+        // 1 USDC -> 0.998 USDT against 1.003 at market.
+        mockMarketQuote.mockResolvedValue({ amountOut: 5_015_000n, source: 'mento' })
+        expect(await lossOf()).toMatchObject({
+          cost_bps: 50,
+          cost_reference: 'mento',
+          off_market_bps: null,
+          provider: 'squid',
+        })
+        expect(mockMarketQuote).toHaveBeenCalledWith(USDC, USDT, 5_000_000n)
+      })
+
+      it('is 0 when the quote beats the market', async () => {
+        mockMarketQuote.mockResolvedValue({ amountOut: 4_900_000n, source: 'squid' })
+        expect(await lossOf()).toMatchObject({ cost_bps: 0, cost_reference: 'squid' })
+      })
+
+      it('never refuses a quote nor fills the loss clients refuse on', async () => {
+        mockMarketQuote.mockResolvedValue({ amountOut: 10_000_000n, source: 'mento' })
+        expect(await lossOf()).toMatchObject({ cost_bps: 5010, total_loss_bps: null, reference: null })
+      })
+
+      it('does not hold the quote for a slow reference', async () => {
+        mockMarketQuote.mockReturnValue(new Promise(() => undefined))
+        const start = Date.now()
+        expect(await lossOf()).toMatchObject({ cost_bps: null, cost_reference: null })
+        expect(Date.now() - start).toBeLessThan(3_000)
+      })
+
+      it.each<[string, () => void, Record<string, string>]>([
+        ['there is no reference', () => undefined, {}],
+        ['the reference fails', () => mockMarketQuote.mockRejectedValue(new Error('rpc')), {}],
+        [
+          'the token has no reference amount',
+          () => mockMarketQuote.mockResolvedValue({ amountOut: 1n, source: 'mento' }),
+          { sellToken: '0x471ece3750da237f93b8e339c536989b8978a438' },
+        ],
+        [
+          'a native token is sold',
+          () => mockMarketQuote.mockResolvedValue({ amountOut: 1n, source: 'mento' }),
+          { sellIsNative: 'true' },
+        ],
+      ])('is null when %s', async (_name, arrange, extra) => {
+        arrange()
+        expect(await lossOf(extra)).toMatchObject({ cost_bps: null, cost_reference: null })
+      })
+    })
+
     describe('two steps to Pesos (twoStep)', () => {
       interface Sent {
         fromAddress: string
@@ -1460,6 +1530,7 @@ describe('GET /api/swap/quote', () => {
 
       beforeEach(() => {
         _resetMarketAnchorForTests()
+        mockMarketQuote.mockImplementation(actualAnchor.marketQuote)
         process.env.SWAP_TWO_STEP_SECRET = 'test-secret-test-secret-test-secret'
         process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
         process.env.SQUID_INTEGRATOR_FEE_ADDRESS = COLLECTOR
@@ -1522,7 +1593,7 @@ describe('GET /api/swap/quote', () => {
         expect(firstStepOnSquid()).toHaveLength(0)
       })
 
-      it('without the param the refusal stays as it was, from one Squid call', async () => {
+      it('without the param the refusal stays as it was, with no USDT quote for the user', async () => {
         const res = await request(app).get(toPesos())
         expect(res.status).toBe(502)
         expect(res.body).toEqual({
@@ -1535,7 +1606,7 @@ describe('GET /api/swap/quote', () => {
           providers_tried: expect.any(Array),
           reason_detail: 'no_price',
         })
-        expect(sent()).toHaveLength(1)
+        expect(sent().filter((q) => q.fromAddress === USER)).toHaveLength(1)
       })
 
       it('a buyAmount request can not ask for two steps', async () => {

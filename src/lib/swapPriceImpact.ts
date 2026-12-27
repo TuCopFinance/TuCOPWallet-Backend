@@ -161,6 +161,28 @@ function impactAt(sellAmount: bigint, amountOut: bigint, ref: { amountIn: bigint
   return Math.max(0, 10_000 - Number(ratioBps))
 }
 
+// Total loss of a quote already net of our fee against the market price of a
+// small amount. For display only: on a Squid route the market price can come
+// from Squid itself, which can't show a rate that is off market. null when it
+// can't be measured.
+export async function lossAgainstMarket(input: {
+  sellToken: string
+  sellAmount: bigint
+  marketAt: (amountIn: bigint) => Promise<MarketAnswer>
+}): Promise<((amountOut: bigint) => { totalLossBps: number; reference: LossReference }) | null> {
+  const amountIn = REFERENCE_AMOUNT[input.sellToken.toLowerCase()]
+  if (amountIn === undefined || input.sellAmount <= 0n) return null
+  const answer = await input.marketAt(amountIn).catch(() => null)
+  if (answer === null) return null
+  const market = typeof answer === 'bigint' ? answer : answer.amountOut
+  if (market <= 0n) return null
+  const reference = typeof answer === 'bigint' ? 'market' : answer.source
+  return (amountOut) => ({
+    totalLossBps: impactAt(input.sellAmount, amountOut, { amountIn, amountOut: market }),
+    reference,
+  })
+}
+
 // Impact that keeps the total loss at `totalBps` given the market gap.
 function impactForTotal(totalBps: number, offBps: number): number {
   if (offBps >= totalBps) return 0

@@ -229,6 +229,11 @@ function totalImpact(input: {
   }
 }
 
+// The figure to show, under the same name every served quote uses.
+function withCost(impact: TotalImpact) {
+  return { ...impact, cost_bps: impact.total_loss_bps, cost_reference: impact.reference }
+}
+
 function refuse(
   base: TwoStepOutcome,
   impact: TotalImpact,
@@ -488,7 +493,7 @@ async function runFirstStep(
       ...firstBody,
       details: {
         ...firstBody.details,
-        price_impact: impact,
+        price_impact: withCost(impact),
         ...(mentoOpen !== undefined ? { mentoOpen } : {}),
         ...(mentoNextOpenAt !== undefined ? { mentoNextOpenAt } : {}),
         next_leg: {
@@ -572,7 +577,7 @@ async function runSecondStep(
   const body = second.outcome.body as QuoteBody
   return {
     status: 200,
-    body: { ...body, details: { ...body.details, price_impact: impact } },
+    body: { ...body, details: { ...body.details, price_impact: withCost(impact) } },
   }
 }
 
