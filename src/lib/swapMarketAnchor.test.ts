@@ -82,7 +82,7 @@ describe('fees Squid takes on its own', () => {
     amount,
     token: { address, symbol: 'any', decimals: 6 },
   })
-  const answer = (toAmount: string, feeCosts?: unknown[]): void => {
+  const answer = (toAmount: string, feeCosts?: unknown): void => {
     mockGetMentoRoute.mockReturnValue(null)
     mockSquidRoute.mockResolvedValue({ route: { estimate: { toAmount, feeCosts } } })
   }
@@ -102,7 +102,10 @@ describe('fees Squid takes on its own', () => {
     expect((await marketQuote(COPM, USDT, 10n ** 18n, 1))?.amountOut).toBe(5_000_000n)
   })
 
-  it.each<[string, unknown[] | undefined]>([
+  it.each<[string, unknown]>([
+    ['fees that are not a list', { amount: '1' }],
+    ['an empty entry', [null]],
+    ['a fee over 5%', [fee('Integrator fee', '4999999', USDT)]],
     ['no fee detail', undefined],
     ['an empty list', []],
     ['another token', [fee('Integrator fee', '12500', '0x00000000000000000000000000000000000000aa')]],

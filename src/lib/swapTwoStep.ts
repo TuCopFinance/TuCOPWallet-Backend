@@ -158,7 +158,7 @@ async function pesosRate(): Promise<
     copUsdRate(),
   ])
   if (reverse?.source !== 'squid' || !official) return null
-  const rate = { amountIn: reverse.amountOut, amountOut: SMALL_AMOUNT[COPM]! }
+  const rate = { amountIn: reverse.netAmountOut, amountOut: SMALL_AMOUNT[COPM]! }
   const expected =
     (rate.amountIn * 10n ** 12n * official.denominator) / official.numerator
   if (expected <= 0n) return null

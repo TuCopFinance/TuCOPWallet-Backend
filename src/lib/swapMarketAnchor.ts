@@ -8,6 +8,8 @@ const log = createLogger('lib:swapMarketAnchor')
 const ANCHOR_TTL_MS = 60_000
 const ANCHOR_CACHE_MAX = 500
 const CELO_CHAIN = '42220'
+// A reported fee above 1/20 (5%) of the amount is taken as a bad answer.
+const MAX_FEE_DIVISOR = 20n
 // Quote-only probe address: no balance, no allowance, never signs.
 const PROBE_ADDRESS = '0x000000000000000000000000000000000000dEaD'
 
@@ -55,15 +57,21 @@ function beforeFees(
   let sold = 0n
   let bought = 0n
   let unreadable = false
-  for (const fee of feeCosts ?? []) {
-    if (!/^(integrator|service)/i.test(fee.name ?? '')) continue
+  const list: readonly (SquidFeeCost | null)[] = Array.isArray(feeCosts) ? feeCosts : []
+  for (const fee of list) {
+    if (!fee || !/^(integrator|service)/i.test(fee.name ?? '')) continue
     const token = fee.token?.address?.toLowerCase()
     const amount = /^\d+$/.test(fee.amount ?? '') ? BigInt(fee.amount!) : null
     if (amount !== null && token === sellToken.toLowerCase()) sold += amount
     else if (amount !== null && token === buyToken.toLowerCase()) bought += amount
     else unreadable = true
   }
-  const reported = sold < amountIn ? ((out + bought) * amountIn) / (amountIn - sold) : out
+  if (sold * MAX_FEE_DIVISOR > amountIn || bought * MAX_FEE_DIVISOR > out) {
+    unreadable = true
+    sold = 0n
+    bought = 0n
+  }
+  const reported = ((out + bought) * amountIn) / (amountIn - sold)
   if (!unreadable && reported > out) return reported
   if (!unreadableFeesLogged) {
     unreadableFeesLogged = true
