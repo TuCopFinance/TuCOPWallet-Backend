@@ -34,6 +34,7 @@ import {
   maxImpactBps,
   type PriceImpactAssessment,
 } from '../lib/swapPriceImpact'
+import { marketAmountOut } from '../lib/swapMarketAnchor'
 import {
   buildMixedSwapCalldata,
   getMixedQuote,
@@ -1004,7 +1005,23 @@ interface PriceImpactRejection {
   provider: SwapProvider
   impactBps: number | null
   maxBps: number
+  offMarketBps: number | null
   maxSellAmountEstimate: bigint | null
+}
+
+// Percent string (Squid's unit) -> integer bps, for clients that compare numbers.
+function withImpactBps(body: unknown): unknown {
+  const b = body as {
+    unvalidatedSwapTransaction?: { estimatedPriceImpact?: unknown }
+    details?: Record<string, unknown>
+  } | null
+  if (!b?.details || typeof b.details !== 'object') return body
+  const raw = b.unvalidatedSwapTransaction?.estimatedPriceImpact
+  const pct = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN
+  return {
+    ...b,
+    details: { ...b.details, estimatedPriceImpactBps: Number.isFinite(pct) ? Math.round(pct * 100) : null },
+  }
 }
 
 function setEstimatedImpact(payload: unknown, impactBps: number | null): void {
@@ -1123,6 +1140,7 @@ async function runQuote(
         provider,
         impactBps: a.impactBps,
         maxBps: a.maxBps,
+        offMarketBps: a.offMarketBps,
         maxSellAmountEstimate: a.maxSellAmountEstimate,
       })
       log.warn(
@@ -1132,11 +1150,14 @@ async function runQuote(
           pair: pairLabel(input.sellToken, input.buyToken),
           impactBps: a.impactBps,
           maxBps: a.maxBps,
+          offMarketBps: a.offMarketBps,
         }),
       )
     }
     return true
   }
+  const marketAt = (amountIn: bigint): Promise<bigint | null> =>
+    marketAmountOut(input.sellToken, input.buyToken, amountIn)
   let v4Assessment: Promise<PriceImpactAssessment> | null = null
   const assessV4 = (direction: UniswapV4Direction, amountOut: bigint): Promise<PriceImpactAssessment> =>
     (v4Assessment ??= assessPriceImpact({
@@ -1146,6 +1167,7 @@ async function runQuote(
       amountOut,
       routeKey: `uniswap-v4:${direction}`,
       quoteAt: async (amountIn) => (await getUniswapV4Quote(direction, amountIn))?.amountOut ?? null,
+      marketAt,
       feeBps: impactFeeBps,
     }))
 
@@ -1346,6 +1368,7 @@ async function runQuote(
           provider: 'squid',
           impactBps: null,
           maxBps: maxImpactBps(input.sellToken, input.buyToken, impactFeeBps),
+          offMarketBps: null,
           maxSellAmountEstimate: null,
         })
       }
@@ -1447,6 +1470,7 @@ async function runQuote(
               amountOut: v3Quote.amountOut,
               routeKey: `uniswap-v3:${v3Quote.path}`,
               quoteAt: async (amountIn) => (await quoteV3Path(v3Quote.path, amountIn)).amountOut,
+              marketAt,
               feeBps: impactFeeBps,
             })
           : null
@@ -1493,6 +1517,7 @@ async function runQuote(
               amountOut: mixedQuote.amountOut,
               routeKey: `uniswap-v4-v3:${input.sellToken.toLowerCase()}>${input.buyToken.toLowerCase()}`,
               quoteAt: async (amountIn) => (await getMixedQuote(mixedRoute, amountIn))?.amountOut ?? null,
+              marketAt,
               feeBps: impactFeeBps,
             })
           : null
@@ -1724,7 +1749,8 @@ router.get('/api/swap/quote', async (req: Request, res: Response) => {
   const outcome =
     query.buyAmount !== undefined ? await runExactOutQuote(query) : await runQuote(query)
   if (outcome.retryAfter) res.setHeader('Retry-After', outcome.retryAfter)
-  return res.status(outcome.status).json(outcome.body)
+  const body = outcome.status === 200 && swapChainEnabled() ? withImpactBps(outcome.body) : outcome.body
+  return res.status(outcome.status).json(body)
 })
 
 // Enriched-error envelope builder. Pure function so it can be unit tested
@@ -1757,6 +1783,8 @@ function buildSwapErrorEnvelope(input: {
     httpStatus: isRateLimit ? 429 : 502,
     retryAfterSeconds,
     body: {
+      // Kept as is for wallets in stores; price-impact refusals are told
+      // apart by `reason`.
       error: isRateLimit ? 'squid_rate_limited' : 'squid_unavailable',
       message: isRateLimit
         ? 'rate limited by squid, retry'
@@ -1823,7 +1851,12 @@ function priceImpactFields(rejections: readonly PriceImpactRejection[] | undefin
     reason: 'price_impact_too_high',
     price_impact: {
       max_bps: (measured ?? rejections[0]!).maxBps,
-      rejected: rejections.map((r) => ({ provider: r.provider, impact_bps: r.impactBps, max_bps: r.maxBps })),
+      rejected: rejections.map((r) => ({
+        provider: r.provider,
+        impact_bps: r.impactBps,
+        max_bps: r.maxBps,
+        ...(r.offMarketBps !== null ? { off_market_bps: r.offMarketBps } : {}),
+      })),
       max_sell_amount_estimate: best === null ? null : best.toString(),
     },
   }
