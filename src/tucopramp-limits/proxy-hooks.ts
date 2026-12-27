@@ -2,7 +2,7 @@ import { createHash } from 'crypto'
 import type { Pool } from 'pg'
 import { env } from '../lib/env'
 import { createLogger } from '../lib/logger'
-import { Sentry } from '../lib/sentry'
+import { describeError, reportSanitized } from './dead-letters'
 import { isServicePaused, upstreamErrorCode } from '../lib/tucoprampUpstream'
 import { ClientLevelsConfigError, toUnits, type Service } from './config'
 import {
@@ -504,13 +504,15 @@ export async function limitHookFor(req: HookRequest): Promise<LimitHook> {
     return {}
   } catch (err) {
     // Every ramp order is refused while this lasts, so it must page, not just log.
-    Sentry.captureException(err, {
-      tags: { event: 'tucopramp_client_limits_unavailable', config_error: String(err instanceof ClientLevelsConfigError) },
-      extra: { method: req.method, p2p_path: req.p2pPath, platform_path: req.platformPath },
-    })
-    log.warn(
-      `client limits unavailable: ${err instanceof Error ? err.message : String(err)}`,
+    const configError = err instanceof ClientLevelsConfigError
+    reportSanitized(
+      'tucopramp_client_limits_unavailable',
+      err,
+      { config_error: String(configError) },
+      { method: req.method, p2p_path: req.p2pPath, platform_path: req.platformPath },
     )
+    // A config error's text is ours and names the variable to fix.
+    log.warn(`client limits unavailable: ${configError ? (err as Error).message : describeError(err)}`)
     return { reject: UNAVAILABLE }
   }
 }
@@ -524,11 +526,8 @@ export async function runAfter(hook: LimitHook, upstream: ForwardResult): Promis
   } catch (err) {
     // The operation went through upstream but was not counted, so the client
     // has more room than they should until support looks.
-    Sentry.captureException(err, {
-      tags: { event: 'tucopramp_client_limits_accounting_failed' },
-      extra: { upstream_status: upstream.status },
-    })
-    log.warn(`client limits accounting failed: ${err instanceof Error ? err.message : String(err)}`)
+    reportSanitized('tucopramp_client_limits_accounting_failed', err, {}, { upstream_status: upstream.status })
+    log.warn(`client limits accounting failed: ${describeError(err)}`)
     return null
   }
 }

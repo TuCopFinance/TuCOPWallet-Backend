@@ -1,5 +1,5 @@
 const mockCapture = jest.fn()
-jest.mock('../lib/sentry', () => ({ Sentry: { captureException: (...a: unknown[]) => mockCapture(...a) } }))
+jest.mock('../lib/sentry', () => ({ Sentry: { captureMessage: (...a: unknown[]) => mockCapture(...a) } }))
 
 import { _resetReportsForTests, accountBestEffort, reportLimitsFailure } from './report'
 
@@ -16,9 +16,13 @@ describe('reportLimitsFailure', () => {
     reportLimitsFailure('e', err, { service: 'withdraw' }, 60_000)
     reportLimitsFailure('e', err, { service: 'deposit' }, 10 * 60_000)
     expect(mockCapture).toHaveBeenCalledTimes(3)
+    expect(mockCapture.mock.calls[0]![0]).toBe('e')
     expect(mockCapture.mock.calls[0]![1]).toEqual({
-      tags: { feature: 'ramp', action: 'client_limits', event: 'e', service: 'deposit' },
+      level: 'error',
+      tags: { event: 'e', error: 'Error', feature: 'ramp', action: 'client_limits', service: 'deposit' },
+      extra: undefined,
     })
+    expect(JSON.stringify(mockCapture.mock.calls)).not.toContain('db down')
   })
 })
 

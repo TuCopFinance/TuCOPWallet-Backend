@@ -1,6 +1,5 @@
 import { createLogger } from '../lib/logger'
-import { Sentry } from '../lib/sentry'
-import { describeError } from './dead-letters'
+import { describeError, reportSanitized } from './dead-letters'
 
 const log = createLogger('tucopramp-limits:report')
 
@@ -21,7 +20,7 @@ export function reportLimitsFailure(
   const last = lastSent.get(key)
   if (last !== undefined && now - last < WINDOW_MS) return
   lastSent.set(key, now)
-  Sentry.captureException(err, { tags: { feature: 'ramp', action: 'client_limits', event, ...tags } })
+  reportSanitized(event, err, { feature: 'ramp', action: 'client_limits', ...tags })
 }
 
 export function _resetReportsForTests(): void {

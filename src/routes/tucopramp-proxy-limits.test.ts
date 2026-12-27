@@ -93,6 +93,7 @@ jest.mock('../tucopramp-limits/pauses', () => ({
 }))
 
 const mockCaptureException = jest.fn()
+const mockCaptureMessage = jest.fn()
 jest.mock('../lib/sentry', () => {
   const actual = jest.requireActual('../lib/sentry')
   return {
@@ -100,6 +101,7 @@ jest.mock('../lib/sentry', () => {
     Sentry: {
       ...actual.Sentry,
       captureException: (...args: unknown[]) => mockCaptureException(...args),
+      captureMessage: (...args: unknown[]) => mockCaptureMessage(...args),
     },
   }
 })
@@ -283,7 +285,7 @@ describe('limits off', () => {
     expect(res.status).toBe(201)
     expect(res.body.id).toBe('dep_9')
     await _settleRecordingsForTests()
-    expect(mockCaptureException).toHaveBeenCalled()
+    expect(mockCaptureMessage).toHaveBeenCalled()
   })
 })
 
@@ -355,7 +357,7 @@ describe('ownership from the app listing its accounts', () => {
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ data: [{ id: 'r_1' }] })
     await _settleRecordingsForTests()
-    expect(mockCaptureException).toHaveBeenCalled()
+    expect(mockCaptureMessage).toHaveBeenCalled()
   })
 
   it('does not record from a single account or other listings', async () => {
@@ -986,21 +988,24 @@ describe('Sentry on limits failures', () => {
     engine.reserve.mockRejectedValue(new Error('pool exhausted'))
     const res = await postOrder()
     expect(res.status).toBe(503)
-    expect(mockCaptureException).toHaveBeenCalledTimes(1)
-    const [err, ctx] = mockCaptureException.mock.calls[0]
-    expect((err as Error).message).toBe('pool exhausted')
+    expect(mockCaptureMessage).toHaveBeenCalledTimes(1)
+    const [event, ctx] = mockCaptureMessage.mock.calls[0]
+    expect(event).toBe('tucopramp_client_limits_unavailable')
     expect(ctx).toEqual({
-      tags: { event: 'tucopramp_client_limits_unavailable', config_error: 'false' },
+      level: 'error',
+      tags: { event: 'tucopramp_client_limits_unavailable', error: 'Error', config_error: 'false' },
       extra: { method: 'POST', p2p_path: '/p2p/onramp/orders', platform_path: null },
     })
+    expect(JSON.stringify(mockCaptureMessage.mock.calls)).not.toContain('pool exhausted')
   })
 
   it('tags a bad levels config as a config error', async () => {
     engine.check.mockRejectedValue(new ClientLevelsConfigError('RAMP_CLIENT_LEVELS_JSON is not valid JSON'))
     const res = await postOrder('/api/tucopramp/p2p/onramp/quote')
     expect(res.status).toBe(503)
-    expect(mockCaptureException.mock.calls[0][1].tags).toEqual({
+    expect(mockCaptureMessage.mock.calls[0][1].tags).toEqual({
       event: 'tucopramp_client_limits_unavailable',
+      error: 'ClientLevelsConfigError',
       config_error: 'true',
     })
   })
@@ -1010,19 +1015,22 @@ describe('Sentry on limits failures', () => {
     engine.confirm.mockRejectedValue(new Error('db down'))
     const res = await postOrder()
     expect(res.status).toBe(200)
-    expect(mockCaptureException).toHaveBeenCalledTimes(1)
-    const [err, ctx] = mockCaptureException.mock.calls[0]
-    expect((err as Error).message).toBe('db down')
+    expect(mockCaptureMessage).toHaveBeenCalledTimes(1)
+    const [event, ctx] = mockCaptureMessage.mock.calls[0]
+    expect(event).toBe('tucopramp_client_limits_accounting_failed')
     expect(ctx).toEqual({
-      tags: { event: 'tucopramp_client_limits_accounting_failed' },
+      level: 'error',
+      tags: { event: 'tucopramp_client_limits_accounting_failed', error: 'Error' },
       extra: { upstream_status: 200 },
     })
+    expect(JSON.stringify(mockCaptureMessage.mock.calls)).not.toContain('db down')
   })
 
   it('does not page on a normal refusal', async () => {
     engine.reserve.mockResolvedValue({ ok: false, violation: VIOLATION })
     expect((await postOrder()).status).toBe(409)
     expect(mockCaptureException).not.toHaveBeenCalled()
+    expect(mockCaptureMessage).not.toHaveBeenCalled()
   })
 })
 
