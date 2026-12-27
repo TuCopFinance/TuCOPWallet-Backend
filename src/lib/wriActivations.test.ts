@@ -10,6 +10,7 @@ import {
   releaseDropped,
   reserveActivation,
   settleActivation,
+  settleLate,
   withSendLock,
 } from './wriActivations'
 
@@ -143,6 +144,39 @@ suite('activation limits, on a real Postgres', () => {
     expect(await ask(2, { maxCostWei: 200n })).toHaveProperty('id')
     const { rows } = await pool.query('SELECT status, tx_hash, cost_wei FROM wri_activations WHERE id = $1', [first.id])
     expect(rows[0]).toEqual({ status: 'delegated', tx_hash: '0xabc', cost_wei: '300' })
+  })
+
+  it('counts the real cost of a transaction that was mined late', async () => {
+    const [late, reverted, missing] = (await Promise.all(
+      [1, 2, 3].map((n) => ask(n, { maxCostWei: 300n })),
+    )) as Array<{ id: string }>
+    await recordSigned(pool, late!.id, tx('0xaa', 1))
+    await recordSigned(pool, reverted!.id, tx('0xbb', 2))
+    await recordSigned(pool, missing!.id, tx('0xcc', 3))
+    const getTransactionReceipt = jest.fn(async ({ hash }: { hash: Hex }) => {
+      if (hash === '0xcc') throw new TransactionReceiptNotFoundError({ hash })
+      const status = hash === '0xaa' ? 'success' : 'reverted'
+      return { transactionHash: hash, status, gasUsed: 5n, effectiveGasPrice: 10n }
+    })
+    const client = { getTransactionReceipt } as unknown as PublicClient
+
+    // Their own requests may still be waiting.
+    expect(await settleLate(pool, client)).toBe(0)
+    expect(getTransactionReceipt).not.toHaveBeenCalled()
+
+    await pool.query("UPDATE wri_activations SET updated_at = now() - interval '61 seconds'")
+    expect(await ask(4, { maxCostWei: 300n })).toEqual({ refused: 'daily_budget' })
+    expect(await settleLate(pool, client)).toBe(2)
+    const { rows } = await pool.query('SELECT status, cost_wei FROM wri_activations ORDER BY tx_hash')
+    expect(rows).toEqual([
+      { status: 'unverified', cost_wei: '50' },
+      { status: 'reverted', cost_wei: '50' },
+      { status: 'unverified', cost_wei: '300' },
+    ])
+    expect(await ask(4, { maxCostWei: 300n })).toHaveProperty('id')
+    expect(await ask(1)).toEqual({ refused: 'already_used' })
+    await pool.query("UPDATE wri_activations SET updated_at = now() - interval '61 seconds'")
+    expect(await settleLate(pool, client)).toBe(0)
   })
 
   it('signs and sends one at a time, each with its own nonce', async () => {

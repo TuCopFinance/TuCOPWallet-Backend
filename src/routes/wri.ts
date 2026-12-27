@@ -25,6 +25,7 @@ import {
   releaseDropped,
   reserveActivation,
   settleActivation,
+  settleLate,
   withSendLock,
   type ActivationRefusal,
 } from '../lib/wriActivations'
@@ -85,10 +86,6 @@ function getPerIpLimit(): number {
   return Number(parseEnvBigInt('WRI_RELAY_PER_IP_LIMIT', DEFAULT_PER_IP_LIMIT))
 }
 
-// Exported so the sibling /api/wri/fee-adapter-bootstrap route can share the
-// same per-IP tier (both endpoints ultimately pay gas from the same relay
-// hot wallet, so a shared tier is appropriate). Env var name stays
-// WRI_RELAY_PER_IP_LIMIT for continuity.
 export const perIpLimiter = rateLimit({
   windowMs: PER_IP_WINDOW_MS,
   limit: getPerIpLimit,
@@ -445,6 +442,10 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
         relay: relay.account.address,
       })
       if (freed) reservation = await reserveActivation(db, wanted)
+    }
+    if ('refused' in reservation && reservation.refused === 'daily_budget') {
+      const settled = await settleLate(db, relay.publicClient)
+      if (settled > 0) reservation = await reserveActivation(db, wanted)
     }
   } catch (err) {
     log.error('activation reserve failed:', describeError(err))

@@ -21,6 +21,7 @@ const SEND_LOCK_ATTEMPTS = 60
 const SEND_LOCK_RETRY_MS = 250
 const LOOKUP_ATTEMPTS = 3
 const LOOKUP_DELAY_MS = 1_000
+const LATE_BATCH = 20
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -192,6 +193,37 @@ export async function releaseDropped(
     [row.id],
   )
   return rowCount === 1
+}
+
+// Puts the real cost on transactions that were mined after their request
+// stopped waiting. Until then each one holds its maximum in the daily budget.
+// Returns how many were found. The dearest go first: those still at their
+// maximum.
+export async function settleLate(
+  db: Pick<Pool, 'query'>,
+  client: Pick<PublicClient, 'getTransactionReceipt'>,
+): Promise<number> {
+  const { rows } = await db.query<{ id: string; tx_hash: Hex; cost_wei: string }>(
+    `SELECT id::text, tx_hash, cost_wei::text FROM wri_activations
+     WHERE status = 'unverified' AND tx_hash IS NOT NULL
+       AND created_at > now() - interval '24 hours' AND updated_at < now() - interval '1 minute'
+     ORDER BY cost_wei DESC LIMIT ${LATE_BATCH}`,
+  )
+  const settled = await Promise.all(
+    rows.map(async (row) => {
+      const receipt = await client.getTransactionReceipt({ hash: row.tx_hash }).catch(() => null)
+      if (!receipt || receipt.transactionHash.toLowerCase() !== row.tx_hash) return false
+      const costWei = receipt.gasUsed * receipt.effectiveGasPrice
+      if (costWei === BigInt(row.cost_wei)) return false
+      const { rowCount } = await db.query(
+        `UPDATE wri_activations SET status = $2, cost_wei = $3, updated_at = now()
+         WHERE id = $1 AND status = 'unverified'`,
+        [row.id, receipt.status === 'success' ? 'unverified' : 'reverted', costWei.toString()],
+      )
+      return rowCount === 1
+    }),
+  )
+  return settled.filter(Boolean).length
 }
 
 // Without costWei the reserved maximum stays counted.

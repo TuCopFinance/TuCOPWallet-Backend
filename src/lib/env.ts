@@ -288,18 +288,6 @@ const envSchema = z.object({
   // Below this the relay still pays but asks for a top-up.
   WRI_RELAY_LOW_CELO_BALANCE: z.coerce.bigint().optional(),
 
-  // WRI fee-adapter bootstrap (Track C dollarsSpend chicken-and-egg fix).
-  // Kill switch (default off) and per-token adapter contract addresses.
-  // When _ENABLED=true, the endpoint reads adapter addresses for whichever
-  // tokens are configured; missing addresses are silently skipped.
-  WRI_FEE_BOOTSTRAP_ENABLED: z
-    .string()
-    .optional()
-    .default('false')
-    .transform((v) => v === 'true'),
-  WRI_FEE_ADAPTER_USDC: zHexAddress.optional(),
-  WRI_FEE_ADAPTER_USDT: zHexAddress.optional(),
-
   // CORS
   CORS_WRITE_ALLOWED_ORIGINS: z.string().optional().default(''),
 

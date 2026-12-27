@@ -74,6 +74,7 @@ const mockRelease = jest.fn()
 const mockLock = jest.fn()
 const LOCKED = { locked: true }
 const mockHoldsMinimum = jest.fn()
+const mockSettleLate = jest.fn()
 jest.mock('../lib/wriActivations', () => ({
   isUnknownToNetwork: jest.requireActual('../lib/wriActivations').isUnknownToNetwork,
   withSendLock: (_db: unknown, work: (conn: unknown) => unknown) => mockLock(work),
@@ -81,6 +82,7 @@ jest.mock('../lib/wriActivations', () => ({
   releaseDropped: (_db: unknown, _client: unknown, input: unknown) => mockRelease(input),
   reserveActivation: (_db: unknown, input: unknown) => mockReserve(input),
   recordSigned: (conn: unknown, id: string, signed: unknown) => mockRecordSigned(conn, id, signed),
+  settleLate: () => mockSettleLate(),
   settleActivation: (conn: unknown, id: string, outcome: unknown) => mockSettle(id, outcome, conn),
   holdsMinimum: () => mockHoldsMinimum(),
 }))
@@ -343,6 +345,17 @@ describe('POST /api/wri/delegate-relay', () => {
         relay: RELAY_ADDRESS,
       })
       expect(mockReserve).toHaveBeenCalledTimes(2)
+    })
+
+    it.each([
+      ['pays when settling late receipts makes room in the budget', 1, 200, 2],
+      ['stays paused when there was nothing to settle', 0, 503, 1],
+    ])('%s', async (_label, settled, status, asked) => {
+      setupHappyPathDefaults()
+      mockReserve.mockResolvedValueOnce({ refused: 'daily_budget' })
+      mockSettleLate.mockResolvedValue(settled)
+      expect((await post(validBody())).status).toBe(status)
+      expect(mockReserve).toHaveBeenCalledTimes(asked)
     })
 
     it('carries on when the send fails but the network has it', async () => {

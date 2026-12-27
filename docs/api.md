@@ -275,53 +275,7 @@ One-time, sponsored EIP-7702 delegation setup for TuCop's Wallet Relay Infrastru
 
 ### `POST /api/wri/fee-adapter-bootstrap`
 
-One-shot, sponsored `approve(adapter, MAX_UINT256)` on each adapter-only stable the user holds. Solves the WRI Track C chicken-and-egg case: a user whose only dollar balance is in `USDC` or `USDT` (both adapter-only fee currencies on Celo) cannot pay gas on any tx because the adapter contract needs allowance, allowance setting needs an `approve()` tx, and `approve()` needs gas. Without a sponsored bootstrap such a user is stuck. The wallet UI groups `USDC + USDT + USDm` as "Dolares" so users do not see the distinction; reactively calling this endpoint on first action unblocks them transparently.
-
-**Precondition:** the user EOA must already be delegated to TuCop's BatchExecutor (via `/api/wri/delegate-relay`). The endpoint sends a tx to the user EOA calling `BatchExecutor.execute([(token, 0, approve(adapter, MAX_UINT256))])`, so `msg.sender` inside `approve()` is the user EOA, not the relay. The relay only pays gas. Calls without a prior delegation return `412`.
-
-**Request body** (`application/json`):
-
-```json
-{ "address": "0x..." }
-```
-
-**Idempotency:** for each token, if `allowance(user, adapter) >= 2**200` the endpoint short-circuits with `status: "already_approved"` and submits no tx. Re-calling after a successful bootstrap is therefore a free read-path no-op.
-
-**Success response (`200`):**
-
-```json
-{
-  "ok": true,
-  "relayAddress": "0x...",
-  "results": [
-    {
-      "tokenSymbol": "USDC",
-      "tokenAddress": "0xceba9300f2b948710d2653dd7b07f33a8b32118c",
-      "adapterAddress": "0x...",
-      "status": "approved",
-      "txHash": "0x...",
-      "alreadyApproved": false
-    },
-    {
-      "tokenSymbol": "USDT",
-      "tokenAddress": "0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e",
-      "adapterAddress": "0x...",
-      "status": "skipped_no_balance",
-      "txHash": null,
-      "alreadyApproved": false
-    }
-  ]
-}
-```
-
-Per-token `status` values: `approved`, `already_approved`, `skipped_no_balance`, `skipped_no_adapter`, `relay_failed`. The endpoint never partial-fails the whole response - a tx failure on one token is reported in that token's row and other tokens still get processed.
-
-**Error responses:**
-
-- `400` `{ "error": "invalid address" }`
-- `412` `{ "error": "precondition failed: user not delegated to BatchExecutor" }`
-- `500` `{ "error": "internal" }`
-- `503` `{ "error": "fee bootstrap disabled" }` (kill switch) / `relay temporarily unavailable` (relay unavailable) / `no adapter tokens configured`
+Retired. Always answers `503` `{ "error": "fee bootstrap disabled" }`. Network fees can be paid in USDC or USDT without an allowance, so there is nothing to set up.
 
 ### Transaction feed (WRI Track C)
 
