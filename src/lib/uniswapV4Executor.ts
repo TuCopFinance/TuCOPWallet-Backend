@@ -452,6 +452,37 @@ function buildV4SwapInput(
   )
 }
 
+export interface Permit2PermitInput {
+  details: { token: `0x${string}`; amount: bigint; expiration: number; nonce: number }
+  spender: `0x${string}`
+  sigDeadline: bigint
+  signature: `0x${string}`
+}
+
+// Input of the Universal Router PERMIT2_PERMIT command:
+// abi.encode(PermitSingle, bytes signature).
+export function encodePermit2PermitInput(input: Permit2PermitInput): `0x${string}` {
+  if (input.signature.length !== 132 || hexToBytes(input.signature).length !== 65) {
+    throw new Error('permit2Signature is not 65 raw bytes')
+  }
+  return encodeAbiParameters(
+    [PERMIT_SINGLE_TYPE, { type: 'bytes' }],
+    [
+      {
+        details: {
+          token: input.details.token,
+          amount: input.details.amount,
+          expiration: input.details.expiration,
+          nonce: input.details.nonce,
+        },
+        spender: input.spender,
+        sigDeadline: input.sigDeadline,
+      } as unknown as never,
+      input.signature,
+    ],
+  )
+}
+
 export function buildV4SwapCalldata(
   input: BuildV4SwapCalldataInput,
 ): BuiltSwapTx {
@@ -475,23 +506,12 @@ export function buildV4SwapCalldata(
   // Build PERMIT2_PERMIT input: abi.encode(PermitSingle, bytes signature)
   // -----------------------------------------------------------------------
 
-  const permitSpender = input.permitSpender ?? UNIVERSAL_ROUTER_ADDRESS
-  const permitInput = encodeAbiParameters(
-    [PERMIT_SINGLE_TYPE, { type: 'bytes' }],
-    [
-      {
-        details: {
-          token: input.permitDetails.token,
-          amount: input.permitDetails.amount,
-          expiration: input.permitDetails.expiration,
-          nonce: input.permitDetails.nonce,
-        },
-        spender: permitSpender,
-        sigDeadline: input.permitSigDeadline,
-      } as unknown as never,
-      input.permit2Signature,
-    ],
-  )
+  const permitInput = encodePermit2PermitInput({
+    details: input.permitDetails,
+    spender: input.permitSpender ?? UNIVERSAL_ROUTER_ADDRESS,
+    sigDeadline: input.permitSigDeadline,
+    signature: input.permit2Signature,
+  })
 
   const commands = packCommands([CMD_PERMIT2_PERMIT, CMD_V4_SWAP])
   const data = encodeFunctionData({

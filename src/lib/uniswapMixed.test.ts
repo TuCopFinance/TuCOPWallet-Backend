@@ -38,6 +38,67 @@ const AAU = [{ type: 'address' }, { type: 'address' }, { type: 'uint256' }] as c
 const AU = [{ type: 'address' }, { type: 'uint256' }] as const
 const V4_INPUT = [{ type: 'bytes' }, { type: 'bytes[]' }] as const
 
+describe('buildMixedSwapCalldata with a Permit2 permit', () => {
+  const permit = {
+    details: { token: USDC as `0x${string}`, amount: 1_000_000n, expiration: 1_800_000_000, nonce: 7 },
+    spender: '0x8b844f885672f333bc0042cb669255f93a4c1e6b' as `0x${string}`,
+    sigDeadline: 9_999_999_999n,
+    signature: ('0x' + '22'.repeat(64) + '1c') as `0x${string}`,
+  }
+  const base = () => ({
+    route: getMixedRoute(USDC, COPM)!,
+    buyToken: COPM as `0x${string}`,
+    recipient: USER,
+    amountIn: 1_000_000n,
+    grossMinOut: 1n,
+    deadline: 9_999_999_999n,
+    fee: { bips: 50, recipient: COLLECTOR },
+  })
+
+  it('puts PERMIT2_PERMIT first and leaves the rest as without it', () => {
+    const plain = decodeFunctionData({ abi: EXECUTE_ABI, data: buildMixedSwapCalldata(base()) })
+    const signed = decodeFunctionData({
+      abi: EXECUTE_ABI,
+      data: buildMixedSwapCalldata({ ...base(), permit }),
+    })
+    expect(signed.args[0]).toBe('0x0a' + plain.args[0].slice(2))
+    expect(signed.args[1].slice(1)).toEqual(plain.args[1])
+    const [p, sig] = decodeAbiParameters(
+      [
+        {
+          type: 'tuple',
+          components: [
+            {
+              name: 'details',
+              type: 'tuple',
+              components: [
+                { name: 'token', type: 'address' },
+                { name: 'amount', type: 'uint160' },
+                { name: 'expiration', type: 'uint48' },
+                { name: 'nonce', type: 'uint48' },
+              ],
+            },
+            { name: 'spender', type: 'address' },
+            { name: 'sigDeadline', type: 'uint256' },
+          ],
+        },
+        { type: 'bytes' },
+      ] as const,
+      signed.args[1][0]!,
+    )
+    expect(p.details.token.toLowerCase()).toBe(USDC)
+    expect(p.details.nonce).toBe(7)
+    expect(p.spender.toLowerCase()).toBe(permit.spender)
+    expect(sig).toBe(permit.signature)
+  })
+
+  it('refuses a signature that is not 65 bytes', () => {
+    expect(() =>
+      buildMixedSwapCalldata({ ...base(), permit: { ...permit, signature: '0x1234' } }),
+    ).toThrow(/65 raw bytes/)
+  })
+})
+
 function decodeExecute(data: `0x${string}`): { commands: string; inputs: `0x${string}`[] } {
   const { args } = decodeFunctionData({ abi: EXECUTE_ABI, data })
   const [commands, inputs] = args as unknown as [string, `0x${string}`[], bigint]

@@ -1,6 +1,7 @@
 import { encodeAbiParameters, encodeFunctionData } from 'viem'
 import { quoteV3Path, v3SingleHopPath } from './uniswapV3'
 import { getUniswapV4Quote, POOL_USDT_COPM, type UniswapV4Direction } from './uniswapV4'
+import { encodePermit2PermitInput, type Permit2PermitInput } from './uniswapV4Executor'
 
 // COPm <-> USDC / USDm / XAUt0 in one Universal Router call: the V4
 // USDT/COPm pool plus one V3 USDT/X pool. Every V3 COPm pool is too thin,
@@ -20,6 +21,7 @@ const CMD_V3_SWAP_EXACT_IN = 0x00
 const CMD_SWEEP = 0x04
 const CMD_PAY_PORTION = 0x06
 const CMD_V4_SWAP = 0x10
+const CMD_PERMIT2_PERMIT = 0x0a
 const ACT_SWAP_EXACT_IN_SINGLE = 0x06
 const ACT_SETTLE = 0x0b
 const ACT_SETTLE_ALL = 0x0c
@@ -178,11 +180,14 @@ export interface BuildMixedSwapInput {
   grossMinOut: bigint
   deadline: bigint
   fee: { bips: number; recipient: `0x${string}` } | null
+  // A wallet without code signs a Permit2 permit instead of approving the
+  // router from a batch; it goes first in the same call.
+  permit?: Permit2PermitInput
 }
 
-// UniversalRouter.execute calldata with no PERMIT2_PERMIT: the caller's
-// batch must give Permit2 an allowance to the router first. Only the first
-// hop pulls from the user; the hop in between stays inside the router.
+// UniversalRouter.execute calldata. Without a permit the caller's batch must
+// give Permit2 an allowance to the router first. Only the first hop pulls
+// from the user; the hop in between stays inside the router.
 export function buildMixedSwapCalldata(input: BuildMixedSwapInput): `0x${string}` {
   if (input.fee && (input.fee.bips < 1 || input.fee.bips > MIXED_MAX_FEE_BIPS)) {
     throw new Error('fee bips out of range')
@@ -193,6 +198,10 @@ export function buildMixedSwapCalldata(input: BuildMixedSwapInput): `0x${string}
   const netMinOut = (input.grossMinOut * keep) / 10000n
   const commands: number[] = []
   const inputs: `0x${string}`[] = []
+  if (input.permit) {
+    commands.push(CMD_PERMIT2_PERMIT)
+    inputs.push(encodePermit2PermitInput(input.permit))
+  }
 
   if (input.route.order === 'v4_then_v3') {
     commands.push(CMD_V4_SWAP)

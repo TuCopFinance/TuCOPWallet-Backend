@@ -1,4 +1,5 @@
 import request from 'supertest'
+import { decodeAbiParameters, decodeFunctionData } from 'viem'
 import { _resetParsedEnvForTests } from '../lib/env'
 import { app } from '../app'
 import { swapQuoteRefusalsTotal, swapQuoteRouteTotal } from '../lib/metrics'
@@ -130,6 +131,39 @@ jest.mock('../lib/uniswapV4Executor', () => {
 // a real maintainer key.
 const USER = '0x3333333333333333333333333333333333333333'
 const USDC = '0xceba9300f2b948710d2653dd7b07f33a8b32118c'
+const EXECUTE_ABI = [
+  {
+    type: 'function',
+    name: 'execute',
+    stateMutability: 'payable',
+    inputs: [
+      { name: 'commands', type: 'bytes' },
+      { name: 'inputs', type: 'bytes[]' },
+      { name: 'deadline', type: 'uint256' },
+    ],
+    outputs: [],
+  },
+] as const
+const PERMIT_INPUT = [
+  {
+    type: 'tuple',
+    components: [
+      {
+        name: 'details',
+        type: 'tuple',
+        components: [
+          { name: 'token', type: 'address' },
+          { name: 'amount', type: 'uint160' },
+          { name: 'expiration', type: 'uint48' },
+          { name: 'nonce', type: 'uint48' },
+        ],
+      },
+      { name: 'spender', type: 'address' },
+      { name: 'sigDeadline', type: 'uint256' },
+    ],
+  },
+  { type: 'bytes' },
+] as const
 const USDT = '0x48065fbbe25f71c9282ddf5e1cd6d6a887483d5e'
 const USDM = '0x765de816845861e75a25fca122bb6898b8b1282a'
 const COPM = '0x8a567e2ae79ca692bd748ab832081c45de4041ea'
@@ -1396,6 +1430,69 @@ describe('GET /api/swap/quote', () => {
       expect(res.body.error).toMatch(/less than sellAmount/i)
     })
 
+    describe('two pools (route v4_v3)', () => {
+      const mixedBody = () => ({
+        route: 'v4_v3' as const,
+        sellToken: '0xceba9300f2b948710d2653dd7b07f33a8b32118c',
+        buyToken: '0x8a567e2ae79ca692bd748ab832081c45de4041ea',
+        userAddress: '0x1111111111111111111111111111111111111111',
+        sellAmount: '1000000',
+        minBuyAmount: '3000000000000000000000',
+        deadline: '9999999999',
+        permit2Signature: '0x' + '11'.repeat(64) + '1b',
+        permitToken: '0xceba9300f2b948710d2653dd7b07f33a8b32118c',
+        permitAmount: '1000000',
+        permitExpiration: 1800000000,
+        permitNonce: 0,
+        permitSigDeadline: '9999999999',
+      })
+      beforeEach(() => {
+        delete process.env.SWAP_CHAIN_ENABLED
+        process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
+        process.env.SQUID_INTEGRATOR_FEE_ADDRESS = '0x17CD032F61998cD0E8e9AF87c8390b98496b9354'
+        process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = '0.5'
+      })
+      afterEach(() => {
+        delete process.env.SWAP_CHAIN_ENABLED
+        delete process.env.ENABLE_SQUID_INTEGRATOR_FEES
+        delete process.env.SQUID_INTEGRATOR_FEE_ADDRESS
+        delete process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE
+      })
+
+      it('chain OFF: 503, even with the V4 flag on', async () => {
+        process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE = 'true'
+        const res = await request(app).post('/api/swap/build-tx').send(mixedBody())
+        expect(res.status).toBe(503)
+      })
+
+      it('chain ON, V4 flag off: permit first, floor keeps minBuyAmount after the fee', async () => {
+        process.env.SWAP_CHAIN_ENABLED = 'true'
+        const res = await request(app).post('/api/swap/build-tx').send(mixedBody())
+        expect(res.status).toBe(200)
+        expect(res.body.to).toBe('0x8b844f885672f333bc0042cb669255f93a4c1e6b')
+        const { args } = decodeFunctionData({ abi: EXECUTE_ABI, data: res.body.data })
+        expect(args[0]).toBe('0x0a0010')
+        expect(args[2]).toBe(9999999999n)
+        const [permit, sig] = decodeAbiParameters(PERMIT_INPUT, args[1][0]!)
+        expect(permit.details.amount).toBe(1000000n)
+        expect(permit.spender.toLowerCase()).toBe('0x8b844f885672f333bc0042cb669255f93a4c1e6b')
+        expect(sig).toBe('0x' + '11'.repeat(64) + '1b')
+      })
+
+      it.each<[string, Record<string, unknown>, RegExp]>([
+        ['an unsupported pair', { buyToken: '0x48065fbbe25f71c9282ddf5e1cd6d6a887483d5e' }, /unsupported pair/],
+        ['a permit for another token', { permitToken: '0x8a567e2ae79ca692bd748ab832081c45de4041ea' }, /permitToken/],
+        ['a permit below the amount', { permitAmount: '500' }, /less than sellAmount/],
+        ['a fee field from the client', { fee: '0' }, /.+/],
+        ['a bad signature', { permit2Signature: '0x1234' }, /permit2Signature/],
+      ])('400 on %s', async (_l, patch, msg) => {
+        process.env.SWAP_CHAIN_ENABLED = 'true'
+        const res = await request(app).post('/api/swap/build-tx').send({ ...mixedBody(), ...patch })
+        expect(res.status).toBe(400)
+        expect(res.body.error).toMatch(msg)
+      })
+    })
+
     it('flag ON + malformed signature: 400', async () => {
       process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE = 'true'
       const body = validBody()
@@ -1638,6 +1735,7 @@ describe('GET /api/swap/quote', () => {
       })
 
       it('the largest amount that fits comes from the pool route behind it', async () => {
+        mockReadDelegation.mockResolvedValue('other')
         small(5_000_000n, 'squid')
         squidPays(9_472_000, '4.93')
         mockGetMixedQuote.mockResolvedValue({ amountOut: 9_500_000n, gasEstimate: 1n })
@@ -1659,7 +1757,7 @@ describe('GET /api/swap/quote', () => {
         })
       })
 
-      describe('when only the 7702 route is left', () => {
+      describe('when only the pool route is left', () => {
         const refused = {
           impactBps: 600,
           maxBps: 500,
@@ -1680,8 +1778,9 @@ describe('GET /api/swap/quote', () => {
         })
 
         it.each<[Record<string, string>]>([[{}], [{ acceptedImpactBps: '1000' }]])(
-          'a wallet without 7702 is told how much fits, with no loss to accept (%j)',
+          'a wallet with other code is told how much fits, with no loss to accept (%j)',
           async (extra) => {
+            mockReadDelegation.mockResolvedValue('other')
             const res = await sell(extra)
             expect(res.status).toBe(502)
             expect(res.body.reason_detail).toBe('amount_too_large')
@@ -1694,6 +1793,12 @@ describe('GET /api/swap/quote', () => {
             expect(mockAssessPriceImpact.mock.calls[0][0].acceptedBps).toBeUndefined()
           },
         )
+
+        it('a wallet without code gets the total and its accepted loss counts', async () => {
+          const res = await sell({ acceptedImpactBps: '600' })
+          expect(res.body.price_impact).toMatchObject({ total_loss_bps: 648, reference: 'squid' })
+          expect(mockAssessPriceImpact.mock.calls[0][0].acceptedBps).toBe(600)
+        })
 
         it('a 7702 wallet gets the total and its accepted loss counts', async () => {
           mockIsEip7702Delegated.mockResolvedValue(true)
@@ -2268,7 +2373,8 @@ describe('GET /api/swap/quote', () => {
       expect(await routeCount('uniswap_v3', 'error')).toBe(v3ErrBefore + 1)
     })
 
-    it('COPm -> USDC for a non-7702 wallet: V3 is not asked, V4+V3 is not served', async () => {
+    it('COPm -> USDC for a wallet with other code: V3 is not asked, V4+V3 is not served', async () => {
+      mockReadDelegation.mockResolvedValue('other')
       mockGetMixedQuote.mockResolvedValueOnce({ amountOut: 9_900_000n, gasEstimate: 100_000n })
       fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
       const res = await request(app).get(
@@ -2277,6 +2383,98 @@ describe('GET /api/swap/quote', () => {
       expect(res.status).toBe(502)
       expect(res.body.providers_tried).toEqual(['squid', 'uniswap-v4', 'mento'])
       expect(mockGetUniswapV3Quote).not.toHaveBeenCalled()
+    })
+
+    describe('a wallet without code: one Permit2 signature', () => {
+      const USER_LC = USER.toLowerCase()
+      beforeEach(() => {
+        process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
+        process.env.SQUID_INTEGRATOR_FEE_ADDRESS = COLLECTOR
+        process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = '0.5'
+        mockGetPermit2AllowanceInfo.mockReset()
+        mockGetPermit2AllowanceInfo.mockResolvedValue({ amount: 0n, expiration: 0, nonce: 3 })
+        fetchSpy.mockImplementation(async () => new Response('', { status: 502 }))
+      })
+
+      it.each<[string, string, string]>([
+        ['USDC -> COPm', USDC, COPM],
+        ['COPm -> USDC', COPM, USDC],
+      ])('%s: typed data for the router and a build-tx request, no batch', async (_l, sell, buy) => {
+        const amountOut = buy === COPM ? 3_400n * 10n ** 18n : 9_900_000n
+        mockGetMixedQuote.mockResolvedValue({ amountOut, gasEstimate: 100_000n })
+        const sellAmount = sell === COPM ? '37000000000000000000000' : '1000000'
+        const res = await request(app).get(
+          '/api/swap/quote?' + paramsTo({ sellToken: sell, buyToken: buy, sellAmount }),
+        )
+        expect(res.status).toBe(200)
+        const tx = res.body.unvalidatedSwapTransaction
+        expect(res.body.details.swapProvider).toBe('uniswap-v4')
+        expect(res.body.details).not.toHaveProperty('batchCalls')
+        expect(res.body.details).not.toHaveProperty('needsActivation')
+        expect(tx.to).toBe(UNIVERSAL_ROUTER)
+        expect(tx.data).toBe('0x')
+        expect(tx.allowanceTarget).toBe(PERMIT2)
+        expect(tx.buyAmount).toBe(((amountOut * 9950n) / 10000n).toString())
+        const p2 = res.body.details.permit2
+        expect(p2.buildTxUrl).toBe('/api/swap/build-tx')
+        expect(p2.typedData.message.spender.toLowerCase()).toBe(UNIVERSAL_ROUTER)
+        expect(p2.typedData.message.details.token.toLowerCase()).toBe(sell)
+        expect(p2.typedData.message.details.amount).toBe(sellAmount)
+        expect(p2.typedData.message.details.nonce).toBe(3)
+        expect(p2.buildTxRequest).toMatchObject({
+          route: 'v4_v3',
+          sellToken: sell,
+          buyToken: buy,
+          userAddress: USER_LC,
+          sellAmount,
+          permitToken: sell,
+          permitAmount: sellAmount,
+          permitNonce: 3,
+        })
+        expect(BigInt(p2.buildTxRequest.minBuyAmount)).toBeLessThan(BigInt(tx.buyAmount))
+        expect(p2.buildTxRequest.deadline).toBe(p2.buildTxRequest.permitSigDeadline)
+        expect(res.body.details.fee).toEqual({ percentage: '0.5', collection: 'in_swap', recipient: COLLECTOR })
+      })
+
+      it('the quote it returns builds through POST /api/swap/build-tx', async () => {
+        process.env.SWAP_CHAIN_ENABLED = 'true'
+        mockGetMixedQuote.mockResolvedValue({ amountOut: 3_400n * 10n ** 18n, gasEstimate: 1n })
+        const res = await request(app).get(
+          '/api/swap/quote?' + paramsTo({ sellToken: USDC, buyToken: COPM }),
+        )
+        const built = await request(app)
+          .post('/api/swap/build-tx')
+          .send({ ...res.body.details.permit2.buildTxRequest, permit2Signature: '0x' + '11'.repeat(64) + '1b' })
+        expect(built.status).toBe(200)
+        expect(built.body.to).toBe(UNIVERSAL_ROUTER)
+        expect(built.body.value).toBe('0')
+        const { args } = decodeFunctionData({ abi: EXECUTE_ABI, data: built.body.data })
+        expect(args[0].slice(0, 4)).toBe('0x0a')
+        const [permit] = decodeAbiParameters(PERMIT_INPUT, args[1][0]!)
+        expect(permit.spender.toLowerCase()).toBe(UNIVERSAL_ROUTER)
+        expect(permit.details.token.toLowerCase()).toBe(USDC)
+      })
+
+      it('is not offered when our fee is above what the route can take', async () => {
+        mockGetMixedQuote.mockResolvedValue({ amountOut: 3_400n * 10n ** 18n, gasEstimate: 1n })
+        process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = '2'
+        const res = await request(app).get(
+          '/api/swap/quote?' + paramsTo({ sellToken: USDC, buyToken: COPM }),
+        )
+        expect(res.status).toBe(502)
+      })
+
+      it('a 7702 wallet keeps the batch', async () => {
+        mockIsEip7702Delegated.mockResolvedValue(true)
+        mockGetErc20Allowance.mockResolvedValue(0n)
+        mockGetMixedQuote.mockResolvedValue({ amountOut: 3_400n * 10n ** 18n, gasEstimate: 1n })
+        const res = await request(app).get(
+          '/api/swap/quote?' + paramsTo({ sellToken: USDC, buyToken: COPM }),
+        )
+        expect(res.status).toBe(200)
+        expect(res.body.details.batchCalls).toHaveLength(3)
+        expect(res.body.details).not.toHaveProperty('permit2')
+      })
     })
 
     it('COPm -> USDC for a 7702 wallet: V4+V3 batch with Permit2 approve and the router call', async () => {
@@ -2360,15 +2558,23 @@ describe('GET /api/swap/quote', () => {
         expect(res.body.details).not.toHaveProperty('needsActivation')
       })
 
-      it.each<[string, Record<string, string>, string, string]>([
-        ['the wallet does not ask for it', {}, 'none', 'true'],
-        ['the wallet says false', { activateFirst: 'false' }, 'none', 'true'],
-        ['the wallet has other code', { activateFirst: 'true' }, 'other', 'true'],
-        ['nobody is being activated', { activateFirst: 'true' }, 'none', 'false'],
-      ])('is not offered when %s', async (_label, extra, delegation, open) => {
-        mockReadDelegation.mockResolvedValue(delegation)
+      it.each<[string, Record<string, string>, string]>([
+        ['the wallet does not ask for it', {}, 'true'],
+        ['the wallet says false', { activateFirst: 'false' }, 'true'],
+        ['nobody is being activated', { activateFirst: 'true' }, 'false'],
+      ])('a wallet without code signs a permit instead when %s', async (_label, extra, open) => {
+        mockReadDelegation.mockResolvedValue('none')
         process.env.WRI_DELEGATE_RELAY_ENABLED = open
         const res = await buyPesos(extra)
+        expect(res.status).toBe(200)
+        expect(res.body.details).not.toHaveProperty('needsActivation')
+        expect(res.body.details).not.toHaveProperty('batchCalls')
+        expect(res.body.details.permit2.buildTxRequest.route).toBe('v4_v3')
+      })
+
+      it('is not offered when the wallet has other code', async () => {
+        mockReadDelegation.mockResolvedValue('other')
+        const res = await buyPesos({ activateFirst: 'true' })
         expect(res.status).toBe(502)
         expect(res.body.code).toBe('swap_unavailable')
       })
