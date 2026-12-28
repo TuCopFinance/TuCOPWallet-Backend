@@ -4,13 +4,15 @@ import { keccak256, TransactionNotFoundError, TransactionReceiptNotFoundError } 
 const VALID_USER = '0x1234567890abcdef1234567890abcdef12345678'
 const RELAY_ADDRESS = '0xfacefacefacefacefacefacefacefacefaceface'
 const FIRST_EXECUTOR = '0xaE6a87E88b55644Eda54C3AA55B11944eE5E1DFe'
-const BATCH_EXECUTOR = '0x00000000000000000000000000000000000E0002'
+const BATCH_EXECUTOR = '0xa46cc63eBF4Bd77888AA327837d20b23A63a56B5'
+const TARGET_CODE = '0x6001'
 const SECRET = 's'.repeat(32)
 const SIGNED = '0x04c0de'
 const SAMPLE_TX_HASH = keccak256(SIGNED)
 
 const mockGetTransactionCount = jest.fn()
 const mockGetCode = jest.fn()
+const mockGetTargetCode = jest.fn()
 const mockGetBalance = jest.fn()
 const mockPrepare = jest.fn()
 const mockSendTransaction = jest.fn()
@@ -32,7 +34,8 @@ jest.mock('../lib/wriRelay', () => ({
     account: { address: RELAY_ADDRESS },
     publicClient: {
       getTransactionCount: (...args: unknown[]) => mockGetTransactionCount(...args),
-      getCode: (...args: unknown[]) => mockGetCode(...args),
+      getCode: (args: { address: string }) =>
+        args.address === BATCH_EXECUTOR ? mockGetTargetCode() : mockGetCode(args),
       sendRawTransaction: (...args: unknown[]) => mockSendTransaction(...args),
       getTransaction: (...args: unknown[]) => mockGetTransaction(...args),
       getTransactionReceipt: async () => {
@@ -49,6 +52,11 @@ jest.mock('../lib/wriRelay', () => ({
     },
   }),
   _resetRelayClientsForTests: () => {},
+}))
+
+jest.mock('../lib/networks', () => ({
+  ...jest.requireActual('../lib/networks'),
+  DELEGATION_TARGET_CODE_HASH: jest.requireActual('viem').keccak256('0x6001'),
 }))
 
 jest.mock('../lib/redis', () => ({
@@ -164,6 +172,7 @@ function setupHappyPathDefaults() {
 describe('POST /api/wri/delegate-relay', () => {
   beforeEach(() => {
     mockGetTransactionCount.mockReset()
+    mockGetTargetCode.mockReset().mockResolvedValue(TARGET_CODE)
     mockGetCode.mockReset()
     mockGetBalance.mockReset()
     mockSendTransaction.mockReset()
@@ -183,7 +192,6 @@ describe('POST /api/wri/delegate-relay', () => {
     mockDb.mockReset().mockReturnValue({})
     setEnv({
       WRI_DELEGATE_RELAY_ENABLED: 'true',
-      WRI_BATCH_EXECUTOR_ADDRESS: BATCH_EXECUTOR,
       DEVICE_SESSION_SECRET: SECRET,
     })
   })
@@ -191,7 +199,6 @@ describe('POST /api/wri/delegate-relay', () => {
   afterAll(() => {
     setEnv({
       WRI_DELEGATE_RELAY_ENABLED: undefined,
-      WRI_BATCH_EXECUTOR_ADDRESS: undefined,
       DEVICE_SESSION_SECRET: undefined,
     })
   })
@@ -202,8 +209,7 @@ describe('POST /api/wri/delegate-relay', () => {
     it.each([
       ['the switch is off', { WRI_DELEGATE_RELAY_ENABLED: 'false' }],
       ['the switch is missing', { WRI_DELEGATE_RELAY_ENABLED: undefined }],
-      ['there is no executor', { WRI_BATCH_EXECUTOR_ADDRESS: undefined }],
-      ['the executor is the first one', { WRI_BATCH_EXECUTOR_ADDRESS: FIRST_EXECUTOR }],
+      ['the switch is not exactly true', { WRI_DELEGATE_RELAY_ENABLED: '1' }],
     ])('delegates nobody when %s', async (_label, values) => {
       setupHappyPathDefaults()
       setEnv(values)
@@ -221,10 +227,35 @@ describe('POST /api/wri/delegate-relay', () => {
       expect((await post(validBody())).status).toBe(200)
     })
 
-    it('refuses the first executor as a target', async () => {
-      const res = await post(validBody({ signedAuthorization: { address: FIRST_EXECUTOR } }))
-      expect(res.status).toBe(400)
-      expect(res.body.error).toBe('invalid delegation target')
+    it.each([
+      ['the first executor', FIRST_EXECUTOR],
+      ['the v0.8 account', '0xe6Cae83BdE06E4c305530e199D7217f42808555B'],
+      ['no contract, which clears the wallet', '0x' + '0'.repeat(40)],
+    ])('refuses %s as a target', async (_label, address) => {
+      setupHappyPathDefaults()
+      const res = await post(validBody({ signedAuthorization: { address } }))
+      expect([res.status, res.body.error]).toEqual([400, 'invalid delegation target'])
+      expect(mockSendTransaction).not.toHaveBeenCalled()
+    })
+
+    it.each(['0x0', '0x', '0x1'])('refuses an authorization for chain %s', async (chainId) => {
+      setupHappyPathDefaults()
+      const res = await post(validBody({ signedAuthorization: { chainId } }))
+      expect([res.status, res.body.error]).toEqual([400, 'invalid chainId'])
+      expect(mockSendTransaction).not.toHaveBeenCalled()
+    })
+
+    it.each<[string, () => unknown, number, string]>([
+      ['is not the expected one', () => mockGetTargetCode.mockResolvedValue('0x6002'), 503, 'delegation target unverified'],
+      ['is missing', () => mockGetTargetCode.mockResolvedValue(undefined), 503, 'delegation target unverified'],
+      ['cannot be read', () => mockGetTargetCode.mockRejectedValue(new Error('x')), 502, 'rpc unavailable'],
+    ])('sends nothing when the code at the target %s', async (_label, arrange, status, error) => {
+      setupHappyPathDefaults()
+      arrange()
+      const res = await post(validBody())
+      expect([res.status, res.body.error]).toEqual([status, error])
+      expect(mockReserve).not.toHaveBeenCalled()
+      expect(mockSendTransaction).not.toHaveBeenCalled()
     })
 
     it.each<[string, () => string | null, string]>([

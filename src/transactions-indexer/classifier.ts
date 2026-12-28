@@ -44,6 +44,9 @@ const SELECTOR_TRANSFER_FROM = '0x23b872dd' // transferFrom(address,address,uint
 // against the BatchExecutor ABI and the real 7702 tx
 // 0xbefe73327f874c2e60ef95939499ecbb72c2a61478eb20f011ff9e4d745be5d8.
 const SELECTOR_EXECUTE = '0x3f707e6b'
+// executeBatch((address,uint256,bytes)[]), the same batch on wallets delegated
+// to DELEGATION_TARGET_ADDRESS.
+const SELECTOR_EXECUTE_BATCH = '0x34fcd5be'
 
 // Known aggregator entry points (tx.to when the user calls the aggregator
 // directly). Used by classifyAggregatorSwap to recognize routes where the
@@ -97,7 +100,8 @@ function selectorOf(input: string): string {
 }
 
 function isExecuteSelector(input: string): boolean {
-  return selectorOf(input) === SELECTOR_EXECUTE
+  const selector = selectorOf(input)
+  return selector === SELECTOR_EXECUTE || selector === SELECTOR_EXECUTE_BATCH
 }
 
 function decodeUint256(hexNoPrefix: string): bigint {

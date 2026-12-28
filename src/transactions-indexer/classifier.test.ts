@@ -68,14 +68,17 @@ function transferLog(opts: {
 }
 
 describe('classify', () => {
-  it('rule 1: 7702 atomic batch with multiple sold tokens and one received token', () => {
+  it.each([
+    ['execute', '0x3f707e6b'],
+    ['executeBatch', '0x34fcd5be'],
+  ])('rule 1: 7702 atomic batch (%s) with multiple sold tokens and one received token', (_name, selector) => {
     // Real v2 spike tx, BatchExecutor 0xaE6a87E88b55644Eda54C3AA55B11944eE5E1DFe.
-    // tx.from == tx.to == USER, input starts with execute() selector 0x3f707e6b.
+    // tx.from == tx.to == USER, input starts with the batch selector.
     const tx = baseTx({
       hash: '0xbefe73327f874c2e60ef95939499ecbb72c2a61478eb20f011ff9e4d745be5d8',
       from: USER,
       to: USER,
-      input: '0x3f707e6b' + '00'.repeat(32),
+      input: selector + '00'.repeat(32),
     })
 
     const logs: ClassifierLog[] = [

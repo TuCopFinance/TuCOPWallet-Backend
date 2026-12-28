@@ -7,12 +7,18 @@ export const NATIVE_TOKEN_SENTINEL = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE
 // chain-id change does not require a multi-file sweep.
 export const CELO_MAINNET_CHAIN_ID = 42220
 
-// EIP-7702 BatchExecutor v2 contract on Celo (public infra used by the
-// delegate-relay route). Imported by routes/wri.ts and the transactions
-// indexer classifier so the constant has one home.
+// TuCop's own BatchExecutor on Celo, the first EIP-7702 delegate. No wallet is
+// delegated to it any more; the ones that already are count as 'legacy'.
 export const BATCH_EXECUTOR_ADDRESS =
   '0xaE6a87E88b55644Eda54C3AA55B11944eE5E1DFe' as const
 export const BATCH_EXECUTOR_ADDRESS_LOWER = BATCH_EXECUTOR_ADDRESS.toLowerCase()
+
+// The contract new EIP-7702 delegations go to: eth-infinitism's
+// Simple7702Account v0.9.0, and the keccak256 of its runtime code on Celo.
+export const DELEGATION_TARGET_ADDRESS =
+  '0xa46cc63eBF4Bd77888AA327837d20b23A63a56B5' as const
+export const DELEGATION_TARGET_CODE_HASH =
+  '0xc443c078781889c491bf2b29230504c029e910018b6be8ee67f4e36422b9d8cb' as const
 
 // EIP-7702 delegated-code prefix. When an EOA has accepted a delegation, its
 // runtime code starts with `0xef0100` + the 20-byte delegate address.
