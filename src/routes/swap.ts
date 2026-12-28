@@ -131,6 +131,11 @@ function validate(query: unknown): { ok: true; input: ValidatedInput } | { ok: f
 // Same fee reading as the V4 calldata (readIntegratorFee), so the fee
 // requested from Squid, the fee shown and the fee V4 takes never differ.
 // Read per call so tests can flip the env without a module reset.
+export function mixedServerFeeBips(): number {
+  const fee = readIntegratorFee()
+  return fee ? Math.max(0, Math.round(fee.percentage * 100)) : 0
+}
+
 function resolveCollectFeesFromEnv(): SquidCollectFees | undefined {
   const fee = readIntegratorFee()
   if (!fee) return undefined
@@ -909,12 +914,17 @@ async function shapeMixedResponse(input: {
   slippagePercentage: number
   collectFees: SquidCollectFees | undefined
   needsActivation: boolean
+  // A wallet without code: one Permit2 signature plus /api/swap/build-tx,
+  // the same flow as the single V4 pool, instead of a 7702 batch.
+  viaPermit2?: boolean
 }): Promise<unknown | null> {
   const feeBips =
     input.collectFees && input.collectFees.feeType === 'percentage'
       ? Math.max(0, Math.round(input.collectFees.feeValue * 100))
       : 0
   if (feeBips > MIXED_MAX_FEE_BIPS) return null
+  // build-tx always charges the configured fee, so the quote must show it.
+  if (input.viaPermit2 && feeBips !== mixedServerFeeBips()) return null
 
   const sellAmountBn = BigInt(input.sellAmount)
   const slippageBps = Math.max(0, Math.round(input.slippagePercentage * 100))
@@ -953,6 +963,71 @@ async function shapeMixedResponse(input: {
       ? '0'
       : computeExchangeRate(minBuyAmount, buyDecimals, sellAmountBn, sellDecimals)
   const gas = (input.quote.gasEstimate + 150000n).toString()
+
+  if (input.viaPermit2) {
+    let existingAllowance = { amount: '0', expiration: 0, nonce: 0 }
+    try {
+      const info = await getPermit2AllowanceInfo(input.userAddress, input.sellToken)
+      existingAllowance = { amount: info.amount.toString(), expiration: info.expiration, nonce: info.nonce }
+    } catch (err) {
+      log.warn('permit2 allowance read failed, using nonce=0 fallback:', err instanceof Error ? err.message : err)
+    }
+    const sigDeadline = execDeadline
+    const permitExpiration = Number(nowSec + 365n * 24n * 3600n)
+    const swapTx: Record<string, unknown> = {
+      swapType: 'same-chain',
+      chainId: CELO_CHAIN_ID,
+      buyAmount: netOut.toString(),
+      sellAmount: input.sellAmount,
+      buyTokenAddress: input.buyToken,
+      sellTokenAddress: input.sellToken,
+      price,
+      guaranteedPrice,
+      estimatedPriceImpact: null,
+      gas,
+      estimatedGasUse: gas,
+      to: UNIVERSAL_ROUTER_ADDRESS,
+      value: '0',
+      // Sentinel: the real calldata comes from build-tx after signing.
+      data: '0x',
+      from: input.userAddress,
+      allowanceTarget: PERMIT2_ADDRESS,
+    }
+    if (feeBips > 0) swapTx.appFeePercentageIncludedInPrice = (feeBips / 100).toString()
+    noteGuaranteed(swapTx, minBuyAmount)
+    return {
+      unvalidatedSwapTransaction: swapTx,
+      details: {
+        swapProvider: 'uniswap-v4',
+        worstCaseSellAmount: input.sellAmount,
+        permit2: {
+          typedData: buildPermit2TypedData({
+            token: input.sellToken,
+            amount: sellAmountBn,
+            expiration: permitExpiration,
+            nonce: existingAllowance.nonce,
+            sigDeadline,
+          }),
+          existingAllowance,
+          buildTxUrl: '/api/swap/build-tx',
+          buildTxRequest: {
+            route: 'v4_v3',
+            sellToken: input.sellToken.toLowerCase(),
+            buyToken: input.buyToken.toLowerCase(),
+            userAddress: input.userAddress.toLowerCase(),
+            sellAmount: input.sellAmount,
+            minBuyAmount: minBuyAmount.toString(),
+            deadline: sigDeadline.toString(),
+            permitToken: input.sellToken.toLowerCase(),
+            permitAmount: sellAmountBn.toString(),
+            permitExpiration,
+            permitNonce: existingAllowance.nonce,
+            permitSigDeadline: sigDeadline.toString(),
+          },
+        },
+      },
+    }
+  }
 
   let erc20Allowance = 0n
   try {
@@ -1773,11 +1848,18 @@ async function runQuote(
             : null
         const needsActivation =
           activationOpen() && (delegation === 'none' || delegation === 'legacy')
-        const canSign =
+        const inBatch =
           mixedQuote !== null &&
           (delegation
             ? needsActivation || delegation === 'current' || delegation === 'legacy'
             : await isDelegatedWallet(input.userAddress))
+        // Permit2 checks a signature through ERC-1271 once the wallet has
+        // code, so only a wallet with none signs a permit.
+        const viaPermit2 =
+          mixedQuote !== null &&
+          !inBatch &&
+          (delegation ?? (await readWalletDelegation(input.userAddress as `0x${string}`))) === 'none'
+        const canSign = inBatch || viaPermit2
         const mixedImpact = mixedQuote
           ? await assessPriceImpact({
               sellToken: input.sellToken,
@@ -1808,7 +1890,8 @@ async function runQuote(
               sellAmount: input.sellAmount,
               slippagePercentage: input.slippagePercentage,
               collectFees,
-              needsActivation,
+              needsActivation: inBatch && needsActivation,
+              viaPermit2,
             })
           : null
         if (mixedPayload) setEstimatedImpact(mixedPayload, mixedImpact)

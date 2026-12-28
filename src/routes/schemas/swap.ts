@@ -121,3 +121,25 @@ export const swapBuildTxSchema = z
   .strict()
 
 export type SwapBuildTxInput = z.infer<typeof swapBuildTxSchema>
+
+// Two pools in one call (V4 USDT/COPm + V3 USDT/X). The route is re-derived
+// from the two tokens and the fee from server config, never from the body.
+export const swapBuildTxMixedSchema = z
+  .object({
+    route: z.literal('v4_v3'),
+    sellToken: zHexAddressLower,
+    buyToken: zHexAddressLower,
+    userAddress: zHexAddressLower,
+    sellAmount: zSellAmount,
+    minBuyAmount: zUint256,
+    deadline: zUint256,
+    permit2Signature: zSignature65,
+    permitToken: zHexAddressLower,
+    permitAmount: zUint256,
+    permitExpiration: zUint48,
+    permitNonce: zUint48,
+    permitSigDeadline: zUint256,
+  })
+  .strict()
+
+export type SwapBuildTxMixedInput = z.infer<typeof swapBuildTxMixedSchema>
