@@ -213,7 +213,7 @@ Cached in Redis for 30 s (quotes go stale fast). Cache key includes `userAddress
 
 ### `POST /api/wri/delegate-relay`
 
-One-time, sponsored EIP-7702 delegation setup for TuCop's Wallet Relay Infrastructure (WRI). Most TuCop users hold only stables (USDT, USDC, USDm) and no CELO; this endpoint pays the gas for the single type 0x04 transaction that delegates a user's EOA to TuCop's current BatchExecutor. The first deployment, `0xaE6a87E88b55644Eda54C3AA55B11944eE5E1DFe`, is no longer accepted; a wallet already delegated to it can call this endpoint to move to the current one. After delegation, every Dolares to Pesos conversion is a normal CIP-64 (type 0x7b) transaction paying gas in stables; CIP-64 and 0x04 are mutually exclusive at the Celo protocol level, hence this dedicated setup tx.
+One-time, sponsored EIP-7702 delegation setup for TuCop's Wallet Relay Infrastructure (WRI). Most TuCop users hold only stables (USDT, USDC, USDm) and no CELO; this endpoint pays the gas for the single type 0x04 transaction that delegates a user's EOA to Simple7702Account v0.9 (`0xa46cc63eBF4Bd77888AA327837d20b23A63a56B5`), the delegation target. TuCop's first BatchExecutor, `0xaE6a87E88b55644Eda54C3AA55B11944eE5E1DFe`, is no longer accepted; a wallet already delegated to it can call this endpoint to move to the target. After delegation, every Dolares to Pesos conversion is a normal CIP-64 (type 0x7b) transaction paying gas in stables; CIP-64 and 0x04 are mutually exclusive at the Celo protocol level, hence this dedicated setup tx.
 
 **Request body** (`application/json`):
 
@@ -236,8 +236,8 @@ One-time, sponsored EIP-7702 delegation setup for TuCop's Wallet Relay Infrastru
 **Security invariants (any failure -> 400, no tx submitted):**
 
 - `userAddress` must match `0x` + 40 hex.
-- `signedAuthorization.chainId` must be `42220` (Celo mainnet only).
-- `signedAuthorization.address` must equal the current BatchExecutor (case-insensitive). The relay refuses to delegate to any other contract.
+- `signedAuthorization.chainId` must be `42220` (Celo mainnet only; `0`, valid on every chain, is refused).
+- `signedAuthorization.address` must equal the delegation target (case-insensitive). The relay refuses to delegate to any other contract.
 - `signedAuthorization.nonce` must equal the on-chain nonce of `userAddress` exactly. A stale or future nonce is rejected up front; the `already_delegated` short-circuit + post-mining `getCode` poll handle the propagation-lag case.
 - The signature must recover to `userAddress` via `recoverAuthorizationAddress`.
 
@@ -245,8 +245,9 @@ One-time, sponsored EIP-7702 delegation setup for TuCop's Wallet Relay Infrastru
 
 - The call needs the header `X-TuCOP-Device-Session` with a valid session (`/api/tucopramp/device/session`) opened by `userAddress`.
 - The wallet must hold a minimum balance in USDC, USDT, USDm, COPm or XAUt0.
-- Each wallet is sponsored once per BatchExecutor.
-- If the user's EOA code already starts with `0xef0100` followed by the current BatchExecutor address, the endpoint short-circuits with `{ "status": "already_delegated" }` and submits no tx.
+- Each wallet is sponsored once per delegation target.
+- The code at the delegation target must hash to the value the backend expects.
+- If the user's EOA code already starts with `0xef0100` followed by the delegation target, the endpoint short-circuits with `{ "status": "already_delegated" }` and submits no tx.
 - Server-side rate limiting is enforced across three tiers (per-IP, global, per-address). Callers should honor `Retry-After` headers returned on `429`.
 - Relay hot-wallet health check gates the endpoint; when the relay balance falls below the configured minimum the endpoint returns `503`.
 
@@ -269,9 +270,9 @@ One-time, sponsored EIP-7702 delegation setup for TuCop's Wallet Relay Infrastru
 - `409` `{ "error": "activation already used" }` / `wallet has other code` (a contract, or delegated to someone else)
 - `429` `{ "error": "ip rate limited" }` (per-IP tier) / `relay globally rate limited` (global token bucket) / `address rate limited` (per-address tier) / `activation limit reached` / `activations busy` - each with `Retry-After` header
 - `502` `{ "error": "rpc unavailable" }` / `relay tx submission failed` / `relay tx reverted` / `relay tx unconfirmed` / `relay tx unverified`
-- `503` `{ "error": "relay temporarily unavailable" }` (not configured) / `activation disabled` / `activations paused` / `relay balance too low` / `wallet balance unavailable` / `activation store unavailable` / `rate limiter unavailable` (global tier requires Redis and Redis is down)
+- `503` `{ "error": "relay temporarily unavailable" }` (not configured) / `activation disabled` / `activations paused` / `delegation target unverified` / `relay balance too low` / `wallet balance unavailable` / `activation store unavailable` / `rate limiter unavailable` (global tier requires Redis and Redis is down)
 
-**Out of scope:** this endpoint ONLY handles the one-time delegation setup. The actual `execute(calls)` payload that uses the delegated EOA must be sent by the wallet as a regular CIP-64 transaction; the backend does not relay batch payloads.
+**Out of scope:** this endpoint ONLY handles the one-time delegation setup. The actual batch must be sent by the wallet as a regular CIP-64 transaction; the backend does not relay batch payloads.
 
 ### `POST /api/wri/fee-adapter-bootstrap`
 

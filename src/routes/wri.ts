@@ -5,14 +5,19 @@ import { keccak256, type Hex } from 'viem'
 import { recoverAuthorizationAddress } from 'viem/utils'
 import { DEVICE_SESSION_HEADER } from '../device-attestation/gate'
 import { pseudonym, readSession, type DeviceSession } from '../device-attestation/tokens'
-import { activationOpen, currentExecutor, delegationOf } from '../lib/batchExecutor'
+import { activationOpen, delegationOf } from '../lib/batchExecutor'
 import { publicClientIp } from '../lib/clientIp'
 import { getDb } from '../lib/db'
 import { env, parseEnvBigInt } from '../lib/env'
 import { markCaptured } from '../lib/errorReporting'
 import { HEX_ADDRESS_RE, HEX_BYTES32_RE } from '../lib/hex'
 import { createLogger } from '../lib/logger'
-import { BATCH_EXECUTOR_ADDRESS, CELO_MAINNET_CHAIN_ID } from '../lib/networks'
+import {
+  BATCH_EXECUTOR_ADDRESS,
+  CELO_MAINNET_CHAIN_ID,
+  DELEGATION_TARGET_ADDRESS,
+  DELEGATION_TARGET_CODE_HASH,
+} from '../lib/networks'
 import { getRedis } from '../lib/redis'
 import { Sentry } from '../lib/sentry'
 import { wriRelayTxOutcomeTotal } from '../lib/metrics'
@@ -235,8 +240,8 @@ function alertRelayBalance(balance: bigint, min: bigint, critical: bigint): void
 }
 
 router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: Response) => {
-  const executor = currentExecutor()
-  if (!activationOpen() || !executor) return refuse(res, 503, 'activation disabled')
+  const executor = DELEGATION_TARGET_ADDRESS
+  if (!activationOpen()) return refuse(res, 503, 'activation disabled')
 
   const body = (req.body ?? {}) as RequestBody
 
@@ -368,6 +373,18 @@ router.post('/api/wri/delegate-relay', perIpLimiter, async (req: Request, res: R
       userAddress,
       delegatedTo: executor,
     })
+  }
+
+  let targetCode: Hex | undefined
+  try {
+    targetCode = await relay.publicClient.getCode({ address: executor })
+  } catch (err) {
+    log.warn('target getCode failed:', describeError(err))
+    return refuse(res, 502, 'rpc unavailable')
+  }
+  if (!targetCode || keccak256(targetCode) !== DELEGATION_TARGET_CODE_HASH) {
+    log.error(`delegation target ${executor} does not have the expected code`)
+    return refuse(res, 503, 'delegation target unverified')
   }
 
   let relayBalance: bigint

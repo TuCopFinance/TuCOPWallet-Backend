@@ -212,14 +212,12 @@ function squidResponse(extra: Record<string, unknown> = {}): Response {
 
 function openActivation(): void {
   process.env.WRI_DELEGATE_RELAY_ENABLED = 'true'
-  process.env.WRI_BATCH_EXECUTOR_ADDRESS = '0x00000000000000000000000000000000000E0002'
   _resetParsedEnvForTests()
 }
 
 afterEach(() => {
-  if (!process.env.WRI_BATCH_EXECUTOR_ADDRESS) return
+  if (!process.env.WRI_DELEGATE_RELAY_ENABLED) return
   delete process.env.WRI_DELEGATE_RELAY_ENABLED
-  delete process.env.WRI_BATCH_EXECUTOR_ADDRESS
   _resetParsedEnvForTests()
 })
 

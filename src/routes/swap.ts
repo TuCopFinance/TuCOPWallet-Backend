@@ -448,8 +448,8 @@ async function shapeUniswapV4Response(input: {
           sellDecimals,
         )
 
-  // EIP-7702 delegation detection. TuCop wallets are smart wallets
-  // delegated to BatchExecutor, which does NOT implement ERC1271
+  // EIP-7702 delegation detection. Some TuCop wallets are still delegated
+  // to the first BatchExecutor, which does NOT implement ERC1271
   // isValidSignature. Permit2's SignatureVerification.verify switches
   // to the ERC1271 path when the caller's `code.length > 0` and reverts
   // silently. To avoid that whole class of failures we skip the Permit2
