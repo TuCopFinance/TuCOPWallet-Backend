@@ -2452,6 +2452,53 @@ describe('GET /api/swap/quote', () => {
       })
     })
 
+    describe('a planning quote through Mento for a wallet that will delegate', () => {
+      const PLAN = { atomicBatch: 'true', quoteOnly: 'true', activateFirst: 'true' }
+      const plan = (extra: Record<string, string> = {}) =>
+        request(app).get('/api/swap/quote?' + paramsTo({ ...PLAN, ...extra }))
+      beforeEach(() => {
+        openActivation()
+        process.env.ENABLE_SQUID_INTEGRATOR_FEES = 'true'
+        process.env.SQUID_INTEGRATOR_FEE_ADDRESS = COLLECTOR
+        process.env.SQUID_INTEGRATOR_FEE_PERCENTAGE = '0.5'
+        mockGetErc20Allowance.mockResolvedValue(0n)
+        mockGetMentoQuote.mockImplementation(async (_route: unknown, amountIn: bigint) => ({ amountOut: amountIn }))
+        fetchSpy.mockImplementation(async () => new Response('', { status: 502 }))
+      })
+      afterEach(() => mockGetMentoQuote.mockReset())
+
+      it('has the price and the fee of the quote it signs once delegated', async () => {
+        const preview = await plan()
+        mockIsEip7702Delegated.mockResolvedValue(true)
+        const signed = await request(app).get('/api/swap/quote?' + paramsTo({ atomicBatch: 'true' }))
+        expect(preview.body.unvalidatedSwapTransaction.buyAmount).toBe('995000')
+        expect(preview.body.details.needsActivation).toBe(true)
+        expect(signed.body.details).not.toHaveProperty('needsActivation')
+        for (const key of ['fee', 'feeCall', 'guaranteedBuyAmount', 'price_impact']) {
+          expect(preview.body.details[key]).toEqual(signed.body.details[key])
+        }
+        const { buyAmount, price, guaranteedPrice } = signed.body.unvalidatedSwapTransaction
+        expect(preview.body.unvalidatedSwapTransaction).toMatchObject({ buyAmount, price, guaranteedPrice })
+      })
+
+      it.each<[string, Record<string, string>, string, string]>([
+        ['it is the quote to execute', { quoteOnly: 'false' }, 'none', 'true'],
+        ['the wallet will not delegate', { activateFirst: 'false' }, 'none', 'true'],
+        ['the wallet will not run a batch', { atomicBatch: 'false' }, 'none', 'true'],
+        ['the wallet has other code', {}, 'other', 'true'],
+        ['nobody is being activated', {}, 'none', 'false'],
+      ])('has no fee when %s', async (_label, extra, delegation, open) => {
+        mockReadDelegation.mockResolvedValue(delegation)
+        process.env.WRI_DELEGATE_RELAY_ENABLED = open
+        const res = await plan(extra)
+        expect(res.status).toBe(200)
+        expect(res.body.unvalidatedSwapTransaction.buyAmount).toBe('1000000')
+        expect(res.body.unvalidatedSwapTransaction.data).not.toBe('0x')
+        expect(res.body.details.fee.collection).toBe('none')
+        for (const key of ['needsActivation', 'batchCalls']) expect(res.body.details).not.toHaveProperty(key)
+      })
+    })
+
     it('USDT -> COPm keeps the single V4 pool path only (no V4+V3 attempt)', async () => {
       fetchSpy.mockResolvedValueOnce(new Response('', { status: 502 }))
       const res = await request(app).get(

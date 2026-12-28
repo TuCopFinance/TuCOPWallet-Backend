@@ -749,6 +749,9 @@ async function shapeUniswapV3Response(input: {
 // charged when the wallet asks for an atomic batch (atomicBatch=true) and
 // is EIP-7702 delegated: the transfer and the swap then succeed or revert
 // together. Otherwise the quote carries no fee.
+// A planning quote (quoteOnly) with activateFirst is priced as if the wallet
+// were already delegated, because the quote it signs later will be. An
+// executable one isn't: this swap also runs without delegating.
 async function shapeMentoResponse(input: {
   route: readonly MentoHop[]
   userAddress: `0x${string}`
@@ -758,6 +761,8 @@ async function shapeMentoResponse(input: {
   slippagePercentage: number
   collectFees: SquidCollectFees | undefined
   atomicBatch: boolean
+  activateFirst: boolean
+  quoteOnly: boolean
 }): Promise<unknown | null> {
   const sellAmountBn = BigInt(input.sellAmount)
   const feeBips =
@@ -771,9 +776,17 @@ async function shapeMentoResponse(input: {
   } catch (err) {
     log.warn('7702 delegation read failed:', err instanceof Error ? err.message : err)
   }
+  const needsActivation =
+    !isDelegated &&
+    input.quoteOnly &&
+    input.activateFirst &&
+    input.atomicBatch &&
+    activationOpen() &&
+    (await readWalletDelegation(input.userAddress)) === 'none'
+  const runsBatch = isDelegated || needsActivation
   const chargeFee =
     input.atomicBatch &&
-    isDelegated &&
+    runsBatch &&
     input.collectFees !== undefined &&
     feeBips > 0 &&
     feeBips <= MENTO_MAX_FEE_BIPS
@@ -835,6 +848,7 @@ async function shapeMentoResponse(input: {
     swapProvider: 'mento',
     worstCaseSellAmount: input.sellAmount,
     feeCall: null,
+    ...(needsActivation ? { needsActivation: true } : {}),
   }
 
   const feeCall =
@@ -853,7 +867,7 @@ async function shapeMentoResponse(input: {
     details.feeCall = feeCall
   }
 
-  if (isDelegated) {
+  if (runsBatch) {
     let allowance = 0n
     try {
       allowance = await getErc20Allowance(input.sellToken, input.userAddress, MENTO_ROUTER_ADDRESS)
@@ -1840,6 +1854,8 @@ async function runQuote(
           slippagePercentage: input.slippagePercentage,
           collectFees,
           atomicBatch: input.atomicBatch,
+          activateFirst: input.activateFirst,
+          quoteOnly: input.quoteOnly,
         })
         if (
           mentoPayload &&
