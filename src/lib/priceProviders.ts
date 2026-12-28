@@ -28,6 +28,8 @@
 // -> skip for SKIP_DURATION_MS. Exhaustion signals bump the skip window to
 // EXHAUSTED_SKIP_MS so we don't hammer a dead provider hourly.
 
+import { parseAbi } from 'viem'
+import { getCeloPublicClient } from './celoClient'
 import { fetchWithTimeout } from './http'
 import { createLogger } from './logger'
 import { priceProviderTierUsedTotal } from './metrics'
@@ -287,56 +289,82 @@ const diaBatchFetch: ProviderBatchFetch = async (symbols) => {
   return out
 }
 
-// Mento SortedOracles for COPm only. Reads medianRate(COPm) which returns
-// numerator/denominator as CELO-per-COP fixed-point, then combines with
-// CELO USD (from anyone in the chain that already gave us a CELO price).
-// For MVP we don't yet have CELO in the wallet's ALLOWED_TOKEN_IDS, so this
-// implementation queries CoinGecko unauth'd for CELO/USD as a compact
-// side-channel. The controller only calls this when COPm is unresolved
-// after all upper tiers, so the extra call is rare (only when 3 providers
-// upstream already failed for COPm).
-async function mentoCopmPriceUsd(): Promise<number | null> {
-  const { createPublicClient, http, parseAbi } = await import('viem')
-  const { celo } = await import('viem/chains')
-  const client = createPublicClient({ chain: celo, transport: http('https://forno.celo.org') })
-  const COPM = '0x8a567e2ae79ca692bd748ab832081c45de4041ea' as `0x${string}`
-  const ORACLE = '0xefB84935239dAcdecF7c5bA76d8dE40b077B7b33' as `0x${string}`
+// Mento SortedOracles for COPm only, from the COP/USD rate feed (the feed
+// keyed by the COPm token address has no reporters). Its median is USD per
+// COP. Reports expire after 360 s, so an older median is not used, and a
+// value more than 3% away from the last price another source gave is dropped.
+const SORTED_ORACLES = '0xefb84935239dacdecf7c5ba76d8de40b077b7b33' as const
+const COP_USD_FEED = '0x0196d1f4fda21fa442e53eaf18bf31282f6139f1' as const
+export const COPM_FEED_MAX_AGE_S = 345
+export const COPM_MAX_GAP_TO_OTHERS = 0.03
+const COPM_OTHERS_MAX_AGE_MS = 24 * 3600 * 1000
+const ORACLE_READ_TIMEOUT_MS = 3_000
+const SORTED_ORACLES_ABI = parseAbi([
+  'function medianRate(address) view returns (uint256, uint256)',
+  'function medianTimestamp(address) view returns (uint256)',
+])
+
+let lastOtherCopm: { priceUsd: number; atMs: number } | null = null
+
+async function readCopUsdFeed(): Promise<readonly [readonly [bigint, bigint], bigint]> {
+  let timer: NodeJS.Timeout | undefined
   try {
-    const [numerator, denominator] = (await client.readContract({
-      address: ORACLE,
-      abi: parseAbi([
-        'function medianRate(address rateFeedID) view returns (uint256 numerator, uint256 denominator)',
-      ]),
-      functionName: 'medianRate',
-      args: [COPM],
-    })) as readonly [bigint, bigint]
-    if (denominator === 0n) return null
-    // medianRate returns CELO per COPm as numerator/denominator (same units).
-    // COP per CELO = numerator / denominator. We need COPm USD price:
-    //   priceUsd(COPm) = priceUsd(CELO) / (COP per CELO)
-    const copPerCelo = Number(numerator) / Number(denominator)
-    if (!Number.isFinite(copPerCelo) || copPerCelo <= 0) return null
-    // Side-channel CELO/USD fetch (short-circuit if network fails):
-    const cgRes = await fetchWithTimeout(
-      'https://api.coingecko.com/api/v3/simple/price?ids=celo&vs_currencies=usd',
-    )
-    if (!cgRes.ok) return null
-    const cg = (await cgRes.json()) as { celo?: { usd?: number } }
-    const celoUsd = cg.celo?.usd
-    if (typeof celoUsd !== 'number' || !Number.isFinite(celoUsd) || celoUsd <= 0) return null
-    return celoUsd / copPerCelo
+    return await Promise.race([
+      getCeloPublicClient().multicall({
+        contracts: [
+          { address: SORTED_ORACLES, abi: SORTED_ORACLES_ABI, functionName: 'medianRate', args: [COP_USD_FEED] },
+          { address: SORTED_ORACLES, abi: SORTED_ORACLES_ABI, functionName: 'medianTimestamp', args: [COP_USD_FEED] },
+        ],
+        allowFailure: false,
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('timeout')), ORACLE_READ_TIMEOUT_MS)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function mentoCopmPriceUsd(nowMs: number): Promise<number | null> {
+  try {
+    const [[numerator, denominator], stamp] = await readCopUsdFeed()
+    if (denominator === 0n || numerator === 0n) return null
+    const ageS = Math.floor(nowMs / 1000) - Number(stamp)
+    if (ageS > COPM_FEED_MAX_AGE_S) {
+      log.warn(JSON.stringify({ event: 'mento_copm_price_stale', ageS }))
+      return null
+    }
+    const price = Number(numerator) / Number(denominator)
+    if (!Number.isFinite(price) || price <= 0) return null
+    const other = lastOtherCopm
+    if (other && nowMs - other.atMs <= COPM_OTHERS_MAX_AGE_MS) {
+      const gap = Math.abs(price / other.priceUsd - 1)
+      if (gap > COPM_MAX_GAP_TO_OTHERS) {
+        log.warn(
+          JSON.stringify({
+            event: 'mento_copm_price_off',
+            gapBps: Math.round(gap * 10000),
+            mento: price,
+            other: other.priceUsd,
+          }),
+        )
+        return null
+      }
+    }
+    return price
   } catch (err) {
     log.warn(
-      `mento COPm derivation failed: ${err instanceof Error ? err.message : String(err)}`,
+      `mento COPm read failed: ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`,
     )
     return null
   }
 }
 
-const mentoBatchFetch: ProviderBatchFetch = async (symbols) => {
+const mentoBatchFetch: ProviderBatchFetch = async (symbols, now) => {
   const out = new Map<PriceSymbol, number>()
   if (!symbols.includes('COPm')) return out
-  const p = await mentoCopmPriceUsd()
+  const p = await mentoCopmPriceUsd(now())
   if (p !== null) out.set('COPm', p)
   return out
 }
@@ -466,6 +494,9 @@ export async function fetchTokenPrices(
           source: provider.name,
           fetchedAtMs: now(),
         })
+        if (symbol === 'COPm' && provider.name !== 'mento') {
+          lastOtherCopm = { priceUsd: price, atMs: now() }
+        }
         remaining.delete(symbol)
       }
     } catch (err) {
@@ -500,4 +531,5 @@ export async function fetchSingleTokenPrice(
 // Test-only: reset all provider state (skip windows, failure counters).
 export function _resetProviderStateForTests(): void {
   providerState.clear()
+  lastOtherCopm = null
 }
