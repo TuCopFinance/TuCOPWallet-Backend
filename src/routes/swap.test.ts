@@ -1,5 +1,6 @@
 import request from 'supertest'
 import { decodeAbiParameters, decodeFunctionData } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
 import { _resetParsedEnvForTests } from '../lib/env'
 import { app } from '../app'
 import { swapQuoteRefusalsTotal, swapQuoteRouteTotal } from '../lib/metrics'
@@ -144,6 +145,57 @@ const EXECUTE_ABI = [
     outputs: [],
   },
 ] as const
+// Test-only keys, never funded.
+const SIGNER = privateKeyToAccount(('0x' + '42'.repeat(32)) as `0x${string}`)
+const OTHER_SIGNER = privateKeyToAccount(('0x' + '43'.repeat(32)) as `0x${string}`)
+const SIGNER_ADDR = SIGNER.address.toLowerCase()
+
+interface PermitFields {
+  permitToken: string
+  permitAmount: string
+  permitExpiration: number
+  permitNonce: number
+  permitSigDeadline: string
+}
+
+async function signPermit(fields: PermitFields, by = SIGNER): Promise<`0x${string}`> {
+  return by.signTypedData({
+    domain: {
+      name: 'Permit2',
+      chainId: 42220,
+      verifyingContract: '0x000000000022D473030F116dDEE9F6B43aC78BA3',
+    },
+    types: {
+      PermitDetails: [
+        { name: 'token', type: 'address' },
+        { name: 'amount', type: 'uint160' },
+        { name: 'expiration', type: 'uint48' },
+        { name: 'nonce', type: 'uint48' },
+      ],
+      PermitSingle: [
+        { name: 'details', type: 'PermitDetails' },
+        { name: 'spender', type: 'address' },
+        { name: 'sigDeadline', type: 'uint256' },
+      ],
+    },
+    primaryType: 'PermitSingle',
+    message: {
+      details: {
+        token: fields.permitToken as `0x${string}`,
+        amount: BigInt(fields.permitAmount),
+        expiration: fields.permitExpiration,
+        nonce: fields.permitNonce,
+      },
+      spender: '0x8b844f885672f333bc0042cb669255f93a4c1e6b',
+      sigDeadline: BigInt(fields.permitSigDeadline),
+    },
+  })
+}
+
+async function signed<T extends PermitFields>(body: T, by = SIGNER): Promise<T & { permit2Signature: string }> {
+  return { ...body, permit2Signature: await signPermit(body, by) }
+}
+
 const PERMIT_INPUT = [
   {
     type: 'tuple',
@@ -1383,7 +1435,7 @@ describe('GET /api/swap/quote', () => {
 
     const validBody = () => ({
       direction: 'USDT_TO_COPM' as const,
-      userAddress: '0x1111111111111111111111111111111111111111',
+      userAddress: SIGNER_ADDR,
       sellAmount: '1000000',
       minBuyAmount: '3000000000000000000000',
       deadline: '9999999999',
@@ -1400,9 +1452,27 @@ describe('GET /api/swap/quote', () => {
       expect(res.status).toBe(503)
     })
 
+    it.each<[string, () => Promise<Record<string, unknown>>]>([
+      ['signed by another key', async () => signed(validBody(), OTHER_SIGNER)],
+      ['for another userAddress', async () => ({
+        ...(await signed(validBody())),
+        userAddress: '0x1111111111111111111111111111111111111111',
+      })],
+      ['over other permit values', async () => ({
+        ...(await signed(validBody())),
+        permitNonce: 1,
+      })],
+      ['that does not recover', async () => validBody()],
+    ])('flag ON + a permit %s: 400', async (_l, body) => {
+      process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE = 'true'
+      const res = await request(app).post('/api/swap/build-tx').send(await body())
+      expect(res.status).toBe(400)
+      expect(res.body.error).toMatch(/not from userAddress/)
+    })
+
     it('flag ON + valid body: returns {to, data, value}', async () => {
       process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE = 'true'
-      const res = await request(app).post('/api/swap/build-tx').send(validBody())
+      const res = await request(app).post('/api/swap/build-tx').send(await signed(validBody()))
       expect(res.status).toBe(200)
       expect(res.body.to).toBe('0x8b844f885672f333bc0042cb669255f93a4c1e6b')
       expect(res.body.value).toBe('0')
@@ -1433,7 +1503,7 @@ describe('GET /api/swap/quote', () => {
         route: 'v4_v3' as const,
         sellToken: '0xceba9300f2b948710d2653dd7b07f33a8b32118c',
         buyToken: '0x8a567e2ae79ca692bd748ab832081c45de4041ea',
-        userAddress: '0x1111111111111111111111111111111111111111',
+        userAddress: SIGNER_ADDR,
         sellAmount: '1000000',
         minBuyAmount: '3000000000000000000000',
         deadline: '9999999999',
@@ -1465,7 +1535,8 @@ describe('GET /api/swap/quote', () => {
 
       it('chain ON, V4 flag off: permit first, floor keeps minBuyAmount after the fee', async () => {
         process.env.SWAP_CHAIN_ENABLED = 'true'
-        const res = await request(app).post('/api/swap/build-tx').send(mixedBody())
+        const body = await signed(mixedBody())
+        const res = await request(app).post('/api/swap/build-tx').send(body)
         expect(res.status).toBe(200)
         expect(res.body.to).toBe('0x8b844f885672f333bc0042cb669255f93a4c1e6b')
         const { args } = decodeFunctionData({ abi: EXECUTE_ABI, data: res.body.data })
@@ -1474,7 +1545,19 @@ describe('GET /api/swap/quote', () => {
         const [permit, sig] = decodeAbiParameters(PERMIT_INPUT, args[1][0]!)
         expect(permit.details.amount).toBe(1000000n)
         expect(permit.spender.toLowerCase()).toBe('0x8b844f885672f333bc0042cb669255f93a4c1e6b')
-        expect(sig).toBe('0x' + '11'.repeat(64) + '1b')
+        expect(sig).toBe(body.permit2Signature)
+      })
+
+      it('400 when the permit is not from userAddress, so the output cannot be sent elsewhere', async () => {
+        process.env.SWAP_CHAIN_ENABLED = 'true'
+        const theirs = await signed(mixedBody())
+        const res = await request(app)
+          .post('/api/swap/build-tx')
+          .send({ ...theirs, userAddress: '0x1111111111111111111111111111111111111111' })
+        expect(res.status).toBe(400)
+        expect(res.body.error).toMatch(/not from userAddress/)
+        const other = await signed(mixedBody(), OTHER_SIGNER)
+        expect((await request(app).post('/api/swap/build-tx').send(other)).status).toBe(400)
       })
 
       it.each<[string, Record<string, unknown>, RegExp]>([
@@ -2442,7 +2525,7 @@ describe('GET /api/swap/quote', () => {
         )
         const built = await request(app)
           .post('/api/swap/build-tx')
-          .send({ ...res.body.details.permit2.buildTxRequest, permit2Signature: '0x' + '11'.repeat(64) + '1b' })
+          .send(await signed({ ...res.body.details.permit2.buildTxRequest, userAddress: SIGNER_ADDR }))
         expect(built.status).toBe(200)
         expect(built.body.to).toBe(UNIVERSAL_ROUTER)
         expect(built.body.value).toBe('0')
