@@ -38,6 +38,7 @@ import {
   encodeFunctionData,
   hexToBytes,
   isHex,
+  recoverTypedDataAddress,
   type PublicClient,
 } from 'viem'
 import { getSharedCeloFallbackExecutor } from './celoRpcFallback'
@@ -240,6 +241,53 @@ export function buildPermit2TypedData(
       spender,
       sigDeadline: input.sigDeadline.toString(),
     },
+  }
+}
+
+// Address that signed a Permit2 PermitSingle for the Universal Router, or
+// null when the signature does not recover. build-tx compares it with the
+// body's userAddress: Permit2 checks the signer against the payer on-chain,
+// but the recipient comes from the body, so a leaked permit could otherwise
+// pay out to another address.
+export async function recoverPermit2Signer(input: {
+  token: `0x${string}`
+  amount: bigint
+  expiration: number
+  nonce: number
+  sigDeadline: bigint
+  signature: `0x${string}`
+}): Promise<`0x${string}` | null> {
+  try {
+    return await recoverTypedDataAddress({
+      domain: { name: 'Permit2', chainId: CELO_CHAIN_ID, verifyingContract: PERMIT2_ADDRESS },
+      types: {
+        PermitDetails: [
+          { name: 'token', type: 'address' },
+          { name: 'amount', type: 'uint160' },
+          { name: 'expiration', type: 'uint48' },
+          { name: 'nonce', type: 'uint48' },
+        ],
+        PermitSingle: [
+          { name: 'details', type: 'PermitDetails' },
+          { name: 'spender', type: 'address' },
+          { name: 'sigDeadline', type: 'uint256' },
+        ],
+      },
+      primaryType: 'PermitSingle',
+      message: {
+        details: {
+          token: input.token,
+          amount: input.amount,
+          expiration: input.expiration,
+          nonce: input.nonce,
+        },
+        spender: UNIVERSAL_ROUTER_ADDRESS,
+        sigDeadline: input.sigDeadline,
+      },
+      signature: input.signature,
+    })
+  } catch {
+    return null
   }
 }
 

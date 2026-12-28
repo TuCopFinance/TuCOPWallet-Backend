@@ -7,6 +7,7 @@ import { POOL_USDT_COPM } from '../../lib/uniswapV4'
 import {
   buildV4SwapCalldata,
   readIntegratorFee,
+  recoverPermit2Signer,
   UNIVERSAL_ROUTER_ADDRESS,
 } from '../../lib/uniswapV4Executor'
 import { firstZodIssueAsError } from '../schemas/common'
@@ -33,7 +34,7 @@ const log = createLogger('routes:swap:build-tx')
 router.post('/api/swap/build-tx', async (req: Request, res: Response) => {
   // The two-pool route belongs to the swap chain and follows its switch.
   if (req.body && typeof req.body === 'object' && 'route' in req.body) {
-    return buildMixed(req, res)
+    return await buildMixed(req, res)
   }
   if (process.env.SWAP_FALLBACK_UNISWAP_V4_ACTIVE !== 'true') {
     return res.status(503).json({ error: 'uniswap v4 executor not enabled' })
@@ -61,6 +62,9 @@ router.post('/api/swap/build-tx', async (req: Request, res: Response) => {
     return res
       .status(400)
       .json({ error: 'permitAmount is less than sellAmount' })
+  }
+  if (!(await signedByUser(body))) {
+    return res.status(400).json({ error: 'permit2Signature is not from userAddress' })
   }
 
   try {
@@ -107,7 +111,27 @@ router.post('/api/swap/build-tx', async (req: Request, res: Response) => {
   }
 })
 
-function buildMixed(req: Request, res: Response): Response {
+async function signedByUser(body: {
+  userAddress: string
+  permitToken: string
+  permitAmount: string
+  permitExpiration: number
+  permitNonce: number
+  permitSigDeadline: string
+  permit2Signature: string
+}): Promise<boolean> {
+  const signer = await recoverPermit2Signer({
+    token: body.permitToken as `0x${string}`,
+    amount: BigInt(body.permitAmount),
+    expiration: body.permitExpiration,
+    nonce: body.permitNonce,
+    sigDeadline: BigInt(body.permitSigDeadline),
+    signature: body.permit2Signature as `0x${string}`,
+  })
+  return signer !== null && signer.toLowerCase() === body.userAddress.toLowerCase()
+}
+
+async function buildMixed(req: Request, res: Response): Promise<Response> {
   if (process.env.SWAP_CHAIN_ENABLED !== 'true') {
     return res.status(503).json({ error: 'uniswap v4 executor not enabled' })
   }
@@ -125,6 +149,9 @@ function buildMixed(req: Request, res: Response): Response {
   }
   if (BigInt(body.permitAmount) < BigInt(body.sellAmount)) {
     return res.status(400).json({ error: 'permitAmount is less than sellAmount' })
+  }
+  if (!(await signedByUser(body))) {
+    return res.status(400).json({ error: 'permit2Signature is not from userAddress' })
   }
   const fee = readIntegratorFee()
   const feeBips = fee ? Math.max(0, Math.round(fee.percentage * 100)) : 0
