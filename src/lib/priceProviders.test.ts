@@ -1,5 +1,11 @@
+const mockMulticall: jest.Mock = jest.fn()
+jest.mock('./celoClient', () => ({
+  getCeloPublicClient: () => ({ multicall: (args: unknown) => mockMulticall(args) }),
+}))
+
 import {
   _resetProviderStateForTests,
+  COPM_FEED_MAX_AGE_S,
   fetchTokenPrices,
   ProviderExhaustedError,
   type PriceSymbol,
@@ -14,6 +20,8 @@ const REAL_FETCH = global.fetch
 
 beforeEach(() => {
   _resetProviderStateForTests()
+  mockMulticall.mockReset()
+  mockMulticall.mockRejectedValue(new Error('no chain in tests'))
   delete process.env.COINGECKO_API_KEY
   delete process.env.COINMARKETCAP_API_KEY
 })
@@ -162,7 +170,6 @@ describe('fetchTokenPrices waterfall', () => {
       'api.diadata.org': () => jsonRes({ Symbol: 'MOCK', Price: null }),
       'api.coingecko.com': () => jsonRes({}), // returns no data for ccop
     })
-    // Mento would run but has real viem calls; without mock it will fail and continue
     process.env.COINGECKO_API_KEY = 'CG-KEY'
     const r = await fetchTokenPrices(['COPm'])
     // COPm unresolved => not in the map at all
@@ -202,5 +209,86 @@ describe('symbol table coverage', () => {
     expect(r.prices.get('COPm')).toBeUndefined()
     expect(r.prices.get('XAUt')).toBeUndefined()
     expect(r.prices.get('CELO')).toBeUndefined()
+  })
+})
+
+describe('Mento tier for COPm (COP/USD feed)', () => {
+  const NOW = 1_800_000_000_000
+  const COP_USD = '0x0196d1f4fda21fa442e53eaf18bf31282f6139f1'
+  // 2.9379e20 / 1e24 USD per COP, about 3,404 COP per USD.
+  const RATE = [293_790_000_000_000_000_000n, 10n ** 24n] as const
+  const oracle = (ageS: number) =>
+    mockMulticall.mockResolvedValue([RATE, BigInt(NOW / 1000 - ageS)])
+  const upperMiss = () => {
+    mockFetchByHost({
+      'api.diadata.org': () => jsonRes({ Symbol: 'MOCK', Price: null }),
+      'api.coingecko.com': () => jsonRes({}),
+    })
+  }
+  const upperHas = (price: number) => {
+    mockFetchByHost({
+      'api.diadata.org': () => jsonRes({ Symbol: 'MOCK', Price: price }),
+    })
+  }
+  const copm = () => fetchTokenPrices(['COPm'], { now: () => NOW })
+
+  it('serves COPm in 4th place from the COP/USD feed when the others miss it', async () => {
+    upperMiss()
+    oracle(100)
+    const r = await copm()
+    expect(r.prices.get('COPm')).toMatchObject({ source: 'mento' })
+    expect(r.prices.get('COPm')!.priceUsd).toBeCloseTo(0.00029379, 9)
+    const contracts = mockMulticall.mock.calls[0]![0].contracts
+    expect(contracts.map((c: { functionName: string; args: string[] }) => [c.functionName, c.args[0]])).toEqual([
+      ['medianRate', COP_USD],
+      ['medianTimestamp', COP_USD],
+    ])
+  })
+
+  it('is not asked when an upper source already has COPm', async () => {
+    upperHas(0.000294)
+    oracle(100)
+    expect((await copm()).prices.get('COPm')?.source).toBe('dia')
+    expect(mockMulticall).not.toHaveBeenCalled()
+  })
+
+  it.each<[number, boolean]>([
+    [COPM_FEED_MAX_AGE_S, true],
+    [COPM_FEED_MAX_AGE_S + 1, false],
+  ])('a median %i s old is used: %s', async (age, used) => {
+    upperMiss()
+    oracle(age)
+    expect((await copm()).prices.has('COPm')).toBe(used)
+  })
+
+  it.each<[string, number, boolean]>([
+    ['5.6% away', 0.00029379 / 1.056, true],
+    ['7.9% away', 0.00029379 / 1.079, true],
+    ['8.1% away', 0.00029379 / 1.081, false],
+  ])('against the last price another source gave, %s is used: %s', async (_l, other, used) => {
+    upperHas(other)
+    await copm()
+    upperMiss()
+    oracle(100)
+    const r = await copm()
+    expect(r.prices.has('COPm')).toBe(used)
+    if (used) expect(r.prices.get('COPm')!.source).toBe('mento')
+  })
+
+  it.each<[string, bigint, boolean]>([
+    ['999 COP per USD', 10n ** 24n / 999n, false],
+    ['1,000 COP per USD', 10n ** 21n, true],
+    ['10,000 COP per USD', 10n ** 20n, true],
+    ['10,001 COP per USD', 10n ** 24n / 10_001n, false],
+  ])('with no other price remembered, %s is used: %s', async (_l, num, used) => {
+    upperMiss()
+    mockMulticall.mockResolvedValue([[num, 10n ** 24n], BigInt(NOW / 1000 - 10)])
+    expect((await copm()).prices.has('COPm')).toBe(used)
+  })
+
+  it('an unreadable feed leaves COPm unresolved', async () => {
+    upperMiss()
+    const r = await copm()
+    expect(r.prices.get('COPm')).toBeUndefined()
   })
 })
