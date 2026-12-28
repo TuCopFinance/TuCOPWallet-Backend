@@ -2481,6 +2481,20 @@ describe('GET /api/swap/quote', () => {
         expect(preview.body.unvalidatedSwapTransaction).toMatchObject({ buyAmount, price, guaranteedPrice })
       })
 
+      it('the preview and the quote signed once delegated pick the same fallback', async () => {
+        // V3 nets between Mento without our fee and Mento with it: counting the
+        // fee in the preview is what keeps both on V3.
+        mockGetUniswapV3Quote.mockResolvedValue({ path: V3_PATH, amountOut: 1_003_000n, gasEstimate: 80_000n })
+        const preview = await plan()
+        mockIsEip7702Delegated.mockResolvedValue(true)
+        mockReadDelegation.mockResolvedValue('current')
+        const signed = await request(app).get('/api/swap/quote?' + paramsTo({ atomicBatch: 'true' }))
+        expect(preview.status).toBe(200)
+        expect(signed.status).toBe(200)
+        expect(preview.body.details.swapProvider).toBe('uniswap-v3')
+        expect(signed.body.details.swapProvider).toBe('uniswap-v3')
+      })
+
       it.each<[string, Record<string, string>, string, string]>([
         ['it is the quote to execute', { quoteOnly: 'false' }, 'none', 'true'],
         ['the wallet will not delegate', { activateFirst: 'false' }, 'none', 'true'],
