@@ -274,6 +274,17 @@ describe('Mento tier for COPm (COP/USD feed)', () => {
     if (used) expect(r.prices.get('COPm')!.source).toBe('mento')
   })
 
+  it.each<[string, bigint, boolean]>([
+    ['999 COP per USD', 10n ** 24n / 999n, false],
+    ['1,000 COP per USD', 10n ** 21n, true],
+    ['10,000 COP per USD', 10n ** 20n, true],
+    ['10,001 COP per USD', 10n ** 24n / 10_001n, false],
+  ])('with no other price remembered, %s is used: %s', async (_l, num, used) => {
+    upperMiss()
+    mockMulticall.mockResolvedValue([[num, 10n ** 24n], BigInt(NOW / 1000 - 10)])
+    expect((await copm()).prices.has('COPm')).toBe(used)
+  })
+
   it('an unreadable feed leaves COPm unresolved', async () => {
     upperMiss()
     const r = await copm()
