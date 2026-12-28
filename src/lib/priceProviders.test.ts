@@ -262,8 +262,9 @@ describe('Mento tier for COPm (COP/USD feed)', () => {
   })
 
   it.each<[string, number, boolean]>([
-    ['2.9% away', 0.00029379 * 1.029, true],
-    ['3.1% away', 0.00029379 * 1.031, false],
+    ['5.6% away', 0.00029379 / 1.056, true],
+    ['7.9% away', 0.00029379 / 1.079, true],
+    ['8.1% away', 0.00029379 / 1.081, false],
   ])('against the last price another source gave, %s is used: %s', async (_l, other, used) => {
     upperHas(other)
     await copm()

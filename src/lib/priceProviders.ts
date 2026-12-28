@@ -292,13 +292,13 @@ const diaBatchFetch: ProviderBatchFetch = async (symbols) => {
 // Mento SortedOracles for COPm only, from the COP/USD rate feed (the feed
 // keyed by the COPm token address has no reporters). Its median is USD per
 // COP. Reports expire after 360 s, so an older median is not used. A value
-// outside 1,000-10,000 COP per USD is never used, and one more than 3% away
+// outside 1,000-10,000 COP per USD is never used, and one more than 8% away
 // from the last price another source gave is dropped; the band also covers a
 // restart, when no other price is remembered yet.
 const SORTED_ORACLES = '0xefb84935239dacdecf7c5ba76d8de40b077b7b33' as const
 const COP_USD_FEED = '0x0196d1f4fda21fa442e53eaf18bf31282f6139f1' as const
 export const COPM_FEED_MAX_AGE_S = 345
-export const COPM_MAX_GAP_TO_OTHERS = 0.03
+export const COPM_MAX_GAP_TO_OTHERS = 0.08
 export const COPM_USD_BAND = { min: 0.0001, max: 0.001 } as const
 const COPM_OTHERS_MAX_AGE_MS = 24 * 3600 * 1000
 const ORACLE_READ_TIMEOUT_MS = 3_000
