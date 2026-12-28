@@ -6,6 +6,8 @@ jest.mock('./celoClient', () => ({
 }))
 const mockFits: jest.Mock = jest.fn()
 jest.mock('./mentoLimits', () => ({ fitsMentoNetFlow: (hop: unknown) => mockFits(hop) }))
+const mockFresh: jest.Mock = jest.fn()
+jest.mock('./mentoFeeds', () => ({ mentoFeedsFresh: (tokens: unknown) => mockFresh(tokens) }))
 
 import {
   buildErc20TransferCalldata,
@@ -76,7 +78,11 @@ describe('getMentoRoute', () => {
 })
 
 describe('getMentoQuote', () => {
-  beforeEach(() => mockCall.mockReset())
+  beforeEach(() => {
+    mockCall.mockReset()
+    mockFresh.mockReset()
+    mockFresh.mockResolvedValue(true)
+  })
 
   it('returns the last amount of getAmountsOut', async () => {
     const word = (n: bigint): string => n.toString(16).padStart(64, '0')
@@ -128,6 +134,15 @@ describe('getMentoQuote', () => {
       expect(await quote(USDC, USDM)).toEqual({ amountOut: 7n })
       expect(mockFits).not.toHaveBeenCalled()
     })
+  })
+
+  it('a feed about to expire is "no quote", for probes too', async () => {
+    const word = (n: bigint): string => n.toString(16).padStart(64, '0')
+    mockFresh.mockResolvedValue(false)
+    mockCall.mockResolvedValueOnce({ data: ('0x' + [32n, 2n, 5n, 7n].map(word).join('')) as `0x${string}` })
+    expect(await getMentoQuote(getMentoRoute(COPM, USDM)!, 5n)).toBeNull()
+    const tokens = (mockFresh.mock.calls[0]![0] as string[]).map((t) => t.toLowerCase())
+    expect(tokens).toEqual([COPM, USDM])
   })
 
   it('a revert (no oracle median) is "no quote"', async () => {
